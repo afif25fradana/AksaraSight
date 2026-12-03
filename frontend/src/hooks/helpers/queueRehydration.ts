@@ -4,12 +4,26 @@ export function mergeRehydratedDocuments(
   prevDocs: DocumentItem[],
   serverDocs: DocumentItem[]
 ): DocumentItem[] {
-  if (!serverDocs || serverDocs.length === 0) return prevDocs;
+  if (!serverDocs || serverDocs.length === 0) return [];
   return serverDocs.map((sDoc) => {
     const existing = prevDocs.find((d) => d.id === sDoc.id);
     if (!existing) return sDoc;
 
-    if (existing.runId && sDoc.runId && existing.runId !== sDoc.runId) {
+    // Reset stale local state on run change, including re-extractions when existing.runId was unset
+    const hasOptimisticResetWithStalePages =
+      existing.status === 'Processing' &&
+      (existing.processedPages || 0) === 0 &&
+      Object.keys(existing.pagesData || {}).length > 0;
+    const isNewRun =
+      Boolean(existing.runId && sDoc.runId && existing.runId !== sDoc.runId) ||
+      (!existing.runId &&
+        Boolean(sDoc.runId) &&
+        ((sDoc.status === 'Waiting' && sDoc.statusNote !== 'Job cancelled') ||
+          (sDoc.status === 'Processing' &&
+            (existing.status !== 'Processing' || hasOptimisticResetWithStalePages)) ||
+          ((sDoc.status === 'Done' || sDoc.status === 'Truncated' || sDoc.status === 'Failed') &&
+            hasOptimisticResetWithStalePages)));
+    if (isNewRun) {
       return sDoc;
     }
 
@@ -21,12 +35,27 @@ export function mergeRehydratedDocuments(
     const serverPagesCount = Object.keys(sDoc.pagesData || {}).length;
 
     const processedPages = Math.max(existing.processedPages || 0, sDoc.processedPages || 0);
-    const isCurrentlyProcessing =
-      (existing.status === 'Processing' || sDoc.status === 'Processing') && sDoc.status !== 'Done';
+    const isOptimisticStart =
+      existing.status === 'Processing' && sDoc.status === 'Not extracted';
+    const isStaleProcessingSnapshot =
+      sDoc.status === 'Processing' &&
+      Boolean(existing.runId && existing.runId === sDoc.runId) &&
+      (existing.status === 'Done' || existing.status === 'Truncated' || existing.status === 'Failed');
+    const resolvedStatus: DocumentStatus = isOptimisticStart
+      ? 'Processing'
+      : isStaleProcessingSnapshot
+        ? existing.status
+        : sDoc.status;
 
     return {
       ...sDoc,
-      status: isCurrentlyProcessing ? 'Processing' : (existing.status === 'Done' ? 'Done' : sDoc.status),
+      status: resolvedStatus,
+      statusNote: isStaleProcessingSnapshot ? existing.statusNote : sDoc.statusNote,
+      currentPage: existing.currentPage > 1 ? existing.currentPage : sDoc.currentPage,
+      previewImageUrl:
+        existing.currentPage > 1 && existing.previewImageUrl
+          ? existing.previewImageUrl
+          : sDoc.previewImageUrl,
       processedPages: processedPages,
       pagesData: mergedPagesData,
       extractedText:

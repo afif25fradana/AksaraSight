@@ -73,7 +73,7 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
             return (
               <label 
                 key={backendOption}
-                className={`flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg border cursor-pointer transition-all duration-150 active:scale-[0.98] ${
+                className={`relative flex items-center gap-2.5 px-3.5 py-2.5 rounded-lg border cursor-pointer transition-all duration-150 active:scale-[0.98] has-focus-visible:ring-2 has-focus-visible:ring-[#60CDFF] has-focus-visible:ring-offset-2 has-focus-visible:ring-offset-[#202020] ${
                   isSelected 
                     ? 'border-[#60CDFF] bg-[#60CDFF]/10 ring-1 ring-[#60CDFF]/30 shadow-xs' 
                     : 'bg-[#272727] border-white/[0.08] hover:border-white/[0.16] hover:bg-[#2d2d2d]'

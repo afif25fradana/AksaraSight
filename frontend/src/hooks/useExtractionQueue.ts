@@ -42,6 +42,8 @@ export function useExtractionQueue(
   const documentsRef = useRef(documents);
   documentsRef.current = documents;
   const wasConnectedRef = useRef(false);
+  const hasHadDisconnectRef = useRef(false);
+  const rehydrateSeqRef = useRef(0);
 
   // Cleanup blob URLs on unmount
   useEffect(() => {
@@ -63,36 +65,40 @@ export function useExtractionQueue(
 
   // Rehydrate documents from GET /api/documents
   const rehydrateDocuments = useCallback(async () => {
+    if (urlState === 'demo' || urlState === 'processing') return;
+    const seq = ++rehydrateSeqRef.current;
     try {
       const res = await fetch('/api/documents');
       if (res.ok) {
         const serverDocs: DocumentItem[] = await res.json();
-        if (serverDocs && serverDocs.length > 0) {
-          setDocuments((prevDocs) => mergeRehydratedDocuments(prevDocs, serverDocs));
+        if (seq !== rehydrateSeqRef.current) return;
+        if (!Array.isArray(serverDocs)) return;
 
-          setSelectedDocId((prev) => {
-            if (prev && serverDocs.some((d) => d.id === prev)) return prev;
-            return serverDocs[0].id;
-          });
+        setDocuments((prevDocs) => mergeRehydratedDocuments(prevDocs, serverDocs));
 
-          const running = serverDocs.find((d) => d.status === 'Processing');
-          if (running) {
-            setRunningJobDocId(running.id);
-          }
-        }
+        setSelectedDocId((prev) => {
+          if (prev && serverDocs.some((d) => d.id === prev)) return prev;
+          return serverDocs.length > 0 ? serverDocs[0].id : null;
+        });
+
+        const running = serverDocs.find((d) => d.status === 'Processing');
+        setRunningJobDocId(running ? running.id : null);
       }
     } catch (err) {
       console.warn('Failed to rehydrate documents from server:', err);
     }
-  }, []);
+  }, [urlState]);
 
   useEffect(() => {
     rehydrateDocuments();
   }, [rehydrateDocuments]);
 
-  // Re-trigger rehydrateDocuments on SSE reconnect
+  // Re-trigger rehydrateDocuments only after a true disconnect -> reconnect cycle
   useEffect(() => {
-    if (isConnected && !wasConnectedRef.current) {
+    if (wasConnectedRef.current && !isConnected) {
+      hasHadDisconnectRef.current = true;
+    } else if (isConnected && hasHadDisconnectRef.current) {
+      hasHadDisconnectRef.current = false;
       rehydrateDocuments();
     }
     wasConnectedRef.current = isConnected;

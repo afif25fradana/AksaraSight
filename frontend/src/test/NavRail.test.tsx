@@ -1,8 +1,9 @@
 import React from 'react';
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { NavRail } from '../components/workspace/NavRail';
+import App from '../App';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -243,5 +244,103 @@ describe('NavRail Component & Semantic Navigation', () => {
     expect(appSource).not.toMatch(/aria-labelledby="nav-tab-/);
     expect(appSource).toMatch(/id="view-settings"/);
     expect(appSource).toMatch(/id="view-workspace"/);
+  });
+});
+
+describe('App skip link, responsive queue layout, and view focus hygiene (F-03, F-04, F-13)', () => {
+  const originalFetch = global.fetch;
+  const originalEventSource = global.EventSource;
+
+  class StubEventSource {
+    addEventListener = vi.fn();
+    removeEventListener = vi.fn();
+    close = vi.fn();
+    constructor(public url: string) {}
+  }
+
+  beforeEach(() => {
+    global.EventSource = StubEventSource as any;
+    global.fetch = vi.fn().mockImplementation((url: string) => {
+      const urlStr = String(url);
+      if (urlStr === '/api/documents') {
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] } as Response);
+      }
+      if (urlStr === '/api/server/status') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'offline', ownership: 'none', managed_by_web: false, message: '', endpoint: '', pid: null, recent_logs: [] }),
+        } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+    });
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    global.EventSource = originalEventSource;
+    vi.restoreAllMocks();
+  });
+
+  it('F-13: renders Skip to main content link as first element and moves focus to #main-content on click', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+
+    const skipLink = screen.getByRole('link', { name: 'Skip to main content' });
+    expect(skipLink).toHaveAttribute('href', '#main-content');
+    expect(skipLink).toHaveClass('sr-only');
+
+    const rootDiv = container.firstElementChild;
+    expect(rootDiv?.firstElementChild).toBe(skipLink);
+
+    const mainEl = document.getElementById('main-content');
+    expect(mainEl).not.toBeNull();
+    await user.click(skipLink);
+    expect(document.activeElement).toBe(mainEl);
+  });
+
+  it('F-03: uses mobile-safe vertical height collapse and min-h-0 flex wrappers for #workspace-file-queue', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const queueAside = document.getElementById('workspace-file-queue');
+    expect(queueAside).not.toBeNull();
+    expect(queueAside?.className).toContain('lg:h-full');
+    expect(queueAside?.className).not.toMatch(/(^|\s)h-full(\s|$)/);
+    expect(queueAside?.className).toContain('transition-[width,height,opacity,margin]');
+    expect(queueAside?.className).toContain('h-[220px]');
+
+    const innerWrapper = queueAside?.firstElementChild;
+    expect(innerWrapper?.className).toContain('h-[220px]');
+    expect(innerWrapper?.className).toContain('lg:h-full');
+
+    const panelsWrapper = queueAside?.nextElementSibling;
+    expect(panelsWrapper?.className).toContain('min-h-0');
+    expect(panelsWrapper?.className).toContain('lg:h-full');
+    expect(panelsWrapper?.children[0]?.className).toContain('min-h-0');
+    expect(panelsWrapper?.children[1]?.className).toContain('min-h-0');
+
+    await user.click(screen.getByRole('button', { name: 'Collapse File Queue' }));
+    expect(queueAside?.className).toContain('h-0');
+    expect(queueAside?.className).toContain('lg:h-full');
+    expect(queueAside?.className).toContain('lg:w-0');
+  });
+
+  it('F-04: removes tabIndex and focus:outline-none from #view-workspace and #view-settings', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const workspaceView = document.getElementById('view-workspace');
+    expect(workspaceView).not.toBeNull();
+    expect(workspaceView).not.toHaveAttribute('tabindex');
+    expect(workspaceView?.className).not.toMatch(/(^|\s)focus:outline-none(\s|$)/);
+
+    await user.click(screen.getByRole('button', { name: 'Settings' }));
+    await waitFor(() => {
+      const settingsView = document.getElementById('view-settings');
+      expect(settingsView).not.toBeNull();
+      expect(settingsView).not.toHaveAttribute('tabindex');
+      expect(settingsView?.className).not.toMatch(/(^|\s)focus:outline-none(\s|$)/);
+    });
   });
 });

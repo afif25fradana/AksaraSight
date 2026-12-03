@@ -315,7 +315,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         role="tabpanel"
         aria-labelledby={`tab-${activeCategory}`}
         tabIndex={0}
-        className="flex-1 overflow-y-auto overscroll-contain px-8 py-6 focus:outline-none"
+        className="flex-1 overflow-y-auto overscroll-contain px-8 py-6 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#60CDFF]"
       >
         <div key={activeCategory} className="w-full max-w-[960px] mx-auto space-y-4 animate-slide-up will-change-transform">
           {activeCategory === 'engine' && (

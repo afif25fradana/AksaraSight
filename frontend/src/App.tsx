@@ -152,6 +152,16 @@ function AppContent() {
 
   return (
     <div className="bg-[#202020] text-[#F3F3F3] antialiased h-screen overflow-hidden flex flex-row font-sans text-[14px] select-text relative">
+      <a
+        href="#main-content"
+        onClick={(e) => {
+          e.preventDefault();
+          document.getElementById('main-content')?.focus();
+        }}
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-40 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#60CDFF] focus:text-[#000000] focus:font-semibold focus:text-[13px] focus:shadow-xs focus:outline-none focus:ring-2 focus:ring-[#F3F3F3]"
+      >
+        Skip to main content
+      </a>
       {/* 48px Left Navigation Rail */}
       <NavRail
         activeTab={currentTab}
@@ -181,8 +191,7 @@ function AppContent() {
             <div
               id="view-settings"
               aria-label="Settings View"
-              tabIndex={0}
-              className="relative z-10 flex-1 min-h-0 overflow-hidden flex flex-col animate-fade-in focus:outline-none"
+              className="relative z-10 flex-1 min-h-0 overflow-hidden flex flex-col animate-fade-in"
             >
               <SettingsView
                 settings={engineSettings}
@@ -200,21 +209,20 @@ function AppContent() {
             <div
               id="view-workspace"
               aria-label="Workspace View"
-              tabIndex={0}
-              className="flex-1 min-h-0 flex flex-col lg:flex-row p-2 bg-[#202020] overflow-hidden relative z-10 animate-fade-in focus:outline-none"
+              className="flex-1 min-h-0 flex flex-col lg:flex-row p-2 bg-[#202020] overflow-hidden relative z-10 animate-fade-in"
             >
               <aside
                 id="workspace-file-queue"
                 aria-label="Document Queue"
                 inert={!isQueueOpen ? true : undefined}
                 aria-hidden={!isQueueOpen}
-                className={`shrink-0 h-full bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs transition-[width,opacity,margin] duration-200 ease-fluent ${
+                className={`shrink-0 lg:h-full bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs transition-[width,height,opacity,margin] duration-200 ease-fluent ${
                   isQueueOpen
-                    ? 'w-full lg:w-[252px] opacity-100 lg:mr-2 mb-2 lg:mb-0'
-                    : 'w-0 lg:w-0 opacity-0 pointer-events-none border-0 overflow-hidden mr-0 lg:mr-0 mb-0 lg:mb-0'
+                    ? 'w-full h-[220px] lg:h-full lg:w-[252px] opacity-100 lg:mr-2 mb-2 lg:mb-0'
+                    : 'w-full h-0 lg:h-full lg:w-0 opacity-0 pointer-events-none border-0 overflow-hidden mr-0 lg:mr-0 mb-0 lg:mb-0'
                 }`}
               >
-                <div className="w-full lg:w-[252px] h-full shrink-0 flex flex-col overflow-hidden">
+                <div className="w-full lg:w-[252px] h-[220px] lg:h-full shrink-0 flex flex-col overflow-hidden">
                   <MemoizedFileQueuePanel
                     documents={documents}
                     selectedDocId={selectedDocId}
@@ -229,14 +237,14 @@ function AppContent() {
                 </div>
               </aside>
 
-              <div className="flex-1 min-w-0 flex flex-col lg:flex-row gap-2 h-full overflow-hidden">
-                <div className="flex-1 min-w-0 bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs">
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row gap-2 lg:h-full overflow-hidden">
+                <div className="flex-1 min-w-0 min-h-0 bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs">
                   <MemoizedDocumentPreviewPanel
                     document={selectedDocument}
                     onPageChange={handlePageChange}
                   />
                 </div>
-                <div className="flex-1 min-w-0 bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs">
+                <div className="flex-1 min-w-0 min-h-0 bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs">
                   <MemoizedExtractedTextPanel
                     document={selectedDocument}
                     runningJobDocId={runningJobDocId}

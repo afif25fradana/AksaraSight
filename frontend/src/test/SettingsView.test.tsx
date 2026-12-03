@@ -627,4 +627,43 @@ describe('SettingsView backend integration and security', () => {
 
     expect(await screen.findByText('Extracting runtime archive...')).toBeInTheDocument();
   });
+
+  it('F-04: renders keyboard focus-visible ring on backend radio labels and settings tabpanel', async () => {
+    global.fetch = vi.fn().mockImplementation((url: string) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/settings')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => mockDefaultSettings } as Response);
+      }
+      if (urlStr.includes('/api/runtime/status')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => mockRuntimeStatus } as Response);
+      }
+      if (urlStr.includes('/api/doctor')) {
+        return Promise.resolve({ ok: false, status: 404, json: async () => ({ report: null }) } as Response);
+      }
+      if (urlStr.includes('/api/model/status')) {
+        return Promise.resolve(mockModelStatusResponse);
+      }
+      return Promise.reject(new Error(`Unhandled fetch: ${urlStr}`));
+    });
+
+    render(<SettingsView />);
+    await screen.findByText('llama-cpp');
+
+    const llamaRadio = screen.getByRole('radio', { name: /llama-cpp/i });
+    const radioLabel = llamaRadio.closest('label');
+    expect(radioLabel).not.toBeNull();
+    expect(radioLabel?.className).toContain('relative');
+    expect(radioLabel?.className).toContain('has-focus-visible:ring-2');
+    expect(radioLabel?.className).toContain('has-focus-visible:ring-[#60CDFF]');
+    expect(radioLabel?.className).toContain('has-focus-visible:ring-offset-2');
+    expect(radioLabel?.className).toContain('has-focus-visible:ring-offset-[#202020]');
+
+    const tabpanel = screen.getByRole('tabpanel');
+    expect(tabpanel).toHaveAttribute('tabindex', '0');
+    expect(tabpanel.className).not.toMatch(/(^|\s)focus:outline-none(\s|$)/);
+    expect(tabpanel.className).toContain('focus-visible:outline-none');
+    expect(tabpanel.className).toContain('focus-visible:ring-2');
+    expect(tabpanel.className).toContain('focus-visible:ring-inset');
+    expect(tabpanel.className).toContain('focus-visible:ring-[#60CDFF]');
+  });
 });

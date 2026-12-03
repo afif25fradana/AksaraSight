@@ -522,5 +522,41 @@ describe('ServerControls and Live Log Viewer State Machine', () => {
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  // Test 11: F-05 ?state=demo skips rehydrateDocuments so demo documents are never wiped by server []
+  it('F-05: preserves demo documents when ?state=demo is active even if /api/documents returns empty array', async () => {
+    window.history.pushState({}, '', '?state=demo');
+
+    const fetchMock = vi.fn().mockImplementation((url: string | URL | Request) => {
+      const urlStr = String(url);
+      if (urlStr === '/api/server/status') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'ready', ownership: 'managed', managed_by_web: true, message: '', endpoint: 'http://127.0.0.1:8080', pid: 1234, recent_logs: [] }),
+        } as Response);
+      }
+      if (urlStr === '/api/documents') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => [],
+        } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+    });
+    global.fetch = fetchMock;
+
+    try {
+      render(<App />);
+      expect(await screen.findByText('invoice-scan-03.pdf')).toBeInTheDocument();
+      const docGetCalls = fetchMock.mock.calls.filter(
+        ([url, init]) => String(url) === '/api/documents' && (!init || !init.method || init.method === 'GET')
+      );
+      expect(docGetCalls).toHaveLength(0);
+    } finally {
+      window.history.pushState({}, '', '/');
+    }
+  });
 });
 

@@ -4,6 +4,7 @@ import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { ExtractedTextPanel } from '../components/workspace/ExtractedTextPanel';
+import { mergeRehydratedDocuments } from '../hooks/helpers/queueRehydration';
 import { DocumentItem } from '../types';
 
 let activeEventSource: MockEventSource | null = null;
@@ -973,6 +974,329 @@ describe('SSE extraction completion defense and server-authoritative cancellatio
       // Status note is updated
       expect(screen.getByText(/Output truncated \(hit token limit on page 2\)/i)).toBeInTheDocument();
     });
+  });
+});
+
+describe('F-05 queue rehydration, SSE reconnect sync, and runId edge cases', () => {
+  const originalFetch = global.fetch;
+  const originalEventSource = global.EventSource;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    activeEventSource = null;
+    global.EventSource = MockEventSource as any;
+  });
+
+  afterEach(() => {
+    global.fetch = originalFetch;
+    global.EventSource = originalEventSource;
+  });
+
+  const makeDoc = (overrides: Partial<DocumentItem> = {}): DocumentItem => ({
+    id: 'doc-1',
+    name: 'sample.pdf',
+    pages: 2,
+    size: '1.0 MB',
+    status: 'Not extracted',
+    processedPages: 0,
+    currentPage: 1,
+    docType: 'custom-image',
+    extractedText: '',
+    pagesData: {},
+    ...overrides,
+  });
+
+  it('clears stale local documents when server returns empty array', () => {
+    const prev = [makeDoc({ id: 'doc-stale', status: 'Done', extractedText: 'old' })];
+    expect(mergeRehydratedDocuments(prev, [])).toEqual([]);
+  });
+
+  it('preserves existing currentPage and previewImageUrl when currentPage > 1 on same run, and resets on new runId', () => {
+    const prev = [
+      makeDoc({
+        id: 'doc-1',
+        runId: 'run-1',
+        status: 'Processing',
+        currentPage: 2,
+        previewImageUrl: '/api/documents/doc-1/pages/2/preview',
+      }),
+    ];
+    const sameRunServer = [
+      makeDoc({
+        id: 'doc-1',
+        runId: 'run-1',
+        status: 'Processing',
+        currentPage: 1,
+        previewImageUrl: '/api/documents/doc-1/pages/1/preview',
+      }),
+    ];
+    const mergedSame = mergeRehydratedDocuments(prev, sameRunServer);
+    expect(mergedSame[0].currentPage).toBe(2);
+    expect(mergedSame[0].previewImageUrl).toBe('/api/documents/doc-1/pages/2/preview');
+
+    const newRunServer = [
+      makeDoc({
+        id: 'doc-1',
+        runId: 'run-2',
+        status: 'Processing',
+        currentPage: 1,
+        previewImageUrl: '/api/documents/doc-1/pages/1/preview',
+      }),
+    ];
+    const mergedNew = mergeRehydratedDocuments(prev, newRunServer);
+    expect(mergedNew[0].currentPage).toBe(1);
+    expect(mergedNew[0].previewImageUrl).toBe('/api/documents/doc-1/pages/1/preview');
+  });
+
+  it('uses authoritative server status except optimistic local start and same-runId stale Processing snapshots', () => {
+    // Authoritative Failed replaces local Processing
+    const failedMerge = mergeRehydratedDocuments(
+      [makeDoc({ runId: 'run-1', status: 'Processing' })],
+      [makeDoc({ runId: 'run-1', status: 'Failed', statusNote: 'OOM' })]
+    );
+    expect(failedMerge[0].status).toBe('Failed');
+    expect(failedMerge[0].statusNote).toBe('OOM');
+
+    // (a) Optimistic local start preserved when server still shows Not extracted
+    const optimisticMerge = mergeRehydratedDocuments(
+      [makeDoc({ status: 'Processing', processedPages: 0 })],
+      [makeDoc({ runId: 'run-1', status: 'Not extracted' })]
+    );
+    expect(optimisticMerge[0].status).toBe('Processing');
+
+    // (b) Stale GET Processing snapshot cannot regress same-runId terminal state
+    for (const terminalStatus of ['Done', 'Truncated', 'Failed'] as const) {
+      const staleMerge = mergeRehydratedDocuments(
+        [makeDoc({ runId: 'run-1', status: terminalStatus, statusNote: 'note-1', processedPages: 2 })],
+        [makeDoc({ runId: 'run-1', status: 'Processing', processedPages: 1 })]
+      );
+      expect(staleMerge[0].status).toBe(terminalStatus);
+      expect(staleMerge[0].statusNote).toBe('note-1');
+    }
+  });
+
+  it('clears stale prior-run pages when existing.runId is undefined during re-extraction while preserving valid initial-run in-flight pages', () => {
+    // Re-extraction queued on server (Waiting) while existing had undefined runId and old pagesData
+    const queuedReExtract = mergeRehydratedDocuments(
+      [
+        makeDoc({
+          runId: undefined,
+          status: 'Waiting',
+          processedPages: 2,
+          extractedText: 'old p1\n\n---\n\nold p2',
+          pagesData: {
+            1: { pageNumber: 1, text: 'old p1' },
+            2: { pageNumber: 2, text: 'old p2' },
+          },
+        }),
+      ],
+      [
+        makeDoc({
+          runId: 'run-2',
+          status: 'Waiting',
+          processedPages: 0,
+          extractedText: '',
+          pagesData: {},
+        }),
+      ]
+    );
+    expect(queuedReExtract[0].pagesData).toEqual({});
+    expect(queuedReExtract[0].processedPages).toBe(0);
+    expect(queuedReExtract[0].extractedText).toBe('');
+    expect(queuedReExtract[0].runId).toBe('run-2');
+
+    // Re-extraction started optimistically (processedPages: 0, old pagesData still present, runId: undefined)
+    const optimisticReExtract = mergeRehydratedDocuments(
+      [
+        makeDoc({
+          runId: undefined,
+          status: 'Processing',
+          processedPages: 0,
+          extractedText: 'old p1\n\n---\n\nold p2',
+          pagesData: {
+            1: { pageNumber: 1, text: 'old p1' },
+            2: { pageNumber: 2, text: 'old p2' },
+          },
+        }),
+      ],
+      [
+        makeDoc({
+          runId: 'run-2',
+          status: 'Processing',
+          processedPages: 1,
+          extractedText: 'new p1',
+          pagesData: { 1: { pageNumber: 1, text: 'new p1' } },
+        }),
+      ]
+    );
+    expect(optimisticReExtract[0].processedPages).toBe(1);
+    expect(optimisticReExtract[0].pagesData).toEqual({ 1: { pageNumber: 1, text: 'new p1' } });
+    expect(optimisticReExtract[0].extractedText).toBe('new p1');
+
+    // Normal initial-run in-flight pages (missed SSE started so runId: undefined, processedPages > 0) are preserved
+    const inFlightInitial = mergeRehydratedDocuments(
+      [
+        makeDoc({
+          runId: undefined,
+          status: 'Processing',
+          processedPages: 2,
+          extractedText: 'p1\n\n---\n\np2',
+          pagesData: {
+            1: { pageNumber: 1, text: 'p1' },
+            2: { pageNumber: 2, text: 'p2' },
+          },
+        }),
+      ],
+      [
+        makeDoc({
+          runId: 'run-1',
+          status: 'Processing',
+          processedPages: 1,
+          extractedText: 'p1',
+          pagesData: { 1: { pageNumber: 1, text: 'p1' } },
+        }),
+      ]
+    );
+    expect(inFlightInitial[0].processedPages).toBe(2);
+    expect(inFlightInitial[0].pagesData?.[2]?.text).toBe('p2');
+    expect(inFlightInitial[0].runId).toBe('run-1');
+  });
+
+  it('rehydrates only on real SSE reconnects (true -> false -> true) and clears stuck runningJobDocId', async () => {
+    let serverSnapshot: DocumentItem[] = [
+      makeDoc({ id: 'doc-live-1', status: 'Processing', processedPages: 1, runId: 'run-1' }),
+    ];
+    let getDocsCount = 0;
+
+    global.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr === '/api/documents' && (!init || !init.method || init.method === 'GET')) {
+        getDocsCount += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => serverSnapshot,
+        } as Response);
+      }
+      if (urlStr === '/api/server/status') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'ready', ownership: 'managed' }),
+        } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+    });
+
+    render(<App />);
+
+    await screen.findByRole('button', { name: 'Cancel extraction' });
+    expect(getDocsCount).toBe(1);
+    expect(activeEventSource).not.toBeNull();
+
+    // Initial SSE open does NOT trigger a duplicate GET /api/documents
+    act(() => {
+      activeEventSource!.emit('open', {});
+    });
+    expect(getDocsCount).toBe(1);
+
+    // Server finishes job while SSE is disconnected
+    serverSnapshot = [
+      makeDoc({
+        id: 'doc-live-1',
+        status: 'Done',
+        processedPages: 2,
+        runId: 'run-1',
+        extractedText: 'Finished while disconnected',
+        pagesData: {
+          1: { pageNumber: 1, text: 'Page 1' },
+          2: { pageNumber: 2, text: 'Finished while disconnected' },
+        },
+      }),
+    ];
+
+    act(() => {
+      activeEventSource!.emit('error', {});
+    });
+    expect(getDocsCount).toBe(1);
+
+    // Reconnect triggers rehydrateDocuments and clears stuck runningJobDocId
+    act(() => {
+      activeEventSource!.emit('open', {});
+    });
+
+    await waitFor(() => {
+      expect(getDocsCount).toBe(2);
+      expect(screen.queryByRole('button', { name: 'Cancel extraction' })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Re-extract' })).toBeInTheDocument();
+    });
+  });
+
+  it('ignores out-of-order stale GET /api/documents responses via monotonic sequence guard', async () => {
+    let callIndex = 0;
+    let resolveFirst!: (res: Response) => void;
+    let resolveSecond!: (res: Response) => void;
+
+    global.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr === '/api/documents' && (!init || !init.method || init.method === 'GET')) {
+        callIndex += 1;
+        if (callIndex === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveSecond = resolve;
+        });
+      }
+      if (urlStr === '/api/server/status') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'ready', ownership: 'managed' }),
+        } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+    });
+
+    render(<App />);
+    await waitFor(() => expect(callIndex).toBe(1));
+
+    // Trigger disconnect -> reconnect so a second GET /api/documents is in-flight concurrently
+    act(() => {
+      activeEventSource!.emit('open', {});
+    });
+    act(() => {
+      activeEventSource!.emit('error', {});
+    });
+    act(() => {
+      activeEventSource!.emit('open', {});
+    });
+    await waitFor(() => expect(callIndex).toBe(2));
+
+    // Second (newer) response resolves first with newer-doc.pdf
+    await act(async () => {
+      resolveSecond({
+        ok: true,
+        status: 200,
+        json: async () => [makeDoc({ id: 'doc-new', name: 'newer-doc.pdf', status: 'Done', extractedText: 'new' })],
+      } as Response);
+    });
+    const newerMatches = await screen.findAllByText('newer-doc.pdf');
+    expect(newerMatches.length).toBeGreaterThanOrEqual(1);
+
+    // First (stale) response resolves later with stale-doc.pdf and MUST be ignored
+    await act(async () => {
+      resolveFirst({
+        ok: true,
+        status: 200,
+        json: async () => [makeDoc({ id: 'doc-old', name: 'stale-doc.pdf', status: 'Done', extractedText: 'old' })],
+      } as Response);
+    });
+
+    expect(screen.getAllByText('newer-doc.pdf').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('stale-doc.pdf')).not.toBeInTheDocument();
   });
 });
 

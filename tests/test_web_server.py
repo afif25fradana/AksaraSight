@@ -1534,5 +1534,39 @@ def test_orchestrator_safe_enqueue_event_eviction_and_fallback() -> None:
     assert no_deque_q.items[0] == term_fallback
 
 
+def test_server_status_uses_snapshot_pid_without_unlocked_process_access(tmp_path: Path) -> None:
+    """Verify GET /api/server/status reads pid from ServerStatusInfo snapshot without touching _process."""
+    from core.server_manager import ServerStatusInfo
+
+    class SnapshotOnlyServerManager(MockServerManager):
+        @property
+        def _process(self):
+            raise AssertionError("get_server_status must not read _process outside ServerManager lock")
+
+        @_process.setter
+        def _process(self, value):
+            pass
+
+        def poll_status(self) -> ServerStatusInfo:
+            return ServerStatusInfo(
+                status=ServerStatus.READY,
+                ownership=ServerOwnership.MANAGED,
+                message="Running",
+                endpoint=self.settings.local_endpoint,
+                recent_logs=[],
+                pid=4321,
+            )
+
+    mgr = SnapshotOnlyServerManager(status=ServerStatus.READY, ownership=ServerOwnership.MANAGED)
+    app = create_app(server_manager=mgr, upload_dir=tmp_path)
+    client = AsgiClient(app)
+
+    status_code, _, body = client.get("/api/server/status")
+    assert status_code == 200
+    data = json.loads(body.decode("utf-8"))
+    assert data["pid"] == 4321
+    assert data["status"] == "READY"
+
+
 
 

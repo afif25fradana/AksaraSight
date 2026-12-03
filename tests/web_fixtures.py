@@ -256,12 +256,18 @@ class MockServerManager:
         return self._ownership
 
     def get_status_info(self) -> ServerStatusInfo:
+        pid = (
+            self._process.pid
+            if (self._process is not None and self._process.poll() is None)
+            else None
+        )
         return ServerStatusInfo(
             status=self._status,
             ownership=self._ownership,
             message=self._last_message,
             endpoint=self.settings.local_endpoint,
             recent_logs=list(self._log_buffer),
+            pid=pid,
         )
 
     def get_recent_logs(self, max_lines: int = 50) -> List[str]:
@@ -372,6 +378,7 @@ def _isolated_frozen_logging_state():
     orig_web_level = web_logger.level
     orig_core_level = core_logger.level
     original_excepthook = sys.excepthook
+    original_thread_excepthook = threading.excepthook
     orig_stdout = sys.stdout
     orig_stderr = sys.stderr
     try:
@@ -388,6 +395,7 @@ def _isolated_frozen_logging_state():
         web_logger.setLevel(orig_web_level)
         core_logger.setLevel(orig_core_level)
         sys.excepthook = original_excepthook
+        threading.excepthook = original_thread_excepthook
         if sys.stdout is not orig_stdout and sys.stdout is not None:
             try:
                 sys.stdout.close()

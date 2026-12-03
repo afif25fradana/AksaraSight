@@ -751,3 +751,38 @@ def test_model_repo_flag_injection_and_null_byte_rejection() -> None:
         Settings(model_repo="-hf")
     with pytest.raises(ValueError, match="null byte is not permitted"):
         Settings(model_repo="valid/repo\x00malicious")
+
+
+def test_legacy_glm_ocr_model_repo_migrated_only_in_from_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify pinned legacy GLM-OCR repos migrate in from_env() without breaking direct/custom overrides."""
+    import logging
+
+    for k in ["OCR_MODEL_REPO", "MODEL_REPO"]:
+        monkeypatch.delenv(k, raising=False)
+
+    env_file = tmp_path / "legacy.env"
+    env_file.write_text("OCR_MODEL_REPO='ggml-org/GLM-OCR-GGUF'\n", encoding="utf-8")
+
+    with caplog.at_level(logging.WARNING):
+        loaded = Settings.from_env(env_file)
+    assert loaded.model_repo == "PaddlePaddle/PaddleOCR-VL-1.6-GGUF"
+    assert any("ggml-org/GLM-OCR-GGUF" in r.message or "deprecated" in r.message.lower() for r in caplog.records)
+
+    # Unprefixed MODEL_REPO short alias also migrates
+    monkeypatch.delenv("OCR_MODEL_REPO", raising=False)
+    monkeypatch.setenv("MODEL_REPO", "glm-ocr-gguf")
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        loaded_short = Settings.from_env()
+    assert loaded_short.model_repo == "PaddlePaddle/PaddleOCR-VL-1.6-GGUF"
+    assert len(caplog.records) >= 1
+
+    # Boundary: direct Settings() and custom .gguf path containing 'glm-ocr' must NOT migrate
+    direct = Settings(model_repo="ggml-org/GLM-OCR-GGUF")
+    assert direct.model_repo == "ggml-org/GLM-OCR-GGUF"
+
+    monkeypatch.setenv("OCR_MODEL_REPO", "custom/my-glm-ocr-finetune.gguf")
+    custom_loaded = Settings.from_env()
+    assert custom_loaded.model_repo == "custom/my-glm-ocr-finetune.gguf"

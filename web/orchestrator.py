@@ -449,30 +449,31 @@ class WebOrchestrator:
                     },
                 )
 
-            doc_settings = getattr(self.engine, "settings", None)
-            effective_dpi = (
-                run_dpi
-                if run_dpi is not None
-                else (getattr(doc_settings, "dpi", 100) if doc_settings is not None else 100)
-            )
-            if doc_settings is not None:
-                cfg = JobConfig(
-                    dpi=effective_dpi,
-                    max_image_dimension=getattr(doc_settings, "max_image_dimension", 2048),
-                    prompt_mode=run_prompt_mode,
-                )
-            else:
-                cfg = JobConfig(dpi=effective_dpi, prompt_mode=run_prompt_mode)
-
-            logger.info(
-                "Executing job %s with prompt_mode '%s' (effective prompt: %r)",
-                job.job_id,
-                run_prompt_mode,
-                cfg.effective_prompt,
-            )
-
+            result = None
             try:
                 try:
+                    doc_settings = getattr(self.engine, "settings", None)
+                    effective_dpi = (
+                        run_dpi
+                        if run_dpi is not None
+                        else (getattr(doc_settings, "dpi", 100) if doc_settings is not None else 100)
+                    )
+                    if doc_settings is not None:
+                        cfg = JobConfig(
+                            dpi=effective_dpi,
+                            max_image_dimension=getattr(doc_settings, "max_image_dimension", 2048),
+                            prompt_mode=run_prompt_mode,
+                        )
+                    else:
+                        cfg = JobConfig(dpi=effective_dpi, prompt_mode=run_prompt_mode)
+
+                    logger.info(
+                        "Executing job %s with prompt_mode '%s' (effective prompt: %r)",
+                        job.job_id,
+                        run_prompt_mode,
+                        cfg.effective_prompt,
+                    )
+
                     result = self.engine.process_document(
                         source=job.file_path,
                         config=cfg,
@@ -518,97 +519,116 @@ class WebOrchestrator:
                         except OSError as e:
                             logger.warning("Deferred unlink failed for %s: %s", pending_p, e)
 
-            with self._lock:
-                if item_run_id is not None and job.run_id != item_run_id:
-                    continue
-                is_removed = job.job_id not in self.jobs
+            try:
+                with self._lock:
+                    if item_run_id is not None and job.run_id != item_run_id:
+                        continue
+                    is_removed = job.job_id not in self.jobs
 
-            if is_removed:
-                if job.file_path:
-                    self.defer_or_unlink(job.file_path, job_id=job.job_id)
-                continue
-
-            with self._lock:
-                if item_run_id is not None and job.run_id != item_run_id:
+                if is_removed:
+                    if job.file_path:
+                        self.defer_or_unlink(job.file_path, job_id=job.job_id)
                     continue
-                if (
-                    (run_cancel_event is not None and run_cancel_event.is_set())
-                    or job.cancel_event.is_set()
-                    or getattr(result, "status", None) == CoreJobStatus.CANCELLED
-                ):
-                    if job.status != JobStatus.CANCELLED:
-                        job.status = JobStatus.CANCELLED
-                        self.broadcast("cancelled", {"job_id": job.job_id})
-                elif result is None:
-                    self.broadcast("failed", {"job_id": job.job_id, "error": job.error})
-                elif (
-                    getattr(result, "status", None) == CoreJobStatus.FAILED
-                    or getattr(result, "aborted", False)
-                    or any(getattr(p, "status", None) == CoreJobStatus.FAILED for p in getattr(result, "pages", []))
-                ):
-                    job.status = JobStatus.FAILED
-                    if getattr(result, "error", None):
-                        job.error = result.error
-                    else:
-                        failed_pages = [
-                            p for p in getattr(result, "pages", [])
-                            if getattr(p, "status", None) == CoreJobStatus.FAILED
-                        ]
-                        if failed_pages:
-                            max_visible_errors = 3
-                            visible_failures = failed_pages[:max_visible_errors]
-                            details = "; ".join(
-                                f"page {p.page_num}: {p.error or 'Extraction failed'}"
-                                for p in visible_failures
-                            )
-                            remaining_count = len(failed_pages) - len(visible_failures)
-                            if remaining_count > 0:
-                                page_word = "page" if remaining_count == 1 else "pages"
-                                details += f"; and {remaining_count} other {page_word} failed"
-                            job.error = f"Extraction failed on {details}"
+
+                with self._lock:
+                    if item_run_id is not None and job.run_id != item_run_id:
+                        continue
+                    if (
+                        (run_cancel_event is not None and run_cancel_event.is_set())
+                        or job.cancel_event.is_set()
+                        or getattr(result, "status", None) == CoreJobStatus.CANCELLED
+                    ):
+                        if job.status != JobStatus.CANCELLED:
+                            job.status = JobStatus.CANCELLED
+                            self.broadcast("cancelled", {"job_id": job.job_id})
+                    elif result is None:
+                        self.broadcast("failed", {"job_id": job.job_id, "error": job.error})
+                    elif (
+                        getattr(result, "status", None) == CoreJobStatus.FAILED
+                        or getattr(result, "aborted", False)
+                        or any(getattr(p, "status", None) == CoreJobStatus.FAILED for p in getattr(result, "pages", []))
+                    ):
+                        job.status = JobStatus.FAILED
+                        if getattr(result, "error", None):
+                            job.error = result.error
                         else:
-                            job.error = "Document processing failed"
-                    self.broadcast("failed", {"job_id": job.job_id, "error": job.error})
-                elif (
-                    getattr(result, "status", None) == CoreJobStatus.PARTIAL
-                    or any(p.get("truncated", False) for p in job.pages_data.values())
-                ):
-                    job.status = JobStatus.PARTIAL
-                    truncated_pages = [
-                        p_num
-                        for p_num, p in sorted(job.pages_data.items())
-                        if p.get("truncated", False)
-                    ]
-                    note = (
-                        f"Output truncated on page(s) {', '.join(map(str, truncated_pages))} (hit token limit)"
-                        if truncated_pages
-                        else "Output truncated (hit token limit)"
-                    )
-                    job.error = note
-                    self.broadcast(
-                        "completed",
-                        {
-                            "job_id": job.job_id,
-                            "pages": job.page_count,
-                            "total_pages": job.page_count,
-                            "status": "partial",
-                            "truncated": True,
-                            "truncated_pages": truncated_pages,
-                            "status_note": note,
-                        },
-                    )
-                else:
-                    job.status = JobStatus.SUCCESS
-                    self.broadcast(
-                        "completed",
-                        {
-                            "job_id": job.job_id,
-                            "pages": job.page_count,
-                            "total_pages": job.page_count,
-                            "status": "success",
-                            "truncated": False,
-                            "truncated_pages": [],
-                            "status_note": None,
-                        },
-                    )
-            self._prune_terminal_jobs()
+                            failed_pages = [
+                                p for p in getattr(result, "pages", [])
+                                if getattr(p, "status", None) == CoreJobStatus.FAILED
+                            ]
+                            if failed_pages:
+                                max_visible_errors = 3
+                                visible_failures = failed_pages[:max_visible_errors]
+                                details = "; ".join(
+                                    f"page {p.page_num}: {p.error or 'Extraction failed'}"
+                                    for p in visible_failures
+                                )
+                                remaining_count = len(failed_pages) - len(visible_failures)
+                                if remaining_count > 0:
+                                    page_word = "page" if remaining_count == 1 else "pages"
+                                    details += f"; and {remaining_count} other {page_word} failed"
+                                job.error = f"Extraction failed on {details}"
+                            else:
+                                job.error = "Document processing failed"
+                        self.broadcast("failed", {"job_id": job.job_id, "error": job.error})
+                    elif (
+                        getattr(result, "status", None) == CoreJobStatus.PARTIAL
+                        or any(p.get("truncated", False) for p in job.pages_data.values())
+                    ):
+                        job.status = JobStatus.PARTIAL
+                        truncated_pages = [
+                            p_num
+                            for p_num, p in sorted(job.pages_data.items())
+                            if p.get("truncated", False)
+                        ]
+                        note = (
+                            f"Output truncated on page(s) {', '.join(map(str, truncated_pages))} (hit token limit)"
+                            if truncated_pages
+                            else "Output truncated (hit token limit)"
+                        )
+                        job.error = note
+                        self.broadcast(
+                            "completed",
+                            {
+                                "job_id": job.job_id,
+                                "pages": job.page_count,
+                                "total_pages": job.page_count,
+                                "status": "partial",
+                                "truncated": True,
+                                "truncated_pages": truncated_pages,
+                                "status_note": note,
+                            },
+                        )
+                    else:
+                        job.status = JobStatus.SUCCESS
+                        self.broadcast(
+                            "completed",
+                            {
+                                "job_id": job.job_id,
+                                "pages": job.page_count,
+                                "total_pages": job.page_count,
+                                "status": "success",
+                                "truncated": False,
+                                "truncated_pages": [],
+                                "status_note": None,
+                            },
+                        )
+                self._prune_terminal_jobs()
+            except Exception as exc:
+                logger.exception("Unexpected error during post-processing for job %s", job.job_id)
+                notify_failed = False
+                with self._lock:
+                    cur_job = self.jobs.get(job.job_id)
+                    if (
+                        cur_job is not None
+                        and (item_run_id is None or cur_job.run_id == item_run_id)
+                        and cur_job.status == JobStatus.PROCESSING
+                    ):
+                        cur_job.status = JobStatus.FAILED
+                        cur_job.error = str(exc)
+                        notify_failed = True
+                if notify_failed:
+                    try:
+                        self.broadcast("failed", {"job_id": job.job_id, "error": str(exc)})
+                    except Exception:
+                        logger.exception("Failed to broadcast failure for job %s", job.job_id)

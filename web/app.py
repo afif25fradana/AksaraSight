@@ -473,9 +473,22 @@ def create_app(
                 except Exception as exc:
                     logger.warning("Failed to auto-start managed server on web startup: %s", exc)
             else:
-                await asyncio.to_thread(app_server_manager.poll_status)
+                info = await asyncio.to_thread(app_server_manager.poll_status)
                 app_instance.state.server_managed = False
-                logger.info("Existing server detected on %s; adopted as external.", app_settings.local_endpoint)
+                if info.ownership == ServerOwnership.EXTERNAL:
+                    logger.info("Existing server detected on %s; adopted as external.", app_settings.local_endpoint)
+                elif info.status == ServerStatus.ERROR:
+                    logger.warning(
+                        "Existing server check on %s returned error (%s); not adopted.",
+                        app_settings.local_endpoint,
+                        info.message,
+                    )
+                else:
+                    logger.info(
+                        "Server probe on %s was non-offline during startup, but current status is %s; not adopted.",
+                        app_settings.local_endpoint,
+                        info.status.value,
+                    )
         else:
             await asyncio.to_thread(app_server_manager.poll_status)
             app_instance.state.server_managed = False
@@ -570,6 +583,7 @@ def create_app(
     app.state.last_model_download_status = None
     app.state.is_runtime_downloading = False
     app.state.last_runtime_download_status = None
+    app.state._runtime_download_lock = threading.Lock()
     app.state.env_path = Path(env_path).resolve() if env_path is not None else None
     app.state.output_dir = Path(output_dir).resolve() if output_dir else None
     app.state.shutdown_supervisor = None
@@ -656,16 +670,13 @@ def create_app(
         info = await asyncio.to_thread(app_server_manager.poll_status)
         if info.ownership != ServerOwnership.MANAGED:
             app.state.server_managed = False
-        pid = None
-        if app_server_manager._process and app_server_manager._process.poll() is None:
-            pid = app_server_manager._process.pid
         return {
             "status": info.status.value,
             "ownership": info.ownership.value,
             "managed_by_web": bool(getattr(app.state, "server_managed", False)),
             "message": info.message,
             "endpoint": info.endpoint,
-            "pid": pid,
+            "pid": getattr(info, "pid", None),
             "recent_logs": info.recent_logs[-15:],
         }
 
@@ -1560,8 +1571,12 @@ def create_app(
 
         installed_path = get_installed_runtime_path(PINNED_LLAMA_BUILD, target_backend)
         expected_path = get_runtime_dir(PINNED_LLAMA_BUILD, target_backend) / _get_exe_name()
-        is_dl = getattr(app.state, "is_runtime_downloading", False)
-        last_status: Optional[Dict[str, Any]] = getattr(app.state, "last_runtime_download_status", None)
+        with app.state._runtime_download_lock:
+            is_dl = getattr(app.state, "is_runtime_downloading", False)
+            raw_last_status = getattr(app.state, "last_runtime_download_status", None)
+            last_status: Optional[Dict[str, Any]] = (
+                dict(raw_last_status) if isinstance(raw_last_status, dict) else None
+            )
 
         if is_dl and last_status:
             return {
@@ -1614,111 +1629,139 @@ def create_app(
         """Initiate background download and verification of pinned llama.cpp runtime binary."""
         await _reject_client_download_inputs(request)
 
-        if getattr(app.state, "is_runtime_downloading", False):
-            raise HTTPException(
-                status_code=409,
-                detail="Runtime download is already in progress",
-            )
-
         settings: Settings = getattr(app.state, "settings", app_settings)
-        target_backend = getattr(settings, "managed_backend_override", "auto")
-        if target_backend == "auto":
-            profile = await asyncio.to_thread(get_cached_hardware_profile, blocking=True)
-            target_backend = profile.recommended_backend if profile else "cpu"
-        target_backend = str(target_backend).lower()
+        initial_backend = str(getattr(settings, "managed_backend_override", "auto")).lower()
 
-        expected_path = get_runtime_dir(PINNED_LLAMA_BUILD, target_backend) / _get_exe_name()
-
-        app.state.is_runtime_downloading = True
-
-        def on_progress(
-            stage_msg: str,
-            bytes_done: int,
-            total_bytes: int,
-            part: Optional[int] = None,
-            total_parts: Optional[int] = None,
-        ) -> None:
-            if part is None and total_parts is None:
-                match = re.search(r"\[(\d+)/(\d+)\]", stage_msg)
-                if match:
-                    part = int(match.group(1))
-                    total_parts = int(match.group(2))
-
-            pct = round((bytes_done / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
-            progress_payload = {
+        with app.state._runtime_download_lock:
+            if getattr(app.state, "is_runtime_downloading", False):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Runtime download is already in progress",
+                )
+            prev_status = getattr(app.state, "last_runtime_download_status", None)
+            app.state.is_runtime_downloading = True
+            app.state.last_runtime_download_status = {
                 "installed": False,
                 "is_downloading": True,
                 "tag": PINNED_LLAMA_BUILD,
-                "backend": target_backend,
+                "backend": initial_backend,
                 "executable_path": None,
-                "expected_path": str(expected_path),
-                "message": stage_msg,
-                "bytes_downloaded": bytes_done,
-                "total_bytes": total_bytes,
-                "percent": pct,
-                "part": part,
-                "total_parts": total_parts,
+                "expected_path": None,
+                "message": "Starting runtime download...",
+                "bytes_downloaded": 0,
+                "total_bytes": 0,
+                "percent": 0.0,
+                "part": None,
+                "total_parts": None,
                 "error": None,
             }
-            app.state.last_runtime_download_status = progress_payload
-            app_orchestrator.broadcast("runtime_download_progress", progress_payload)
 
-        on_progress("Starting runtime download...", 0, 0)
+        try:
+            target_backend = getattr(settings, "managed_backend_override", "auto")
+            if target_backend == "auto":
+                profile = await asyncio.to_thread(get_cached_hardware_profile, blocking=True)
+                target_backend = profile.recommended_backend if profile else "cpu"
+            target_backend = str(target_backend).lower()
 
-        def _bg_runtime_download() -> None:
-            try:
-                installed = ensure_runtime(
-                    backend=target_backend,
-                    tag=PINNED_LLAMA_BUILD,
-                    progress_callback=on_progress,
-                )
-                success_payload = {
-                    "installed": True,
-                    "is_downloading": False,
-                    "tag": PINNED_LLAMA_BUILD,
-                    "backend": target_backend,
-                    "executable_path": str(installed),
-                    "expected_path": str(expected_path),
-                    "message": "Runtime downloaded and verified successfully.",
-                    "bytes_downloaded": 0,
-                    "total_bytes": 0,
-                    "percent": 100.0,
-                    "part": None,
-                    "total_parts": None,
-                    "error": None,
-                }
-                app.state.is_runtime_downloading = False
-                app.state.last_runtime_download_status = success_payload
-                app_orchestrator.broadcast("runtime_download_progress", success_payload)
-            except Exception as exc:
-                logger.exception("Background runtime download encountered an error: %s", exc)
-                err_payload = {
+            expected_path = get_runtime_dir(PINNED_LLAMA_BUILD, target_backend) / _get_exe_name()
+
+            def on_progress(
+                stage_msg: str,
+                bytes_done: int,
+                total_bytes: int,
+                part: Optional[int] = None,
+                total_parts: Optional[int] = None,
+            ) -> None:
+                if part is None and total_parts is None:
+                    match = re.search(r"\[(\d+)/(\d+)\]", stage_msg)
+                    if match:
+                        part = int(match.group(1))
+                        total_parts = int(match.group(2))
+
+                pct = round((bytes_done / total_bytes) * 100.0, 1) if total_bytes > 0 else 0.0
+                progress_payload = {
                     "installed": False,
-                    "is_downloading": False,
+                    "is_downloading": True,
                     "tag": PINNED_LLAMA_BUILD,
                     "backend": target_backend,
                     "executable_path": None,
                     "expected_path": str(expected_path),
-                    "message": f"Download failed: {exc}",
-                    "bytes_downloaded": 0,
-                    "total_bytes": 0,
-                    "percent": 0.0,
-                    "part": None,
-                    "total_parts": None,
-                    "error": str(exc),
+                    "message": stage_msg,
+                    "bytes_downloaded": bytes_done,
+                    "total_bytes": total_bytes,
+                    "percent": pct,
+                    "part": part,
+                    "total_parts": total_parts,
+                    "error": None,
                 }
-                app.state.is_runtime_downloading = False
-                app.state.last_runtime_download_status = err_payload
-                app_orchestrator.broadcast("runtime_download_progress", err_payload)
-            finally:
-                app.state.is_runtime_downloading = False
+                with app.state._runtime_download_lock:
+                    app.state.last_runtime_download_status = progress_payload
+                app_orchestrator.broadcast("runtime_download_progress", progress_payload)
 
-        thread = threading.Thread(
-            target=_bg_runtime_download,
-            daemon=True,
-            name="AksaraSight-RuntimeDownloadWorker",
-        )
-        thread.start()
+            on_progress("Starting runtime download...", 0, 0)
+
+            def _bg_runtime_download() -> None:
+                try:
+                    installed = ensure_runtime(
+                        backend=target_backend,
+                        tag=PINNED_LLAMA_BUILD,
+                        progress_callback=on_progress,
+                    )
+                    success_payload = {
+                        "installed": True,
+                        "is_downloading": False,
+                        "tag": PINNED_LLAMA_BUILD,
+                        "backend": target_backend,
+                        "executable_path": str(installed),
+                        "expected_path": str(expected_path),
+                        "message": "Runtime downloaded and verified successfully.",
+                        "bytes_downloaded": 0,
+                        "total_bytes": 0,
+                        "percent": 100.0,
+                        "part": None,
+                        "total_parts": None,
+                        "error": None,
+                    }
+                    with app.state._runtime_download_lock:
+                        app.state.is_runtime_downloading = False
+                        app.state.last_runtime_download_status = success_payload
+                    app_orchestrator.broadcast("runtime_download_progress", success_payload)
+                except Exception as exc:
+                    logger.exception("Background runtime download encountered an error: %s", exc)
+                    err_payload = {
+                        "installed": False,
+                        "is_downloading": False,
+                        "tag": PINNED_LLAMA_BUILD,
+                        "backend": target_backend,
+                        "executable_path": None,
+                        "expected_path": str(expected_path),
+                        "message": f"Download failed: {exc}",
+                        "bytes_downloaded": 0,
+                        "total_bytes": 0,
+                        "percent": 0.0,
+                        "part": None,
+                        "total_parts": None,
+                        "error": str(exc),
+                    }
+                    with app.state._runtime_download_lock:
+                        app.state.is_runtime_downloading = False
+                        app.state.last_runtime_download_status = err_payload
+                    app_orchestrator.broadcast("runtime_download_progress", err_payload)
+                finally:
+                    with app.state._runtime_download_lock:
+                        app.state.is_runtime_downloading = False
+
+            thread = threading.Thread(
+                target=_bg_runtime_download,
+                daemon=True,
+                name="AksaraSight-RuntimeDownloadWorker",
+            )
+            thread.start()
+        except BaseException:
+            with app.state._runtime_download_lock:
+                app.state.is_runtime_downloading = False
+                app.state.last_runtime_download_status = prev_status
+            raise
 
         return {"started": True, "message": "Runtime download initiated"}
 

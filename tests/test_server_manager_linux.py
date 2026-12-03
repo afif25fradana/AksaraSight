@@ -406,12 +406,17 @@ def win32_job_object_env(monkeypatch: pytest.MonkeyPatch):
     """Fixture that reloads core.job_object under sys.platform == 'win32' with mocked kernel32."""
     import ctypes
     import importlib
-    import types
 
     mock_k32 = MagicMock()
-    mock_windll = types.SimpleNamespace(kernel32=mock_k32)
+
+    def fake_windll(name: str, use_last_error: bool = False):
+        assert name == "kernel32"
+        assert use_last_error is True
+        return mock_k32
+
     monkeypatch.setattr("sys.platform", "win32")
-    monkeypatch.setattr(ctypes, "windll", mock_windll, raising=False)
+    monkeypatch.setattr(ctypes, "WinDLL", fake_windll, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
 
     import core.job_object
     importlib.reload(core.job_object)
@@ -482,12 +487,14 @@ def test_win32_job_object_assign_process_success(win32_job_object_env) -> None:
 
 
 def test_win32_job_object_assign_process_failure_logs_warning(
-    win32_job_object_env, caplog: pytest.LogCaptureFixture
+    win32_job_object_env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """_assign_process_to_job logs warning with Win32 error code when assignment fails."""
+    import ctypes
+
     job_obj, mock_k32 = win32_job_object_env
     mock_k32.AssignProcessToJobObject.return_value = 0
-    mock_k32.GetLastError.return_value = 5
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
 
     assigned = job_obj._assign_process_to_job(101, 202)
     assert assigned is False

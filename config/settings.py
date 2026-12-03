@@ -15,6 +15,8 @@ VALID_BACKENDS: Set[str] = {"llama-cpp", "ollama", "vllm"}
 VALID_RUNTIME_MODES: Set[str] = {"managed", "custom"}
 VALID_MANAGED_BACKENDS: Set[str] = {"auto", "cuda", "vulkan", "cpu"}
 LOOPBACK_HOSTS: Set[str] = {"localhost", "127.0.0.1", "::1"}
+DEFAULT_MODEL_REPO: str = "PaddlePaddle/PaddleOCR-VL-1.6-GGUF"
+_LEGACY_PINNED_MODEL_REPOS: frozenset[str] = frozenset({"ggml-org/glm-ocr-gguf", "glm-ocr-gguf"})
 
 
 def _resolve_default_env_path() -> Path:
@@ -92,7 +94,7 @@ class Settings:
     runtime_mode: str = "managed"
     managed_backend_override: str = "auto"
     llama_server_path: Optional[str] = None
-    model_repo: str = "PaddlePaddle/PaddleOCR-VL-1.6-GGUF"
+    model_repo: str = DEFAULT_MODEL_REPO
     auto_start_server: bool = False
     dpi: int = 100
     max_pages: Optional[int] = None
@@ -287,7 +289,14 @@ class Settings:
         raw_backend_override = _get_env_with_fallback("OCR_MANAGED_BACKEND_OVERRIDE", "MANAGED_BACKEND_OVERRIDE", "auto")
         managed_backend_override = raw_backend_override.strip().lower() if raw_backend_override else "auto"
 
-        model_repo = _get_env_with_fallback("OCR_MODEL_REPO", "MODEL_REPO", "PaddlePaddle/PaddleOCR-VL-1.6-GGUF")
+        model_repo = _get_env_with_fallback("OCR_MODEL_REPO", "MODEL_REPO", DEFAULT_MODEL_REPO)
+        if isinstance(model_repo, str) and model_repo.strip().lower() in _LEGACY_PINNED_MODEL_REPOS:
+            logger.warning(
+                "Legacy model_repo '%s' is deprecated; migrating to '%s'.",
+                model_repo.strip(),
+                DEFAULT_MODEL_REPO,
+            )
+            model_repo = DEFAULT_MODEL_REPO
         auto_start = _to_bool(_get_env_with_fallback("OCR_AUTO_START_SERVER", "AUTO_START_SERVER", "false"))
 
         raw_dpi = _get_env_with_fallback("OCR_DPI", "DPI", "100")

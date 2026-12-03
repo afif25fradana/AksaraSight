@@ -62,6 +62,7 @@ class ServerStatusInfo:
     message: str
     endpoint: str = "http://127.0.0.1:8080/v1"
     recent_logs: List[str] = field(default_factory=list)
+    pid: Optional[int] = None
 
 
 def resolve_base_url(endpoint: str) -> str:
@@ -300,13 +301,7 @@ class ServerManager:
     def get_status_info(self) -> ServerStatusInfo:
         """Return a structured snapshot of current server state and logs."""
         with self._lock:
-            return ServerStatusInfo(
-                status=self._status,
-                ownership=self._ownership,
-                message=self._last_message,
-                endpoint=self.settings.local_endpoint,
-                recent_logs=list(self._log_buffer),
-            )
+            return self._build_status_info_locked()
 
     def get_recent_logs(self, max_lines: int = 50) -> List[str]:
         """Return the most recent lines captured from server stdout/stderr."""
@@ -396,12 +391,16 @@ class ServerManager:
             if probe_status == ServerStatus.READY:
                 self._status = ServerStatus.READY
                 if self._process is None:
+                    if self._ownership != ServerOwnership.EXTERNAL:
+                        self._log_buffer.clear()
                     self._ownership = ServerOwnership.EXTERNAL
                 self._last_message = probe_msg
 
             elif probe_status == ServerStatus.STARTING:
                 self._status = ServerStatus.STARTING
                 if self._process is None:
+                    if self._ownership != ServerOwnership.EXTERNAL:
+                        self._log_buffer.clear()
                     self._ownership = ServerOwnership.EXTERNAL
                 self._last_message = probe_msg
 
@@ -424,12 +423,18 @@ class ServerManager:
 
     def _build_status_info_locked(self) -> ServerStatusInfo:
         """Internal helper to construct ServerStatusInfo while holding self._lock."""
+        pid = (
+            self._process.pid
+            if (self._process is not None and self._process.poll() is None)
+            else None
+        )
         return ServerStatusInfo(
             status=self._status,
             ownership=self._ownership,
             message=self._last_message,
             endpoint=self.settings.local_endpoint,
             recent_logs=list(self._log_buffer),
+            pid=pid,
         )
 
     def _notify_lifecycle_change(
@@ -487,10 +492,18 @@ class ServerManager:
         """
         callback: Optional[Callable[[], None]] = None
         with self._lifecycle_lock:
+            stale_job_handle: Optional[int] = None
             with self._lock:
                 existing_proc = self._process
-            if existing_proc is not None and existing_proc.poll() is None:
-                raise RuntimeError("A managed server process is already running.")
+                if existing_proc is not None:
+                    if existing_proc.poll() is None:
+                        raise RuntimeError("A managed server process is already running.")
+                    stale_job_handle = self._job_handle
+                    self._process = None
+                    self._job_handle = None
+                    self._ownership = ServerOwnership.NONE
+            if sys.platform == "win32" and stale_job_handle is not None:
+                _close_job_handle(stale_job_handle)
 
             # Check if a compatible server is already running
             active_ep = endpoint or self.settings.local_endpoint
@@ -542,6 +555,8 @@ class ServerManager:
                     logger.info("Server already running on %s; adopting as external", active_ep)
 
                 with self._lock:
+                    if self._ownership != ServerOwnership.EXTERNAL:
+                        self._log_buffer.clear()
                     self._ownership = ServerOwnership.EXTERNAL
                     self._status = cur_status
                     self._last_message = f"Connected to existing server ({model_detail})"
@@ -745,8 +760,9 @@ class ServerManager:
                     # Attach to Windows Job Object with KILL_ON_JOB_CLOSE
                     if sys.platform == "win32" and hasattr(proc, "_handle") and proc._handle:
                         job_handle = _create_kill_on_close_job()
-                        if job_handle:
-                            _assign_process_to_job(job_handle, int(proc._handle))
+                        if job_handle and not _assign_process_to_job(job_handle, int(proc._handle)):
+                            _close_job_handle(job_handle)
+                            job_handle = None
 
                     # Start non-blocking stdout reader thread
                     def _drain_stdout(p: subprocess.Popen) -> None:

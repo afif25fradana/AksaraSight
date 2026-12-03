@@ -1823,43 +1823,63 @@ def test_server_manager_start_port_in_use_preflight_fails(tmp_path):
 
 
 
-def test_job_object_win32_failure_branches(monkeypatch):
-    """Verify core.job_object handles Win32 API failures and exceptions gracefully."""
+def test_job_object_win32_failure_branches(monkeypatch, caplog):
+    """Verify core.job_object uses WinDLL(use_last_error=True), get_last_error(), and _close_job_handle."""
     import core.job_object as jo
 
     if sys.platform == "win32":
         import ctypes
-        k32 = ctypes.windll.kernel32
+        from ctypes import wintypes
+
+        mock_k32 = MagicMock()
+        windll_calls = []
+
+        def fake_windll(name, use_last_error=False):
+            windll_calls.append((name, use_last_error))
+            return mock_k32
+
+        monkeypatch.setattr(ctypes, "WinDLL", fake_windll)
 
         # 1. CreateJobObjectW returns 0/NULL
-        monkeypatch.setattr(k32, "CreateJobObjectW", lambda sec, name: 0)
+        mock_k32.CreateJobObjectW.return_value = 0
         assert jo._create_kill_on_close_job() is None
+        assert ("kernel32", True) in windll_calls
 
-        # 2. SetInformationJobObject returns False
+        # 2. SetInformationJobObject returns False with 64-bit handle -> closes via _close_job_handle
         closed = []
-        monkeypatch.setattr(k32, "CreateJobObjectW", lambda sec, name: 1234)
-        monkeypatch.setattr(k32, "SetInformationJobObject", lambda h, info_class, ptr, size: False)
-        monkeypatch.setattr(k32, "CloseHandle", lambda h: closed.append(h) or True)
+        handle_64 = 0x1_0000_0001
+        mock_k32.CreateJobObjectW.return_value = handle_64
+        mock_k32.SetInformationJobObject.return_value = False
+        mock_k32.CloseHandle.side_effect = lambda h: closed.append(h) or True
         assert jo._create_kill_on_close_job() is None
-        assert 1234 in closed
+        assert handle_64 in closed
+        assert mock_k32.CloseHandle.argtypes == [wintypes.HANDLE]
 
         # 3. CreateJobObjectW raises unexpected exception
-        def _boom(*args):
-            raise OSError("Access denied")
-        monkeypatch.setattr(k32, "CreateJobObjectW", _boom)
+        mock_k32.CreateJobObjectW.side_effect = OSError("Access denied")
         assert jo._create_kill_on_close_job() is None
+        mock_k32.CreateJobObjectW.side_effect = None
 
-        # 4. AssignProcessToJobObject returns False
-        monkeypatch.setattr(k32, "AssignProcessToJobObject", lambda j, p: False)
-        monkeypatch.setattr(k32, "GetLastError", lambda: 5)
-        assert jo._assign_process_to_job(1234, 5678) is False
+        # 4. AssignProcessToJobObject returns False -> reads ctypes.get_last_error()
+        mock_k32.AssignProcessToJobObject.return_value = False
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: 5)
+        with caplog.at_level(logging.WARNING):
+            assert jo._assign_process_to_job(1234, 5678) is False
+        assert any("Win32 error 5" in r.message for r in caplog.records)
 
         # 5. AssignProcessToJobObject raises unexpected exception
-        monkeypatch.setattr(k32, "AssignProcessToJobObject", _boom)
+        mock_k32.AssignProcessToJobObject.side_effect = OSError("Access violation")
         assert jo._assign_process_to_job(1234, 5678) is False
 
-        # 6. CloseHandle raises exception
-        monkeypatch.setattr(k32, "CloseHandle", _boom)
+        # 6. CloseHandle returns False -> logs debug without raising; raising also does not raise
+        mock_k32.CloseHandle.side_effect = None
+        mock_k32.CloseHandle.return_value = False
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            jo._close_job_handle(1234)
+        assert any("CloseHandle" in r.message for r in caplog.records)
+
+        mock_k32.CloseHandle.side_effect = OSError("Boom")
         jo._close_job_handle(1234)  # Must not raise
 
 
@@ -1876,3 +1896,121 @@ def test_job_object_non_win32_stubs(monkeypatch):
     assert fake_mod._create_kill_on_close_job() is None
     assert fake_mod._assign_process_to_job(123, 456) is False
     fake_mod._close_job_handle(123)
+
+
+def test_start_cleans_dead_process_and_job_handle_on_external_adoption():
+    """Verify start() clears dead _process, closes stale _job_handle, and clears _log_buffer on external adoption."""
+    mgr = ServerManager()
+    dead_proc = MagicMock()
+    dead_proc.poll.return_value = 1
+    mgr._process = dead_proc
+    mgr._job_handle = 777
+    mgr._ownership = ServerOwnership.MANAGED
+    mgr._log_buffer.append("stale managed log")
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {"data": [{"id": "PaddleOCR-VL-1.6-GGUF"}]}
+
+    closed_handles = []
+    with (
+        patch.object(sys, "platform", "win32"),
+        patch("core.server_manager._close_job_handle", side_effect=closed_handles.append),
+        patch("core.server_manager.probe_server_health", return_value=(ServerStatus.READY, "healthy")),
+        patch.object(mgr._session, "get", return_value=mock_resp),
+    ):
+        mgr.start()
+        assert closed_handles == [777]
+        assert mgr._process is None
+        assert mgr._job_handle is None
+        assert mgr.ownership == ServerOwnership.EXTERNAL
+        assert len(mgr._log_buffer) == 0
+
+        info = mgr.poll_status()
+        assert info.ownership == ServerOwnership.EXTERNAL
+    mgr.shutdown()
+
+
+def test_start_cleans_dead_process_and_job_handle_on_managed_restart(tmp_path):
+    """Verify start() closes stale _job_handle from dead managed process before launching a new one."""
+    fake_exe = tmp_path / "llama-server.exe"
+    fake_exe.write_bytes(b"MZ")
+    mgr = ServerManager(settings=Settings(runtime_mode="custom", llama_server_path=str(fake_exe)))
+    dead_proc = MagicMock()
+    dead_proc.poll.return_value = 1
+    mgr._process = dead_proc
+    mgr._job_handle = 888
+    mgr._ownership = ServerOwnership.MANAGED
+
+    new_proc = MagicMock()
+    new_proc.poll.return_value = None
+    new_proc.pid = 4321
+    new_proc._handle = 1234
+    new_proc.stdout = None
+
+    closed_handles = []
+    try:
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch("core.server_manager._close_job_handle", side_effect=closed_handles.append),
+            patch("core.server_manager._create_kill_on_close_job", return_value=999),
+            patch("core.server_manager._assign_process_to_job", return_value=True),
+            patch("core.server_manager.probe_server_health", return_value=(ServerStatus.OFFLINE, "offline")),
+            patch("subprocess.Popen", return_value=new_proc),
+        ):
+            mgr.start()
+        assert 888 in closed_handles
+        assert mgr._job_handle == 999
+        assert mgr.get_status_info().pid == 4321
+    finally:
+        with mgr._lock:
+            mgr._process = None
+            mgr._job_handle = None
+        mgr.shutdown()
+
+
+def test_start_closes_job_handle_when_assign_process_fails(tmp_path):
+    """Verify start() closes and clears job_handle if _assign_process_to_job returns False."""
+    fake_exe = tmp_path / "llama-server.exe"
+    fake_exe.write_bytes(b"MZ")
+    mgr = ServerManager(settings=Settings(runtime_mode="custom", llama_server_path=str(fake_exe)))
+
+    new_proc = MagicMock()
+    new_proc.poll.return_value = None
+    new_proc.pid = 2468
+    new_proc._handle = 1234
+    new_proc.stdout = None
+
+    closed_handles = []
+    try:
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch("core.server_manager._close_job_handle", side_effect=closed_handles.append),
+            patch("core.server_manager._create_kill_on_close_job", return_value=555),
+            patch("core.server_manager._assign_process_to_job", return_value=False),
+            patch("core.server_manager.probe_server_health", return_value=(ServerStatus.OFFLINE, "offline")),
+            patch("subprocess.Popen", return_value=new_proc),
+        ):
+            mgr.start()
+        assert closed_handles == [555]
+        assert mgr._job_handle is None
+    finally:
+        with mgr._lock:
+            mgr._process = None
+            mgr._job_handle = None
+        mgr.shutdown()
+
+
+def test_poll_status_clears_log_buffer_on_external_transition():
+    """Verify poll_status() clears stale _log_buffer when transitioning into ServerOwnership.EXTERNAL."""
+    mgr = ServerManager()
+    mgr._log_buffer.append("stale previous log")
+    mgr._ownership = ServerOwnership.NONE
+    try:
+        with patch("core.server_manager.probe_server_health", return_value=(ServerStatus.READY, "healthy")):
+            info = mgr.poll_status()
+        assert info.ownership == ServerOwnership.EXTERNAL
+        assert info.recent_logs == []
+        assert len(mgr._log_buffer) == 0
+    finally:
+        mgr.shutdown()

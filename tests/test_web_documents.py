@@ -1841,3 +1841,169 @@ def test_orchestrator_worker_loop_full_success_lifecycle(tmp_path: Path) -> None
         assert comp["status_note"] is None
     finally:
         orchestrator.stop()
+
+
+def test_orchestrator_recovers_from_job_config_and_post_processing_crash(tmp_path: Path) -> None:
+    """Verify JobConfig validation crash and pre-terminal post-processing crash keep worker alive."""
+    sample_png = tmp_path / "sample_recovery.png"
+    sample_png.write_bytes(_create_sample_png_bytes())
+
+    mock_eng = MockEngine()
+    orchestrator = WebOrchestrator(engine=mock_eng)
+
+    try:
+        # 1. Pre-try JobConfig crash (invalid prompt_mode bypassing HTTP validation)
+        bad_cfg_job = JobState(
+            job_id="job-bad-config",
+            filename="sample_recovery.png",
+            file_path=sample_png,
+            page_count=1,
+            status=JobStatus.UPLOADED,
+            prompt_mode="nonexistent_mode",
+        )
+        orchestrator.register_job(bad_cfg_job)
+        orchestrator.enqueue("job-bad-config", prompt_mode="nonexistent_mode")
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            j = orchestrator.get_job("job-bad-config")
+            if j and j.status == JobStatus.FAILED and not orchestrator.is_busy():
+                break
+            time.sleep(0.02)
+
+        j1 = orchestrator.get_job("job-bad-config")
+        assert j1 is not None
+        assert j1.status == JobStatus.FAILED
+        assert orchestrator.is_busy() is False
+        assert orchestrator.is_processing() is False
+        assert orchestrator._worker_thread is not None and orchestrator._worker_thread.is_alive()
+
+        # 2. Pre-terminal post-processing crash (result.pages raises RuntimeError)
+        class BrokenResult:
+            status = CoreJobStatus.SUCCESS
+            aborted = False
+
+            @property
+            def pages(self):
+                raise RuntimeError("corrupt result.pages")
+
+        orig_process = mock_eng.process_document
+        mock_eng.process_document = lambda *a, **k: BrokenResult()
+
+        bad_post_job = JobState(
+            job_id="job-bad-post",
+            filename="sample_recovery.png",
+            file_path=sample_png,
+            page_count=1,
+            status=JobStatus.UPLOADED,
+        )
+        orchestrator.register_job(bad_post_job)
+        orchestrator.enqueue("job-bad-post")
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            j = orchestrator.get_job("job-bad-post")
+            if j and j.status == JobStatus.FAILED and not orchestrator.is_busy():
+                break
+            time.sleep(0.02)
+
+        j2 = orchestrator.get_job("job-bad-post")
+        assert j2 is not None
+        assert j2.status == JobStatus.FAILED
+        assert "corrupt result.pages" in (j2.error or "")
+        assert orchestrator.is_busy() is False
+        assert orchestrator.is_processing() is False
+        assert orchestrator._worker_thread.is_alive()
+
+        # 3. Subsequent valid job still succeeds
+        mock_eng.process_document = orig_process
+        good_job = JobState(
+            job_id="job-after-recovery",
+            filename="sample_recovery.png",
+            file_path=sample_png,
+            page_count=1,
+            status=JobStatus.UPLOADED,
+        )
+        orchestrator.register_job(good_job)
+        orchestrator.enqueue("job-after-recovery")
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            j = orchestrator.get_job("job-after-recovery")
+            if j and j.status == JobStatus.SUCCESS and not orchestrator.is_busy():
+                break
+            time.sleep(0.02)
+
+        j3 = orchestrator.get_job("job-after-recovery")
+        assert j3 is not None
+        assert j3.status == JobStatus.SUCCESS
+    finally:
+        orchestrator.stop()
+
+
+def test_orchestrator_preserves_success_when_completed_broadcast_raises(tmp_path: Path) -> None:
+    """Verify broadcast('completed', ...) failure does not overwrite SUCCESS or kill worker."""
+    sample_png = tmp_path / "sample_bcast_err.png"
+    sample_png.write_bytes(_create_sample_png_bytes())
+
+    mock_eng = MockEngine()
+    orchestrator = WebOrchestrator(engine=mock_eng)
+    orig_broadcast = orchestrator.broadcast
+    completed_seen = threading.Event()
+
+    def failing_completed_broadcast(event_type: str, data: Dict[str, Any]) -> None:
+        if event_type == "completed":
+            completed_seen.set()
+            raise RuntimeError("sse broadcast failed")
+        orig_broadcast(event_type, data)
+
+    orchestrator.broadcast = failing_completed_broadcast
+
+    try:
+        job1 = JobState(
+            job_id="job-bcast-err",
+            filename="sample_bcast_err.png",
+            file_path=sample_png,
+            page_count=1,
+            status=JobStatus.UPLOADED,
+        )
+        orchestrator.register_job(job1)
+        orchestrator.enqueue("job-bcast-err")
+
+        assert completed_seen.wait(timeout=5.0)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if not orchestrator.is_busy() and not orchestrator.is_processing():
+                break
+            time.sleep(0.02)
+
+        j1 = orchestrator.get_job("job-bcast-err")
+        assert j1 is not None
+        assert j1.status == JobStatus.SUCCESS
+        assert orchestrator.is_busy() is False
+        assert orchestrator.is_processing() is False
+        assert orchestrator._worker_thread is not None and orchestrator._worker_thread.is_alive()
+
+        orchestrator.broadcast = orig_broadcast
+        job2 = JobState(
+            job_id="job-after-bcast-err",
+            filename="sample_bcast_err.png",
+            file_path=sample_png,
+            page_count=1,
+            status=JobStatus.UPLOADED,
+        )
+        orchestrator.register_job(job2)
+        orchestrator.enqueue("job-after-bcast-err")
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            j = orchestrator.get_job("job-after-bcast-err")
+            if j and j.status == JobStatus.SUCCESS:
+                break
+            time.sleep(0.02)
+
+        j2 = orchestrator.get_job("job-after-bcast-err")
+        assert j2 is not None
+        assert j2.status == JobStatus.SUCCESS
+    finally:
+        orchestrator.stop()

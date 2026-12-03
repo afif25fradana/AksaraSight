@@ -53,14 +53,22 @@ if sys.platform == "win32":
     _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
     _JobObjectExtendedLimitInformation = 9
 
+    def _get_kernel32():
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        return k32
+
     def _create_kill_on_close_job() -> Optional[int]:
         """Create a Win32 Job Object configured to terminate member processes on handle close."""
         try:
-            k32 = ctypes.windll.kernel32
-            k32.CreateJobObjectW.restype = wintypes.HANDLE
-            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-            k32.SetInformationJobObject.restype = wintypes.BOOL
-            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            k32 = _get_kernel32()
 
             job = k32.CreateJobObjectW(None, None)
             if not job:
@@ -75,7 +83,7 @@ if sys.platform == "win32":
                 ctypes.sizeof(info),
             )
             if not success:
-                k32.CloseHandle(job)
+                _close_job_handle(job)
                 return None
             return job
         except Exception as exc:
@@ -85,12 +93,10 @@ if sys.platform == "win32":
     def _assign_process_to_job(job_handle: int, process_handle: int) -> bool:
         """Assign a process handle to a Win32 Job Object with non-silent warning fallback."""
         try:
-            k32 = ctypes.windll.kernel32
-            k32.AssignProcessToJobObject.restype = wintypes.BOOL
-            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32 = _get_kernel32()
             ret = k32.AssignProcessToJobObject(job_handle, process_handle)
             if not ret:
-                err = k32.GetLastError()
+                err = ctypes.get_last_error()
                 logger.warning(
                     "Failed to assign server process to Windows Job Object (Win32 error %d). "
                     "Falling back to standard software lifecycle hooks.",
@@ -105,12 +111,11 @@ if sys.platform == "win32":
     def _close_job_handle(job_handle: int) -> None:
         """Close a Win32 Job Object handle."""
         try:
-            k32 = ctypes.windll.kernel32
-            k32.CloseHandle.restype = wintypes.BOOL
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            k32.CloseHandle(job_handle)
-        except Exception:
-            pass
+            k32 = _get_kernel32()
+            if not k32.CloseHandle(job_handle):
+                logger.debug("CloseHandle returned False for job handle %r", job_handle)
+        except Exception as exc:
+            logger.debug("Failed to close job handle %r: %s", job_handle, exc)
 
 else:
     def _create_kill_on_close_job() -> Optional[int]:

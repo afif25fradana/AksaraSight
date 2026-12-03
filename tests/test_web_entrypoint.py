@@ -1,9 +1,11 @@
 """Tests for Web lifespan, CLI entrypoint, port conflict, and logging isolation."""
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 import sys
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -198,6 +200,7 @@ def test_setup_frozen_logging_idempotency_and_oserror_resilience(
     original_handlers = list(root_logger.handlers)
     original_level = root_logger.level
     original_excepthook = sys.excepthook
+    original_thread_excepthook = threading.excepthook
 
     try:
         log_path_1 = _setup_frozen_logging()
@@ -229,6 +232,7 @@ def test_setup_frozen_logging_idempotency_and_oserror_resilience(
         root_logger.handlers = original_handlers
         root_logger.setLevel(original_level)
         sys.excepthook = original_excepthook
+        threading.excepthook = original_thread_excepthook
 
 
 def test_frozen_logging_web_and_core_debug_levels(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -621,4 +625,114 @@ def test_setup_frozen_logging_redirects_sys_stdin(monkeypatch, tmp_path):
         web_main._setup_frozen_logging()
         assert sys.stdin is not None
         assert sys.stdin.read() == ""
+
+
+def test_setup_frozen_logging_installs_threading_excepthook_and_strips_xdg_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify whitespace XDG_STATE_HOME falls back to ~/.local/state and threading.excepthook logs crashes."""
+    import web.__main__ as web_main
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setenv("XDG_STATE_HOME", "   ")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    with _isolated_frozen_logging_state():
+        linux_log_path = web_main._setup_frozen_logging()
+        assert linux_log_path == tmp_path / ".local" / "state" / "aksarasight" / "logs" / "app.log"
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    orig_thread_hook = threading.excepthook
+
+    with _isolated_frozen_logging_state():
+        win_log_path = web_main._setup_frozen_logging()
+        assert win_log_path is not None
+        assert threading.excepthook is not orig_thread_hook
+
+        def _crash_thread():
+            raise RuntimeError("boom in worker thread")
+
+        def _exit_thread():
+            raise SystemExit(1)
+
+        t1 = threading.Thread(target=_crash_thread, name="CrashingWorker")
+        t1.start()
+        t1.join(timeout=5.0)
+
+        t2 = threading.Thread(target=_exit_thread, name="ExitingWorker")
+        t2.start()
+        t2.join(timeout=5.0)
+
+        for h in logging.getLogger().handlers:
+            h.flush()
+        log_text = win_log_path.read_text(encoding="utf-8")
+        assert "boom in worker thread" in log_text
+        assert "ExitingWorker" not in log_text
+
+    assert threading.excepthook is orig_thread_hook
+
+
+def test_lifespan_auto_start_existing_server_logs_match_ownership(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify lifespan logs 'adopted as external' only when ownership == ServerOwnership.EXTERNAL."""
+    from core.server_manager import ServerOwnership
+    from tests.web_fixtures import MockServerManager
+
+    async def _run_lifespan(app_obj):
+        async with app_obj.router.lifespan_context(app_obj):
+            pass
+
+    # 1. ServerStatus.ERROR + ServerOwnership.NONE -> warning, never 'adopted as external'
+    settings_err = Settings(auto_start_server=True)
+    mgr_err = MockServerManager(
+        status=ServerStatus.ERROR,
+        ownership=ServerOwnership.NONE,
+        message="Health check HTTP 503",
+        settings=settings_err,
+    )
+    app_err = create_app(settings=settings_err, server_manager=mgr_err, upload_dir=tmp_path)
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO),
+        patch("web.app.probe_server_health", return_value=(ServerStatus.ERROR, "Health check HTTP 503")),
+    ):
+        asyncio.run(_run_lifespan(app_err))
+    assert "adopted as external" not in caplog.text
+    assert any(r.levelno >= logging.WARNING for r in caplog.records)
+
+    # 2. Probe STARTING -> poll_status resolves OFFLINE / NONE -> non-adoption info, never 'adopted as external'
+    mgr_none = MockServerManager(
+        status=ServerStatus.OFFLINE,
+        ownership=ServerOwnership.NONE,
+        message="Server is stopped",
+        settings=settings_err,
+    )
+    app_none = create_app(settings=settings_err, server_manager=mgr_none, upload_dir=tmp_path)
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO),
+        patch("web.app.probe_server_health", return_value=(ServerStatus.STARTING, "starting")),
+    ):
+        asyncio.run(_run_lifespan(app_none))
+    assert "adopted as external" not in caplog.text
+
+    # 3. ServerStatus.READY + ServerOwnership.EXTERNAL -> logs 'adopted as external'
+    mgr_ext = MockServerManager(
+        status=ServerStatus.READY,
+        ownership=ServerOwnership.EXTERNAL,
+        message="healthy",
+        settings=settings_err,
+    )
+    app_ext = create_app(settings=settings_err, server_manager=mgr_ext, upload_dir=tmp_path)
+    caplog.clear()
+    with (
+        caplog.at_level(logging.INFO),
+        patch("web.app.probe_server_health", return_value=(ServerStatus.READY, "healthy")),
+    ):
+        asyncio.run(_run_lifespan(app_ext))
+    assert "adopted as external" in caplog.text
 

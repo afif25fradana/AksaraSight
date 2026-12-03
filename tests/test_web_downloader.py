@@ -796,3 +796,171 @@ def test_runtime_download_error_branch(tmp_path: Path, monkeypatch: pytest.Monke
         assert getattr(app.state, "is_runtime_downloading", False) is False
     finally:
         orchestrator.stop()
+
+
+def test_runtime_download_concurrent_post_while_hardware_probe_blocks_returns_409(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify concurrent POST /api/runtime/download during gated hardware probe returns 409 and clean status."""
+    from core.hardware import HardwareProfile
+
+    mock_engine = MockEngine()
+    orchestrator = WebOrchestrator(engine=mock_engine)
+    app = create_app(engine=mock_engine, orchestrator=orchestrator, upload_dir=tmp_path)
+    app.state.last_runtime_download_status = {
+        "installed": False,
+        "is_downloading": False,
+        "error": "previous failure",
+        "message": "Download failed: previous failure",
+    }
+
+    probe_entered = threading.Event()
+    probe_release = threading.Event()
+    probe_calls = []
+
+    def gated_hw_profile(*args: Any, **kwargs: Any) -> HardwareProfile:
+        probe_calls.append(1)
+        if len(probe_calls) == 1:
+            probe_entered.set()
+            probe_release.wait(timeout=5.0)
+        return HardwareProfile(
+            cpu_name="MockCPU",
+            recommended_backend="cpu",
+        )
+
+    ensure_calls = []
+    ensure_done = threading.Event()
+
+    def fake_ensure_runtime(*args: Any, **kwargs: Any) -> Path:
+        ensure_calls.append(kwargs.get("backend"))
+        ensure_done.set()
+        return tmp_path / "llama-server.exe"
+
+    monkeypatch.setattr("web.app.get_cached_hardware_profile", gated_hw_profile)
+    monkeypatch.setattr("web.app.ensure_runtime", fake_ensure_runtime)
+
+    async def _invoke(method: str, path: str, body: bytes = b"") -> tuple[int, bytes]:
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.1"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("latin-1"),
+            "query_string": b"",
+            "headers": [(b"host", b"127.0.0.1:8000"), (b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 12345),
+            "server": ("127.0.0.1", 8000),
+        }
+        status_code = 0
+        chunks = []
+
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        async def send(msg):
+            nonlocal status_code
+            if msg["type"] == "http.response.start":
+                status_code = msg["status"]
+            elif msg["type"] == "http.response.body":
+                chunks.append(msg.get("body", b""))
+
+        await app(scope, receive, send)
+        return status_code, b"".join(chunks)
+
+    async def _run() -> None:
+        task1 = asyncio.create_task(_invoke("POST", "/api/runtime/download", b"{}"))
+        await asyncio.to_thread(probe_entered.wait, 5.0)
+
+        status2, _ = await _invoke("POST", "/api/runtime/download", b"{}")
+        assert status2 == 409
+
+        status_get, body_get = await _invoke("GET", "/api/runtime/status")
+        assert status_get == 200
+        st_data = json.loads(body_get.decode("utf-8"))
+        assert st_data["is_downloading"] is True
+        assert st_data["error"] is None
+        assert st_data["message"] == "Starting runtime download..."
+
+        probe_release.set()
+        status1, _ = await task1
+        assert status1 == 202
+
+    try:
+        asyncio.run(_run())
+        assert ensure_done.wait(timeout=5.0)
+        assert len(ensure_calls) == 1
+    finally:
+        probe_release.set()
+        orchestrator.stop()
+
+
+def test_runtime_download_rollback_on_pre_thread_failure_and_cancelled_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify pre-thread RuntimeError and CancelledError roll back flag/prev_status and re-raise."""
+    mock_engine = MockEngine()
+    orchestrator = WebOrchestrator(engine=mock_engine)
+    app = create_app(engine=mock_engine, orchestrator=orchestrator, upload_dir=tmp_path)
+    prev_status = {
+        "installed": False,
+        "is_downloading": False,
+        "error": "prior error",
+        "message": "Download failed: prior error",
+    }
+    app.state.last_runtime_download_status = dict(prev_status)
+    client = AsgiClient(app)
+
+    try:
+        # 1. RuntimeError in hardware probe
+        monkeypatch.setattr(
+            "web.app.get_cached_hardware_profile",
+            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("hw probe failed")),
+        )
+        with pytest.raises(RuntimeError, match="hw probe failed"):
+            client.post(
+                "/api/runtime/download",
+                headers={"content-type": "application/json"},
+                body=b"{}",
+            )
+        assert app.state.is_runtime_downloading is False
+        assert app.state.last_runtime_download_status == prev_status
+
+        # 2. CancelledError in pre-thread await
+        monkeypatch.setattr(
+            "web.app.get_cached_hardware_profile",
+            lambda *a, **k: (_ for _ in ()).throw(asyncio.CancelledError()),
+        )
+        with pytest.raises(asyncio.CancelledError):
+            client.post(
+                "/api/runtime/download",
+                headers={"content-type": "application/json"},
+                body=b"{}",
+            )
+        assert app.state.is_runtime_downloading is False
+        assert app.state.last_runtime_download_status == prev_status
+
+        # 3. RuntimeError during worker Thread creation (after is_runtime_downloading=True)
+        monkeypatch.setattr(
+            "web.app.get_cached_hardware_profile",
+            lambda *a, **k: None,
+        )
+        orig_thread_cls = threading.Thread
+
+        def failing_worker_thread(*args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("name") == "AksaraSight-RuntimeDownloadWorker":
+                raise RuntimeError("cannot start thread")
+            return orig_thread_cls(*args, **kwargs)
+
+        monkeypatch.setattr("web.app.threading.Thread", failing_worker_thread)
+        with pytest.raises(RuntimeError, match="cannot start thread"):
+            client.post(
+                "/api/runtime/download",
+                headers={"content-type": "application/json"},
+                body=b"{}",
+            )
+        assert app.state.is_runtime_downloading is False
+        assert app.state.last_runtime_download_status == prev_status
+    finally:
+        orchestrator.stop()

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 from typing import Any, Callable, Dict, List, Optional
 import uuid
 import zipfile
@@ -26,6 +27,9 @@ import requests
 from core.hardware import PINNED_LLAMA_BUILD
 
 logger = logging.getLogger(__name__)
+
+_ERROR_MODE_LOCK = threading.Lock()
+_ENSURE_RUNTIME_LOCK = threading.Lock()
 
 # Official GitHub repository for prebuilt llama.cpp binaries
 GITHUB_REPO_OWNER = "ggerganov"
@@ -288,8 +292,8 @@ def download_and_verify_asset(
                         if progress_callback:
                             try:
                                 progress_callback(bytes_downloaded, total_bytes)
-                            except Exception:
-                                pass
+                            except Exception as cb_exc:
+                                logger.debug("Download progress callback failed: %s", cb_exc)
 
     except Exception as down_exc:
         if part_path.exists():
@@ -532,22 +536,6 @@ def validate_runtime_binary(exe_path: Path) -> bool:
     if not exe_path.is_file():
         return False
 
-    # Suppress Windows crash-report dialogs (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)
-    prev_mode = None
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            # Query existing mode to preserve any existing process flags (e.g. SEM_NOOPENFILEERRORBOX)
-            prev_mode = ctypes.windll.kernel32.GetErrorMode()
-            # 0x0001 = SEM_FAILCRITICALERRORS, 0x0002 = SEM_NOGPFAULTERRORBOX
-            ctypes.windll.kernel32.SetErrorMode(prev_mode | 0x0001 | 0x0002)
-        except Exception:
-            try:
-                import ctypes
-                prev_mode = ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
-            except Exception:
-                pass
-
     run_kwargs: Dict[str, Any] = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
@@ -569,40 +557,57 @@ def validate_runtime_binary(exe_path: Path) -> bool:
         sub_env["LD_LIBRARY_PATH"] = ":".join(valid_paths)
         run_kwargs["env"] = sub_env
 
-
-    try:
-        # Try --version first, then -h
-        for flag in ("--version", "-h"):
-            try:
-                res = subprocess.run(
-                    [str(exe_path), flag],
-                    **run_kwargs,
-                )
-                if res.returncode == 0:
-                    return True
-                # Detect missing DLL (STATUS_DLL_NOT_FOUND = 0xC0000135 on Windows)
-                if (res.returncode & 0xFFFFFFFF) == 0xC0000135:
-                    raise RuntimeValidationError(
-                        "Runtime failed to launch because Microsoft Visual C++ 2015–2022 Redistributable (x64) is missing. "
-                        "Please install the free Microsoft Visual C++ Redistributable (x64) from Microsoft and retry."
-                    )
-            except subprocess.TimeoutExpired:
-                logger.warning("Runtime validation timed out after 5.0s for %s with %s", exe_path, flag)
-                # On hang/timeout, abort immediately; do not wait another 5s for -h
-                return False
-            except RuntimeValidationError:
-                raise
-            except Exception as exc:
-                logger.debug("Runtime validation check '%s' failed: %s", flag, exc)
-
-        return False
-    finally:
-        if prev_mode is not None:
+    with _ERROR_MODE_LOCK:
+        # Suppress Windows crash-report dialogs (SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)
+        prev_mode = None
+        if sys.platform == "win32":
             try:
                 import ctypes
-                ctypes.windll.kernel32.SetErrorMode(prev_mode)
-            except Exception:
-                pass
+                # Query existing mode to preserve any existing process flags (e.g. SEM_NOOPENFILEERRORBOX)
+                prev_mode = ctypes.windll.kernel32.GetErrorMode()
+                # 0x0001 = SEM_FAILCRITICALERRORS, 0x0002 = SEM_NOGPFAULTERRORBOX
+                ctypes.windll.kernel32.SetErrorMode(prev_mode | 0x0001 | 0x0002)
+            except Exception as err_exc:
+                logger.debug("GetErrorMode unavailable, using SetErrorMode directly: %s", err_exc)
+                try:
+                    import ctypes
+                    prev_mode = ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+                except Exception as set_exc:
+                    logger.debug("Failed to set Win32 error mode: %s", set_exc)
+
+        try:
+            # Try --version first, then -h
+            for flag in ("--version", "-h"):
+                try:
+                    res = subprocess.run(
+                        [str(exe_path), flag],
+                        **run_kwargs,
+                    )
+                    if res.returncode == 0:
+                        return True
+                    # Detect missing DLL (STATUS_DLL_NOT_FOUND = 0xC0000135 on Windows)
+                    if (res.returncode & 0xFFFFFFFF) == 0xC0000135:
+                        raise RuntimeValidationError(
+                            "Runtime failed to launch because Microsoft Visual C++ 2015–2022 Redistributable (x64) is missing. "
+                            "Please install the free Microsoft Visual C++ Redistributable (x64) from Microsoft and retry."
+                        )
+                except subprocess.TimeoutExpired:
+                    logger.warning("Runtime validation timed out after 5.0s for %s with %s", exe_path, flag)
+                    # On hang/timeout, abort immediately; do not wait another 5s for -h
+                    return False
+                except RuntimeValidationError:
+                    raise
+                except Exception as exc:
+                    logger.debug("Runtime validation check '%s' failed: %s", flag, exc)
+
+            return False
+        finally:
+            if prev_mode is not None:
+                try:
+                    import ctypes
+                    ctypes.windll.kernel32.SetErrorMode(prev_mode)
+                except Exception as restore_exc:
+                    logger.debug("Failed to restore Win32 error mode: %s", restore_exc)
 
 
 def is_runtime_installed(tag: str = PINNED_LLAMA_BUILD, backend: str = "cuda") -> bool:
@@ -617,6 +622,8 @@ def is_runtime_installed(tag: str = PINNED_LLAMA_BUILD, backend: str = "cuda") -
     Returns:
         bool: True if fully installed and ready for immediate launch.
     """
+    tag = tag.strip()
+    backend = backend.strip()
     if tag.lower() in ("cuda", "vulkan", "cpu") and backend.lower() not in ("cuda", "vulkan", "cpu"):
         tag, backend = backend, tag
 
@@ -631,14 +638,16 @@ def is_runtime_installed(tag: str = PINNED_LLAMA_BUILD, backend: str = "cuda") -
         manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
         if manifest_data.get("tag") == tag and manifest_data.get("backend") == backend.lower():
             return True
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Failed to read runtime manifest %s: %s", manifest_path, exc)
 
     return False
 
 
 def get_installed_runtime_path(tag: str = PINNED_LLAMA_BUILD, backend: str = "cuda") -> Optional[Path]:
     """Return the absolute path to the installed llama-server executable, or None."""
+    tag = tag.strip()
+    backend = backend.strip()
     if tag.lower() in ("cuda", "vulkan", "cpu") and backend.lower() not in ("cuda", "vulkan", "cpu"):
         tag, backend = backend, tag
 
@@ -718,139 +727,146 @@ def ensure_runtime(
                 return existing
             logger.warning("Installed runtime at %s failed binary validation; re-downloading...", existing)
 
-    runtime_dir = get_runtime_dir(clean_tag, clean_backend)
-    base_dir = get_runtime_base_dir()
-    downloads_dir = base_dir / "downloads"
-    staging_dir = base_dir / f"staging_{clean_tag}_{clean_backend}_{uuid.uuid4().hex[:8]}"
-    downloaded_archives: List[Path] = []
+    with _ENSURE_RUNTIME_LOCK:
+        if not force:
+            existing = get_installed_runtime_path(clean_tag, clean_backend)
+            if existing is not None and validate_runtime_binary(existing):
+                logger.info("Runtime %s-%s already installed and verified at %s", clean_tag, clean_backend, existing)
+                return existing
 
-    exe_name = _get_exe_name()
+        runtime_dir = get_runtime_dir(clean_tag, clean_backend)
+        base_dir = get_runtime_base_dir()
+        downloads_dir = base_dir / "downloads"
+        staging_dir = base_dir / f"staging_{clean_tag}_{clean_backend}_{uuid.uuid4().hex[:8]}"
+        downloaded_archives: List[Path] = []
 
-    try:
-        required_names = resolve_asset_names(clean_backend, clean_tag)
+        exe_name = _get_exe_name()
 
-        if progress_callback:
-            progress_callback("Resolving release assets...", 0, 0)
+        try:
+            required_names = resolve_asset_names(clean_backend, clean_tag)
 
-        assets_metadata = fetch_release_assets_metadata(clean_tag, session=session)
+            if progress_callback:
+                progress_callback("Resolving release assets...", 0, 0)
 
-        for asset_name in required_names:
-            if asset_name not in assets_metadata:
-                raise RuntimeDownloadError(
-                    f"Required release asset '{asset_name}' not found in GitHub release '{clean_tag}'"
+            assets_metadata = fetch_release_assets_metadata(clean_tag, session=session)
+
+            for asset_name in required_names:
+                if asset_name not in assets_metadata:
+                    raise RuntimeDownloadError(
+                        f"Required release asset '{asset_name}' not found in GitHub release '{clean_tag}'"
+                    )
+
+            # Pre-flight disk space assertion before download and extraction
+            total_download_bytes = sum(assets_metadata[name].size for name in required_names)
+            required_space = max(total_download_bytes * 3, 150 * 1024 * 1024)
+            downloads_dir.mkdir(parents=True, exist_ok=True)
+            disk_stat = shutil.disk_usage(downloads_dir)
+            if disk_stat.free < required_space:
+                raise OSError(
+                    f"Insufficient disk space for runtime download: {disk_stat.free} bytes available, "
+                    f"{required_space} bytes required"
                 )
 
-        # Pre-flight disk space assertion before download and extraction
-        total_download_bytes = sum(assets_metadata[name].size for name in required_names)
-        required_space = max(total_download_bytes * 3, 150 * 1024 * 1024)
-        downloads_dir.mkdir(parents=True, exist_ok=True)
-        disk_stat = shutil.disk_usage(downloads_dir)
-        if disk_stat.free < required_space:
-            raise OSError(
-                f"Insufficient disk space for runtime download: {disk_stat.free} bytes available, "
-                f"{required_space} bytes required"
-            )
+            total_assets = len(required_names)
+            for idx, asset_name in enumerate(required_names, 1):
+                asset_info = assets_metadata[asset_name]
 
-        total_assets = len(required_names)
-        for idx, asset_name in enumerate(required_names, 1):
-            asset_info = assets_metadata[asset_name]
+                def _asset_progress(done: int, total: int, _name: str = asset_name, _idx: int = idx) -> None:
+                    if progress_callback:
+                        msg = (
+                            f"Downloading [{_idx}/{total_assets}] {_name}..."
+                            if total_assets > 1
+                            else f"Downloading {_name}..."
+                        )
+                        try:
+                            progress_callback(msg, done, total, part=_idx, total_parts=total_assets)
+                        except TypeError:
+                            progress_callback(msg, done, total)
 
-            def _asset_progress(done: int, total: int, _name: str = asset_name, _idx: int = idx) -> None:
+                archive_path = download_and_verify_asset(
+                    asset=asset_info,
+                    dest_dir=downloads_dir,
+                    session=session,
+                    progress_callback=_asset_progress,
+                )
+                downloaded_archives.append(archive_path)
+
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            staging_dir.mkdir(parents=True, exist_ok=True)
+
+            total_archives = len(downloaded_archives)
+            for idx, archive in enumerate(downloaded_archives, 1):
                 if progress_callback:
                     msg = (
-                        f"Downloading [{_idx}/{total_assets}] {_name}..."
-                        if total_assets > 1
-                        else f"Downloading {_name}..."
+                        f"Extracting [{idx}/{total_archives}] {archive.name}..."
+                        if total_archives > 1
+                        else f"Extracting {archive.name}..."
                     )
                     try:
-                        progress_callback(msg, done, total, part=_idx, total_parts=total_assets)
+                        progress_callback(msg, 0, 0, part=idx, total_parts=total_archives)
                     except TypeError:
-                        progress_callback(msg, done, total)
+                        progress_callback(msg, 0, 0)
+                safe_extract_archive(archive, staging_dir)
 
-            archive_path = download_and_verify_asset(
-                asset=asset_info,
-                dest_dir=downloads_dir,
-                session=session,
-                progress_callback=_asset_progress,
-            )
-            downloaded_archives.append(archive_path)
-
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        staging_dir.mkdir(parents=True, exist_ok=True)
-
-        total_archives = len(downloaded_archives)
-        for idx, archive in enumerate(downloaded_archives, 1):
-            if progress_callback:
-                msg = (
-                    f"Extracting [{idx}/{total_archives}] {archive.name}..."
-                    if total_archives > 1
-                    else f"Extracting {archive.name}..."
-                )
+            staging_exe = staging_dir / exe_name
+            if not sys.platform.startswith("win32") and staging_exe.exists():
                 try:
-                    progress_callback(msg, 0, 0, part=idx, total_parts=total_archives)
-                except TypeError:
-                    progress_callback(msg, 0, 0)
-            safe_extract_archive(archive, staging_dir)
+                    os.chmod(staging_exe, staging_exe.stat().st_mode | 0o755)
+                except OSError:
+                    pass
+            if not staging_exe.is_file():
+                raise RuntimeValidationError(
+                    f"Extraction completed but executable '{exe_name}' was not found in archive."
+                )
 
-        staging_exe = staging_dir / exe_name
-        if not sys.platform.startswith("win32") and staging_exe.exists():
-            try:
-                os.chmod(staging_exe, staging_exe.stat().st_mode | 0o755)
-            except OSError:
-                pass
-        if not staging_exe.is_file():
-            raise RuntimeValidationError(
-                f"Extraction completed but executable '{exe_name}' was not found in archive."
-            )
+            if progress_callback:
+                progress_callback("Verifying runtime binary...", 0, 0)
 
-        if progress_callback:
-            progress_callback("Verifying runtime binary...", 0, 0)
+            if not validate_runtime_binary(staging_exe):
+                raise RuntimeValidationError(
+                    f"Runtime binary verification failed: '{staging_exe}' failed to execute. "
+                    "Check for missing system dependencies or driver incompatibility."
+                )
 
-        if not validate_runtime_binary(staging_exe):
-            raise RuntimeValidationError(
-                f"Runtime binary verification failed: '{staging_exe}' failed to execute. "
-                "Check for missing system dependencies or driver incompatibility."
-            )
+            manifest = {
+                "tag": clean_tag,
+                "backend": clean_backend,
+                "executable": exe_name,
+                "installed_at": datetime.now(timezone.utc).isoformat(),
+                "assets": required_names,
+            }
+            manifest_path = staging_dir / "manifest.json"
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
-        manifest = {
-            "tag": clean_tag,
-            "backend": clean_backend,
-            "executable": exe_name,
-            "installed_at": datetime.now(timezone.utc).isoformat(),
-            "assets": required_names,
-        }
-        manifest_path = staging_dir / "manifest.json"
-        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-
-        if runtime_dir.exists():
-            backup_dir = base_dir / f"{runtime_dir.name}_old_{uuid.uuid4().hex[:6]}"
-            runtime_dir.rename(backup_dir)
-            try:
+            if runtime_dir.exists():
+                backup_dir = base_dir / f"{runtime_dir.name}_old_{uuid.uuid4().hex[:6]}"
+                runtime_dir.rename(backup_dir)
+                try:
+                    staging_dir.rename(runtime_dir)
+                    shutil.rmtree(backup_dir, ignore_errors=True)
+                except Exception:
+                    if backup_dir.exists() and not runtime_dir.exists():
+                        backup_dir.rename(runtime_dir)
+                    raise
+            else:
                 staging_dir.rename(runtime_dir)
-                shutil.rmtree(backup_dir, ignore_errors=True)
-            except Exception:
-                if backup_dir.exists() and not runtime_dir.exists():
-                    backup_dir.rename(runtime_dir)
-                raise
-        else:
-            staging_dir.rename(runtime_dir)
 
-        final_exe = runtime_dir / exe_name
-        logger.info("Managed runtime successfully installed: %s", final_exe)
-        return final_exe
+            final_exe = runtime_dir / exe_name
+            logger.info("Managed runtime successfully installed: %s", final_exe)
+            return final_exe
 
-    except Exception as exc:
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        logger.error("Failed to ensure runtime %s-%s: %s", clean_tag, clean_backend, exc)
-        raise
-    finally:
-        # Clean up temporary downloaded archive files unconditionally (hygiene on success & failure)
-        for archive in downloaded_archives:
-            try:
-                if archive.is_file():
-                    archive.unlink()
-            except Exception as cleanup_err:
-                logger.debug("Failed to remove downloaded archive %s: %s", archive, cleanup_err)
+        except Exception as exc:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            logger.error("Failed to ensure runtime %s-%s: %s", clean_tag, clean_backend, exc)
+            raise
+        finally:
+            # Clean up temporary downloaded archive files unconditionally (hygiene on success & failure)
+            for archive in downloaded_archives:
+                try:
+                    if archive.is_file():
+                        archive.unlink()
+                except Exception as cleanup_err:
+                    logger.debug("Failed to remove downloaded archive %s: %s", archive, cleanup_err)
 

@@ -176,12 +176,12 @@ def _setup_frozen_logging() -> Optional[Path]:
     log_file: Optional[Path] = None
     try:
         app_data = os.environ.get("LOCALAPPDATA")
-        if app_data:
-            base_dir = Path(app_data)
+        if app_data and app_data.strip():
+            base_dir = Path(app_data.strip())
             log_dir = base_dir / "AksaraSight" / "logs"
         elif sys.platform != "win32":
             xdg_state = os.environ.get("XDG_STATE_HOME")
-            base_dir = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
+            base_dir = Path(xdg_state.strip()) if (xdg_state and xdg_state.strip()) else (Path.home() / ".local" / "state")
             log_dir = base_dir / "aksarasight" / "logs"
         else:
             base_dir = Path.home() / "AppData" / "Local"
@@ -223,6 +223,18 @@ def _setup_frozen_logging() -> Optional[Path]:
         )
 
     sys.excepthook = _handle_unhandled_exception
+
+    def _handle_thread_exception(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is not None and issubclass(args.exc_type, SystemExit):
+            return
+        thread_name = args.thread.name if args.thread is not None else "unknown"
+        logging.getLogger("crash").critical(
+            "Unhandled exception in thread %s",
+            thread_name,
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    threading.excepthook = _handle_thread_exception
     logging.getLogger("app").info("Frozen application started (v%s)", __version__)
 
     return log_file

@@ -1052,4 +1052,164 @@ def test_download_and_verify_asset_ephemeral_session_closed(tmp_path: Path) -> N
         mock_instance.close.assert_called_once()
 
 
+def test_validate_runtime_binary_serializes_error_mode_across_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify concurrent validate_runtime_binary calls serialize SetErrorMode mutation/restoration."""
+    import ctypes
+    import threading
+    import types
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0, raising=False)
+    exe = tmp_path / "llama-server.exe"
+    exe.write_bytes(b"MZ...")
+
+    mode_state = {"val": 0}
+    in_flight = {"cur": 0, "max": 0}
+    t1_entered = threading.Event()
+    observed_initial_modes = []
+
+    class FakeKernel32:
+        def GetErrorMode(self):
+            return mode_state["val"]
+
+        def SetErrorMode(self, new_mode):
+            old = mode_state["val"]
+            mode_state["val"] = new_mode
+            return old
+
+    monkeypatch.setattr(ctypes, "windll", types.SimpleNamespace(kernel32=FakeKernel32()), raising=False)
+
+    def fake_run(*args, **kwargs):
+        observed_initial_modes.append(mode_state["val"])
+        in_flight["cur"] += 1
+        in_flight["max"] = max(in_flight["max"], in_flight["cur"])
+        if not t1_entered.is_set():
+            t1_entered.set()
+            import time
+            time.sleep(0.08)
+        in_flight["cur"] -= 1
+        return MagicMock(returncode=0)
+
+    results = []
+    with patch("subprocess.run", side_effect=fake_run):
+        t1 = threading.Thread(target=lambda: results.append(validate_runtime_binary(exe)))
+        t2 = threading.Thread(target=lambda: (t1_entered.wait(timeout=2.0), results.append(validate_runtime_binary(exe))))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+    assert results == [True, True]
+    assert in_flight["max"] == 1
+    assert mode_state["val"] == 0
+
+
+def test_ensure_runtime_serializes_concurrent_downloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify concurrent ensure_runtime calls serialize and reuse the installed runtime on re-check."""
+    import threading
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    exe_name = "llama-server.exe"
+    zip_bytes = _create_test_zip({exe_name: b"mock cpu bin"})
+    digest = hashlib.sha256(zip_bytes).hexdigest()
+    asset_name = "llama-b11361-bin-win-cpu-x64.zip"
+    mock_meta = {
+        asset_name: ReleaseAssetInfo(
+            name=asset_name,
+            download_url="https://mock/cpu.zip",
+            size=len(zip_bytes),
+            digest=f"sha256:{digest}",
+        )
+    }
+
+    t1_entered = threading.Event()
+    download_calls = []
+
+    def fake_download(asset, dest_dir, session=None, progress_callback=None):
+        download_calls.append(asset.name)
+        t1_entered.set()
+        import time
+        time.sleep(0.08)
+        archive = dest_dir / asset.name
+        archive.write_bytes(zip_bytes)
+        return archive
+
+    results = []
+    with (
+        patch("core.runtime_manager.get_runtime_base_dir", return_value=tmp_path),
+        patch("core.runtime_manager.fetch_release_assets_metadata", return_value=mock_meta),
+        patch("core.runtime_manager.download_and_verify_asset", side_effect=fake_download),
+        patch("core.runtime_manager.validate_runtime_binary", return_value=True),
+    ):
+        t1 = threading.Thread(target=lambda: results.append(ensure_runtime(backend="cpu", tag="b11361")))
+        t2 = threading.Thread(
+            target=lambda: (t1_entered.wait(timeout=2.0), results.append(ensure_runtime(backend="cpu", tag="b11361")))
+        )
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+
+    assert len(results) == 2
+    assert len(download_calls) == 1
+
+
+def test_is_runtime_installed_strips_whitespace_and_logs_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify tag/backend whitespace stripping and debug logging on corrupt manifest or callback errors."""
+    import logging
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    with patch("core.runtime_manager.get_runtime_base_dir", return_value=tmp_path):
+        runtime_dir = get_runtime_dir("b11361", "cpu")
+        runtime_dir.mkdir(parents=True)
+        (runtime_dir / "llama-server.exe").write_bytes(b"bin")
+        (runtime_dir / "manifest.json").write_text(
+            json.dumps({"tag": "b11361", "backend": "cpu"}), encoding="utf-8"
+        )
+
+        assert is_runtime_installed(tag=" b11361 ", backend=" cpu ") is True
+        assert get_installed_runtime_path(tag=" b11361 ", backend=" cpu ") == runtime_dir / "llama-server.exe"
+
+        (runtime_dir / "manifest.json").write_text("{corrupt", encoding="utf-8")
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG):
+            assert is_runtime_installed(tag="b11361", backend="cpu") is False
+        assert len(caplog.records) >= 1
+
+    # download_and_verify_asset logs progress callback failure at debug level
+    payload = b"hello runtime"
+    digest = hashlib.sha256(payload).hexdigest()
+    asset = ReleaseAssetInfo(
+        name="llama-b11361-bin-win-cpu-x64.zip",
+        download_url="https://mock/cpu.zip",
+        size=len(payload),
+        digest=f"sha256:{digest}",
+    )
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.headers = {"Content-Length": str(len(payload))}
+    mock_resp.iter_content.return_value = [payload]
+    mock_resp.__enter__.return_value = mock_resp
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.get.return_value = mock_resp
+
+    def bad_cb(done, total):
+        raise RuntimeError("callback boom")
+
+    caplog.clear()
+    with (
+        caplog.at_level(logging.DEBUG),
+        patch.dict("core.runtime_manager.KNOWN_PINNED_HASHES", {asset.name: digest}),
+    ):
+        out = download_and_verify_asset(asset, tmp_path / "dl", session=mock_session, progress_callback=bad_cb)
+    assert out.is_file()
+    assert any("callback boom" in r.message for r in caplog.records)
+
+
 

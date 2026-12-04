@@ -25,9 +25,14 @@ AksaraSight runs inference entirely on your computer using PaddleOCR-VL-1.6 and 
 
 ## Getting Started
 
-### Option 1: Portable Windows Build (No Python needed)
+### Option 1: Portable Build (Windows & Linux, no Python needed)
 
-Download the pre-compiled portable zip package from the [Releases](https://github.com/afif25fradana/AksaraSight/releases) page (`AksaraSight-v<version>-windows-x64.zip`). Extract the folder and launch `AksaraSight.exe` to run the Web UI desktop workspace, or use `AksaraSight-CLI.exe` directly from PowerShell or Command Prompt. No Python installation required (requires standard [Microsoft Visual C++ 2015–2022 Redistributable x64](https://aka.ms/vs/17/release/vc_redist.x64.exe)).
+Download the pre-compiled portable archive for your OS from the [Releases](https://github.com/afif25fradana/AksaraSight/releases) page:
+
+- **Windows (x64)**: Download `AksaraSight-v<version>-windows-x64.zip`, extract it, and launch `AksaraSight.exe` for the Web UI desktop workspace or `AksaraSight-CLI.exe` from PowerShell/Command Prompt (requires [Microsoft Visual C++ 2015–2022 Redistributable x64](https://aka.ms/vs/17/release/vc_redist.x64.exe)).
+- **Linux (x86_64)**: Download `AksaraSight-v<version>-linux-x64.tar.gz`, extract it, and run `./AksaraSight` for the Web UI or `./AksaraSight-CLI` from your shell.
+
+Verify downloaded archives against the release's `SHA256SUMS.txt` before extracting (`sha256sum -c --ignore-missing SHA256SUMS.txt` on Linux, or `Get-FileHash <archive> -Algorithm SHA256` on Windows).
 
 ### Option 2: Running from source
 
@@ -63,7 +68,7 @@ Open your web browser and navigate to `http://127.0.0.1:8000`.
 
 ## First run walkthrough
 
-1. Open the application (`python -m web` or launch `AksaraSight.exe` on Windows). The desktop workspace window opens automatically (or navigate to `http://127.0.0.1:8000`).
+1. Open the application (`python -m web`, `AksaraSight.exe` on Windows, or `./AksaraSight` on Linux). The desktop workspace window opens automatically (or navigate to `http://127.0.0.1:8000`).
 2. Open **Settings** via the bottom NavRail gear icon or press `Ctrl+,`.
 3. Under *Runtime Binary Source*, select **Managed Local Runtime** and click **Download Runtime** (or verify the managed local runtime). Under *Model Weights Management*, click **Download Pinned Model** to retrieve the verified PaddleOCR-VL-1.6 model weights. The app detects your graphics card (or falls back to CPU) and downloads the verified build.
 
@@ -85,7 +90,7 @@ Notes on hardware, speed, and formatting:
 - **Hardware and testing**: I built and tested AksaraSight primarily on my personal laptop (NVIDIA GeForce RTX 3050 6GB Laptop GPU, 16 GB RAM). Dedicated GPU inference recommends at least 3.0 GB VRAM to allow display headroom under an 8,192 token context window. Systems with less than 3,000 MB VRAM trigger an advisory pre-flight notice and may require partial CPU offload. CPU fallback works reliably if you don't have a dedicated GPU, but processing takes longer. While the engine also supports Vulkan, I don't own extra test rigs or AMD/Intel graphics cards to verify every hardware combination myself. If you run into quirks on your setup, bug reports and feedback are very welcome!
 - **First-launch download**: The app itself is lightweight, but your initial setup needs an internet connection to download the local engine and model weights:
   - **PaddleOCR-VL-1.6 weights**: ~1.82 GB total (`PaddleOCR-VL-1.6-GGUF.gguf` ~936 MB + `PaddleOCR-VL-1.6-GGUF-mmproj.gguf` ~882 MB, pinned revision `511b0964`).
-  - **llama.cpp runtime**: ~26 MB for CPU, ~35 MB for Vulkan, or ~655 MB for NVIDIA CUDA.
+  - **llama.cpp runtime**: Platform-dependent archive sizes downloaded on demand (on Windows: ~26 MB for CPU, ~35 MB for Vulkan, or ~655 MB for NVIDIA CUDA; on Linux x86_64: Vulkan or CPU `.tar.gz` archives).
   Once downloaded, you can disconnect from the internet—all document processing runs 100% offline.
 - **Scan quality and image sizing**: Cleanly printed sheets, forms, and receipts parse reliably. Documents are automatically scaled to a 2048px bounding box before inference to protect your system from out-of-memory crashes. Heavily skewed photos, dark shadows, crumpled receipts, or messy handwriting will likely need manual review.
 - **Processing speed**: On my laptop GPU (RTX 3050), pages transcribe in about 2 to 3 seconds each. On CPU, it runs reliably, but expect roughly 15 to 30 seconds per page depending on your processor.

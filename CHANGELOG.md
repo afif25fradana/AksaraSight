@@ -4,7 +4,7 @@ A chronological overview of the development, architecture, security hardening, a
 
 ---
 
-## [1.4.0] - 2026-11-23
+## [Unreleased] (targeting v1.4.0)
 
 *Focus: Production engine migration to PaddleOCR-VL-1.6, WinUI 3 desktop workbench redesign, borderless Chromium app-mode launcher, in-process NVML GPU telemetry, vector branding, Linux platform support, and concurrency & reliability hardening.*
 
@@ -27,7 +27,8 @@ A chronological overview of the development, architecture, security hardening, a
 - **Dynamic Linker (`LD_LIBRARY_PATH`) Isolation & Prepending**: Prepended managed runtime binary directories to `LD_LIBRARY_PATH` during server spawn and binary validation with strict sanitization against empty elements (`::`), trailing colons, and relative paths.
 - **Linux Desktop & WSL2 Host Integration**: Added native file picker integration via `zenity` (with fallback to `kdialog`), folder reveal via `xdg-open` with return code validation, and headless WSL2 browser host bridging (`wslview -- <url>` and `powershell.exe Start-Process '{safe_url}'` with single-quote escaping and URL scheme validation).
 - **Portable Linux `.tar.gz` Packaging (`scripts/build_portable.py`)**: Added automated packaging of Linux ELF portable binaries (`AksaraSight` and `AksaraSight-CLI`) into `AksaraSight-v<version>-linux-x64.tar.gz` rooted at `AksaraSight/` with normalized root ownership (`uid=0, gid=0`) and `0o755` executable modes.
-- **Dual-OS CI Matrix in GitHub Actions (`.github/workflows/tests.yml` & `release.yml`)**: Added automated `test-linux` CI jobs across Python 3.12 and 3.14 on `ubuntu-latest` with `--cov-fail-under=89` gate parity, and automated `release-linux` artifact build and SHA-256 generation.
+- **Dual-OS CI Matrix & Release Pipeline (`.github/workflows/tests.yml`, `weekly.yml`, `release.yml`)**: Pinned Windows (`test-windows`) and Linux (`test-linux`) CI jobs to Python 3.12 with `--cov-fail-under=89` parity across both `tests.yml` and `weekly.yml`, added `verify-portable-build-linux` in `quay.io/pypa/manylinux_2_28_x86_64` via `uv`, and decoupled `release.yml` into `build-frontend`, parallel `build-windows` and `build-linux` (running `verify_frozen_build.py` and `verify_frozen_docx.py`), and an atomic draft `publish` job generating `SHA256SUMS.txt` (with `workflow_dispatch` support for build-only verification).
+- **Dependabot Auto-Merge Hardening (`.github/workflows/dependabot-automerge.yml`)**: Scoped workflow execution to `github.event.pull_request.user.login == 'dependabot[bot]'`, added per-PR concurrency cancellation, and captured `gh pr merge` stderr to warn on benign branch-protection status messages while failing on unexpected errors.
 
 ### Changed
 - **VRAM Diagnostic Baseline**: Calibrated recommended GPU VRAM threshold to 3.0 GB (3,000 MB) for an 8k context window; updated low-VRAM pre-flight warning to fire when detected VRAM is below 3,000 MB.
@@ -42,7 +43,7 @@ A chronological overview of the development, architecture, security hardening, a
 - **SSE Terminal Event Eviction on QueueFull**: Implemented `_safe_enqueue_event` in `web/orchestrator.py` evicting non-terminal events when queue capacity is reached, so terminal `completed`, `failed`, and `cancelled` events are not dropped.
 - **Model Download Concurrency Lock (HTTP 409)**: Guarded `POST /api/model/download` with HTTP 409 Conflict when local inference server is starting or ready, preventing Windows NTFS file-lock collisions (`[WinError 32]`).
 - **Windows TCP RST on HTTP 404 Requests**: Hoisted `Content-Length` parsing and drained unread incoming request bytes (`self.rfile.read(...)`) on HTTP 404 paths in loopback mock servers (`FakeOpenAIHandler`, `FakeOCRHandler`), eliminating `[WinError 10054]` Winsock resets on Windows.
-- **Mock Model Fixture Alignment**: Aligned test fixtures and mock models to PaddleOCR-VL-1.6 wire schemas while preserving backwards compatibility across legacy wire helpers.
+- **Mock Model Fixture & Frozen DOCX Parity Alignment**: Aligned test fixtures, mock models, and `scripts/verify_frozen_docx.py` `/models` responses to `PaddlePaddle/PaddleOCR-VL-1.6-GGUF` while preserving backwards compatibility across legacy wire helpers and cross-platform frozen binary paths.
 - **Shortcut Typing Isolation**: Guarded NavRail keyboard shortcuts against active user typing in input, textarea, select, or contentEditable elements.
 - **PID Recycling Guard in POSIX Termination**: Guarded `os.killpg()` against recycled PIDs and invalid groups by requiring `proc.poll() is None` and `target_pgid > 1`.
 - **WSL PowerShell Browser Opening Command Injection**: Replaced raw string interpolation with URL scheme validation (`urllib.parse.urlsplit`), control character rejection, and single-quote doubling (`safe_url = url.replace("'", "''")`).

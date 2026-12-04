@@ -4,7 +4,7 @@ React + TypeScript + Tailwind CSS workspace interface for AksaraSight.
 
 ## Prerequisites
 
-- Node.js >= 20.0.0 (Node 22 LTS recommended)
+- Node.js >= 22.0.0 (Node 22 LTS)
 - npm >= 9.0.0
 
 ## Development

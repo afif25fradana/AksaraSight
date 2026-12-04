@@ -67,7 +67,7 @@ class MockOCRHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.end_headers()
             self.wfile.write(
-                json.dumps({"data": [{"id": "ggml-org/GLM-OCR-GGUF"}]}).encode("utf-8")
+                json.dumps({"data": [{"id": "PaddlePaddle/PaddleOCR-VL-1.6-GGUF"}]}).encode("utf-8")
             )
         elif self.path.endswith("/health"):
             self.send_response(200)

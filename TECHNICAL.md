@@ -187,20 +187,20 @@ Fallback Response (CPU-only, unsupported GPU, or NVML missing):
 ### Settings & Configuration
 - `GET /api/settings`: Returns the active configuration dictionary (with sensitive paths sanitized).
 - `PATCH /api/settings`: Updates mutable runtime parameters (`backend`, `local_endpoint`, `allow_remote`, `runtime_mode`, `managed_backend_override`, `llama_server_path`, `dpi`, `max_image_dimension`, `max_tokens`, `timeout`, `max_retries`, `auto_start_server`, `model_repo`).
-- `POST /api/dialog/file`: Triggers a native Windows file or folder browse dialog to select binaries or directories.
+- `POST /api/dialog/file`: Triggers a native OS file dialog (WinForms on Windows, `zenity`/`kdialog` on Linux, `osascript` on macOS) to select a `llama-server` executable.
 
 ### Document Pipeline & Extraction
 - `GET /api/documents`: Lists all uploaded documents in the session queue.
-- `POST /api/documents`: Multipart upload for documents (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.bmp`, `.webp`).
+- `POST /api/documents`: Multipart upload for documents (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.tif`, `.bmp`, `.webp`).
 - `GET /api/documents/{job_id}/pages/{page}/preview`: Renders and returns a PNG page image preview.
-- `POST /api/documents/{job_id}/extract`: Enqueues document extraction with request payload `{"prompt_mode": "text"|"table"|"formula", "dpi": 100|150}`.
+- `POST /api/documents/{job_id}/extract`: Enqueues document extraction with optional JSON payload `{"prompt_mode": "text"|"table"|"formula", "dpi": int}` (`dpi` accepts `50–600`; UI presets offer `100`, `150`, and `200`).
 - `POST /api/documents/{job_id}/cancel`: Requests cooperative cancellation of an active extraction job (supports optional `?delete_file=true` to delete uploaded file on cancellation).
 - `DELETE /api/documents/{job_id}`: Removes a document from the queue and cleans up cached artifacts.
 
 ### Artifact Export & Output Management
 - `GET /api/documents/{job_id}/export?format=md|json|docx`: Downloads the converted document in the requested format.
 - `GET /api/output`: Lists previously exported files in the designated output folder.
-- `POST /api/output/open`: Opens the output folder or highlights a specific artifact in Windows File Explorer (optional payload `{"path": "filename.md"}`).
+- `POST /api/output/open`: Opens the output folder or reveals a specific artifact in the OS file manager (Windows File Explorer, `xdg-open` on Linux, or `open` on macOS; optional payload `{"path": "filename.md"}`).
 - `DELETE /api/output/{filename}`: Deletes an exported artifact from the output directory.
 
 ### Model & Runtime Management
@@ -219,11 +219,11 @@ The frontend and external scripts subscribe to real-time events over `GET /api/e
 | `queued` | `{"job_id": str}` | Emitted when a document enters the extraction queue. |
 | `started` | `{"job_id": str, "filename": str, "pages": int, "run_id": str}` | Emitted when OCR begins for a document. |
 | `page_progress` | `{"job_id": str, "page_number": int, "total_pages": int, "text": str, "latency": float, "tokens": int, "truncated": bool}` | Emitted as each page finishes rasterization or OCR. |
-| `completed` | `{"job_id": str, "pages": int, "total_pages": int}` | Emitted when full document finishes processing. |
+| `completed` | `{"job_id": str, "pages": int, "total_pages": int, "status": "success" or "partial", "truncated": bool, "truncated_pages": List[int], "status_note": Optional[str]}` | Emitted when full document finishes processing (`status_note` is `None` on full success or describes truncated pages on `"partial"`). |
 | `failed` | `{"job_id": str, "error": str}` | Emitted on unrecoverable processing or server disconnection errors. |
 | `cancelled` | `{"job_id": str}` | Emitted when a job is cooperatively halted. |
-| `model_download_progress` | `{"bytes_downloaded": int, "total_bytes": int, "percent": float, "speed": float, "is_downloading": bool, "active_file": Optional[str], "error": Optional[str]}` | Emitted during GGUF model file retrieval. |
-| `runtime_download_progress`| `{"bytes_downloaded": int, "total_bytes": int, "percent": float, "is_downloading": bool, "tag": str, "backend": str, "error": Optional[str]}` | Emitted during llama.cpp archive download/extraction. |
+| `model_download_progress` | `{"downloaded": int, "total": int, "bytes_downloaded": int, "total_bytes": int, "percent": float, "speed": float, "is_downloading": bool, "active_file": Optional[str], "error": Optional[str]}` (Note: `"speed"` defaults to `0.0` as `ModelDownloader.get_status()` omits transfer rate; terminal events add `"status"` as `"completed"`, `"cancelled"`, or `"error"`.) | Emitted during GGUF model file retrieval. |
+| `runtime_download_progress`| `{"installed": bool, "is_downloading": bool, "tag": str, "backend": str, "executable_path": Optional[str], "expected_path": str, "message": str, "bytes_downloaded": int, "total_bytes": int, "percent": float, "part": Optional[int], "total_parts": Optional[int], "error": Optional[str]}` | Emitted during llama.cpp archive download/extraction. |
 | `: ping` (comment) | None (raw comment `: ping\n\n`) | Keep-alive heartbeat comment emitted every 15 seconds. |
 
 ---
@@ -236,7 +236,7 @@ Settings are loaded from environment variables or a `.env` file via `config/sett
 | --- | --- | --- |
 | `OCR_RUNTIME_MODE` | `managed` | `managed` (auto-detect and supervise) or `custom` (manual external server). |
 | `OCR_MANAGED_BACKEND_OVERRIDE` | `auto` | Force managed backend: `auto`, `cuda`, `vulkan`, or `cpu`. |
-| `OCR_LLAMA_SERVER_PATH` | None | Absolute path to `llama-server.exe` when in `custom` mode. |
+| `OCR_LLAMA_SERVER_PATH` | None | Absolute path to `llama-server.exe` (Windows) or `llama-server` (Linux/macOS) when in `custom` mode. |
 | `OCR_MODEL_REPO` | `PaddlePaddle/PaddleOCR-VL-1.6-GGUF` | Hugging Face repository for GGUF model weights. |
 | `OCR_AUTO_START_SERVER` | `false` | Automatically start the managed server when the Web UI server starts. |
 | `OCR_BACKEND` | `llama-cpp` | Inference engine type: `llama-cpp`, `ollama`, or `vllm`. |
@@ -252,7 +252,7 @@ Settings are loaded from environment variables or a `.env` file via `config/sett
 | `AKSARA_ENV_FILE` | None | Optional custom path to load environment variables from. |
 | `HF_HOME` | None | Hugging Face cache root to discover existing local model weights. |
 
-> **Per-Job Extraction Overrides**: While `OCR_DPI` sets the global default, individual document extraction requests (`POST /api/documents/{job_id}/extract`) accept dynamic `dpi` (100 or 150) and `prompt_mode` (`text`, `table`, or `formula`) overrides.
+> **Per-Job Extraction Overrides**: While `OCR_DPI` sets the global default, individual document extraction requests (`POST /api/documents/{job_id}/extract`) accept dynamic `dpi` (`50–600`; UI presets offer `100`, `150`, and `200`) and `prompt_mode` (`text`, `table`, or `formula`) overrides.
 
 A documented template is provided in [`.env.example`](.env.example).
 
@@ -340,7 +340,7 @@ llama-server -m path/to/PaddleOCR-VL-1.6-GGUF.gguf --mmproj path/to/PaddleOCR-VL
 
 ### Application File Logging
 When running as a packaged desktop application, runtime logs are written directly to disk:
-- **Destination**: `%LOCALAPPDATA%\AksaraSight\logs\app.log`
+- **Destination**: `%LOCALAPPDATA%\AksaraSight\logs\app.log` on Windows; `$XDG_STATE_HOME/aksarasight/logs/app.log` (defaulting to `~/.local/state/aksarasight/logs/app.log`) on Linux.
 - **Log Level Routing**: The root logger is initialized at `INFO` to record operational lifecycle events. To capture diagnostic troubleshooting details without polluting logs with high-volume third-party library noise (such as `urllib3` or `PIL`), `DEBUG` logging is enabled for internal application namespaces (`web` and `core`). Unhandled crashes are intercepted via `sys.excepthook` and recorded with full tracebacks.
 - **Log Rotation Policy**: Log file growth is bounded using a `RotatingFileHandler` configured with a 5 MB maximum file size (`maxBytes=5242880`) and up to 3 backup archives (`backupCount=3`, preserving `app.log.1`, `app.log.2`, and `app.log.3`).
 - **Multi-Instance Concurrency on Windows**: Windows enforces mandatory file locks on open file handles. When two application instances run concurrently and share the same log file, log rotation cannot rename active log files (`PermissionError`). Python's logging handler catches this condition internally, deferring rotation until the secondary process releases its handle. Standard single-instance execution rotates logs cleanly without interruption.
@@ -372,21 +372,23 @@ cd ..
 ```
 
 ### Code Style & Linting
-CI lints the codebase with Ruff (`ruff check .`). No static type checker is configured or run.
+CI lints Python with Ruff (`ruff check .`; no Python static type checker is configured or run) and type-checks the TypeScript frontend with `npm run lint` (`tsc --noEmit` in `frontend/`).
 
 ### Build Verification Scripts
-For standalone binary distributions created with `scripts/build_portable.py`:
-- `python scripts/verify_frozen_build.py`: Validates CLI version output, offline hardware detection, input error handling, Web UI desktop server startup and HTTP endpoints, and file logging in `%LOCALAPPDATA%\AksaraSight\logs\app.log`.
+For standalone binary distributions created with `scripts/build_portable.py` (supporting both Windows and Linux, with optional `AKSARASIGHT_DIST_DIR` or CLI path override):
+- `python scripts/verify_frozen_build.py`: Validates CLI version output, offline hardware detection, input error handling, Web UI desktop server startup and HTTP endpoints, and file logging (`%LOCALAPPDATA%\AksaraSight\logs\app.log` on Windows; `$XDG_STATE_HOME/aksarasight/logs/app.log` on Linux).
 - `python scripts/verify_frozen_docx.py`: Asserts OOXML table structure, `_internal` asset bundling, and performs a 100% AST parity diff between source and frozen DOCX exports.
 
 ### Compiling Standalone Portable Distribution
-To bundle the application into a standalone Windows x64 distribution:
+To bundle the application into a standalone portable distribution:
 ```powershell
 # 1. Build React frontend production bundle
 cd frontend && npm ci && npm run build && cd ..
 
-# 2. Package standalone Windows distribution
+# 2. Package standalone distribution
 pip install -r requirements-build.txt
 python scripts/build_portable.py
 ```
-This produces `dist/AksaraSight-v<version>-windows-x64.zip` containing `AksaraSight.exe`, `AksaraSight-CLI.exe`, and the `_internal/` runtime directory.
+This produces `dist/AksaraSight-v<version>-windows-x64.zip` (`AksaraSight.exe`, `AksaraSight-CLI.exe`, `_internal/`) on Windows, or `dist/AksaraSight-v<version>-linux-x64.tar.gz` (`AksaraSight`, `AksaraSight-CLI`, `_internal/`) on Linux.
+
+In CI, tagged releases (`v*`) run `.github/workflows/release.yml` across decoupled jobs: `build-frontend` compiles `web/static/`, `build-windows` and `build-linux` (built inside `quay.io/pypa/manylinux_2_28_x86_64` with Python 3.12 via `uv`) each package and run `verify_frozen_build.py` and `verify_frozen_docx.py`, and `publish` generates `SHA256SUMS.txt` and creates or updates a draft GitHub Release with an integrity verification table.

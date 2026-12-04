@@ -1,9 +1,9 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec file for AksaraSight Local Portable Windows Distribution.
+"""PyInstaller spec file for AksaraSight Local Portable Distribution.
 
 Builds a unified, zero-installer portable bundle containing:
-1. AksaraSight.exe: Web UI Desktop Server (windowed mode, console=False).
-2. AksaraSight-CLI.exe: Command Line Interface (console mode, console=True).
+1. AksaraSight / AksaraSight.exe: Web UI Desktop Server (windowed mode, console=False).
+2. AksaraSight-CLI / AksaraSight-CLI.exe: Command Line Interface (console mode, console=True).
 Both executables reside in dist/AksaraSight/ and share dist/AksaraSight/_internal/.
 """
 
@@ -48,7 +48,7 @@ for pkg in ['pypdfium2', 'pypdfium2_raw', 'docx', 'markdown_it', 'mdurl', 'lxml'
     all_hiddenimports.extend(pkg_hiddenimports)
 
 # ------------------------------------------------------------------------------
-# 1. Target: Web UI Desktop Server (AksaraSight.exe, console mode, console=True)
+# 1. Target: Web UI Desktop Server (AksaraSight / AksaraSight.exe, windowed mode, console=False)
 # ------------------------------------------------------------------------------
 a_web = Analysis(
     ['web/__main__.py'],
@@ -88,7 +88,7 @@ exe_web = EXE(
 )
 
 # ------------------------------------------------------------------------------
-# 2. Target: Command Line Interface (AksaraSight-CLI.exe, console=True)
+# 2. Target: Command Line Interface (AksaraSight-CLI / AksaraSight-CLI.exe, console=True)
 # ------------------------------------------------------------------------------
 a_cli = Analysis(
     ['cli/main.py'],

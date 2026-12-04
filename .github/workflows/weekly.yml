@@ -16,9 +16,12 @@ jobs:
   security-audit:
     name: Dependency Vulnerability Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -46,6 +49,7 @@ jobs:
   test-windows:
     name: Windows Python ${{ matrix.python-version }} (Full Test Suite)
     runs-on: windows-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +57,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
@@ -84,6 +90,7 @@ jobs:
   test-linux:
     name: Linux Python ${{ matrix.python-version }} (Core & CLI Portability)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +98,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v7
@@ -100,20 +109,33 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Run test suite
-        run: python -m pytest --cov --cov-report=term-missing
+        run: python -m pytest --cov --cov-report=term-missing --cov-report=markdown:coverage-linux-${{ matrix.python-version }}.md --cov-fail-under=89
+
+      - name: Publish Coverage Table to Step Summary
+        if: always()
+        run: |
+          cov_file="coverage-linux-${{ matrix.python-version }}.md"
+          if [ -f "$cov_file" ]; then
+            echo "### Linux Python ${{ matrix.python-version }} Coverage Breakdown 📊" >> "$GITHUB_STEP_SUMMARY"
+            cat "$cov_file" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   verify-portable-build:
     name: Windows Portable Binary Build & Smoke Verification
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -137,3 +159,32 @@ jobs:
 
       - name: Verify frozen DOCX export parity
         run: python scripts/verify_frozen_docx.py
+
+  verify-portable-build-linux:
+    name: Linux Portable Binary Build & Smoke Verification
+    runs-on: ubuntu-24.04
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure git safe.directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Python 3.12 and packaging dependencies with uv
+        run: |
+          uv python install 3.12
+          uv venv --managed-python --python 3.12 .venv
+          uv pip install --python .venv/bin/python -r requirements.txt -r requirements-build.txt
+
+      - name: Build portable Linux distribution
+        run: .venv/bin/python scripts/build_portable.py
+
+      - name: Verify frozen CLI and headless Web UI server
+        run: .venv/bin/python scripts/verify_frozen_build.py
+
+      - name: Verify frozen DOCX export parity
+        run: .venv/bin/python scripts/verify_frozen_docx.py

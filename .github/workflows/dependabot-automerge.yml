@@ -6,11 +6,16 @@ permissions:
   contents: write
   pull-requests: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   dependabot-automerge:
     name: Enable Dependabot Auto-Merge
     runs-on: ubuntu-latest
-    if: github.actor == 'dependabot[bot]'
+    timeout-minutes: 5
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
     steps:
       - name: Fetch Dependabot metadata
         id: metadata
@@ -21,9 +26,18 @@ jobs:
       - name: Enable auto-merge for non-major updates
         if: steps.metadata.outputs.update-type != 'version-update:semver-major'
         run: |
-          gh pr merge --auto --squash "$PR_URL" || {
-            echo "::warning::Auto-merge could not be enabled (branch protection with required checks may not be active on main)."
-          }
+          set +e
+          err_out=$(gh pr merge --auto --squash "$PR_URL" 2>&1)
+          rc=$?
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            if printf '%s\n' "$err_out" | grep -qiE "is in clean status|Auto merge is not allowed|Protected branch|branch protection"; then
+              echo "::warning::Auto-merge could not be enabled: $err_out"
+            else
+              echo "::error::gh pr merge failed (exit $rc): $err_out"
+              exit "$rc"
+            fi
+          fi
         env:
           PR_URL: ${{ github.event.pull_request.html_url }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

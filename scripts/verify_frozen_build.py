@@ -1,11 +1,14 @@
 """Comprehensive verification and smoke test suite for AksaraSight frozen portable build.
 
 Verifies:
-1. CLI Functionality: Confirms AksaraSight-CLI.exe --version, --detect-hardware, and input validation.
-2. Web UI Desktop Server: Launches AksaraSight.exe on an ephemeral loopback port with --no-browser,
-   verifies /api/server/status, root HTML, and CSS assets, then terminates cleanly.
-3. File-based Logging: Confirms %LOCALAPPDATA%\\AksaraSight\\logs\\app.log was created and
-   recorded startup telemetry and version.
+1. CLI Functionality: Confirms AksaraSight-CLI (.exe on Windows, ELF on Linux) --version,
+   --detect-hardware, and input validation.
+2. Web UI Desktop Server: Launches AksaraSight (.exe on Windows, ELF on Linux) on an ephemeral
+   loopback port with --no-browser, verifies /api/server/status, root HTML, and CSS assets,
+   then terminates cleanly.
+3. File-based Logging: Confirms the platform log file (%LOCALAPPDATA%\\AksaraSight\\logs\\app.log
+   on Windows, $XDG_STATE_HOME/aksarasight/logs/app.log on Linux) was created and recorded
+   startup telemetry and version.
 """
 
 import json

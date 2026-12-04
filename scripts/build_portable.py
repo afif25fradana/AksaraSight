@@ -1,11 +1,11 @@
-"""Automated build and packaging script for AksaraSight Local Portable Windows Distribution.
+"""Automated build and packaging script for AksaraSight Local Portable Distribution.
 
 Orchestrates:
 1. Pre-build environment and dependency validation.
 2. Clean build directory initialization.
 3. PyInstaller compilation using build_portable.spec.
 4. Post-build binary and asset integrity checks.
-5. Portable zip archive packaging (AksaraSight-v<version>-windows-x64.zip).
+5. Portable archive packaging (Windows .zip / Linux .tar.gz).
 """
 
 import os
@@ -60,7 +60,7 @@ def clean_build_directories() -> None:
         target = REPO_ROOT / folder_name
         if target.exists():
             print(f"  Removing {target}...")
-            shutil.rmtree(target, ignore_errors=True)
+            shutil.rmtree(target)
 
 
 def run_pyinstaller() -> None:
@@ -93,12 +93,11 @@ def verify_bundle_integrity() -> Path:
         sys.stderr.write(f"ERROR: Expected distribution directory not found: {dist_dir}\n")
         sys.exit(1)
 
-    # Configure utf-8 stdout if possible
     try:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
+    except (AttributeError, OSError, ValueError) as exc:
+        sys.stderr.write(f"Warning: stdout reconfigure skipped ({exc})\n")
 
     gui_exe = dist_dir / _resolve_exe_name("AksaraSight")
     cli_exe = dist_dir / _resolve_exe_name("AksaraSight-CLI")

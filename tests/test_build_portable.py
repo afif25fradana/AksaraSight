@@ -129,9 +129,16 @@ def _setup_mock_bundle(
     *,
     include_ort_providers: bool = True,
     include_ort_pybind: bool = True,
+    include_license: bool = True,
+    include_notices: bool = True,
 ) -> Path:
     dist_dir = tmp_path / "dist" / "AksaraSight"
     dist_dir.mkdir(parents=True, exist_ok=True)
+
+    if include_license:
+        (dist_dir / "LICENSE").write_text("Apache-2.0 mock license", encoding="utf-8")
+    if include_notices:
+        (dist_dir / "THIRD_PARTY_NOTICES.txt").write_text("Third-party notices mock", encoding="utf-8")
 
     if platform_name == "win32":
         (dist_dir / "AksaraSight.exe").write_bytes(b"MZ mock gui")
@@ -281,4 +288,153 @@ def test_verify_frozen_build_cli_layout_engine_runtime(monkeypatch: pytest.Monke
                 if isinstance(sub, ast.Name):
                     main_names.append(sub.id)
     assert "test_cli_layout_engine_runtime" in main_names
+
+
+def test_stage_compliance_files_happy_path(tmp_path: Path) -> None:
+    """stage_compliance_files() copies non-empty LICENSE and THIRD_PARTY_NOTICES.txt into dist_dir."""
+    project_root = tmp_path / "repo"
+    project_root.mkdir()
+    (project_root / "LICENSE").write_text("Apache License 2.0", encoding="utf-8")
+    (project_root / "THIRD_PARTY_NOTICES.txt").write_text("Notices content", encoding="utf-8")
+
+    dist_dir = tmp_path / "dist" / "AksaraSight"
+    dist_dir.mkdir(parents=True)
+
+    build_portable.stage_compliance_files(dist_dir, project_root=project_root)
+
+    assert (dist_dir / "LICENSE").read_text(encoding="utf-8") == "Apache License 2.0"
+    assert (dist_dir / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8") == "Notices content"
+
+
+@pytest.mark.parametrize("missing_name", ["LICENSE", "THIRD_PARTY_NOTICES.txt"])
+def test_stage_compliance_files_fails_when_source_missing(
+    tmp_path: Path, missing_name: str
+) -> None:
+    """stage_compliance_files() exits 1 when a required compliance source file is missing."""
+    project_root = tmp_path / "repo"
+    project_root.mkdir()
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
+        if name != missing_name:
+            (project_root / name).write_text("valid content", encoding="utf-8")
+
+    dist_dir = tmp_path / "dist" / "AksaraSight"
+    dist_dir.mkdir(parents=True)
+
+    with pytest.raises(SystemExit) as exc_info:
+        build_portable.stage_compliance_files(dist_dir, project_root=project_root)
+    assert exc_info.value.code == 1
+
+
+@pytest.mark.parametrize("empty_name", ["LICENSE", "THIRD_PARTY_NOTICES.txt"])
+def test_stage_compliance_files_fails_when_source_empty(
+    tmp_path: Path, empty_name: str
+) -> None:
+    """stage_compliance_files() exits 1 when a required compliance source file is empty."""
+    project_root = tmp_path / "repo"
+    project_root.mkdir()
+    for name in ("LICENSE", "THIRD_PARTY_NOTICES.txt"):
+        content = "" if name == empty_name else "valid content"
+        (project_root / name).write_text(content, encoding="utf-8")
+
+    dist_dir = tmp_path / "dist" / "AksaraSight"
+    dist_dir.mkdir(parents=True)
+
+    with pytest.raises(SystemExit) as exc_info:
+        build_portable.stage_compliance_files(dist_dir, project_root=project_root)
+    assert exc_info.value.code == 1
+
+
+@pytest.mark.parametrize("platform_name", ["win32", "linux"])
+@pytest.mark.parametrize("target_file", ["LICENSE", "THIRD_PARTY_NOTICES.txt"])
+@pytest.mark.parametrize("mode", ["missing", "empty"])
+def test_verify_bundle_integrity_compliance_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+    target_file: str,
+    mode: str,
+) -> None:
+    """verify_bundle_integrity() exits 1 when LICENSE or THIRD_PARTY_NOTICES.txt is missing or empty."""
+    monkeypatch.setattr(sys, "platform", platform_name)
+    monkeypatch.setattr(build_portable, "REPO_ROOT", tmp_path)
+
+    dist_dir = _setup_mock_bundle(
+        tmp_path,
+        platform_name,
+        include_license=not (target_file == "LICENSE" and mode == "missing"),
+        include_notices=not (target_file == "THIRD_PARTY_NOTICES.txt" and mode == "missing"),
+    )
+    if mode == "empty":
+        (dist_dir / target_file).write_text("", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc_info:
+        build_portable.verify_bundle_integrity()
+    assert exc_info.value.code == 1
+
+
+def test_build_portable_main_stages_before_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build_portable.main() calls stage_compliance_files() after run_pyinstaller() and before verify_bundle_integrity()."""
+    call_order: list[str] = []
+    dist_dir = tmp_path / "dist" / "AksaraSight"
+    archive = tmp_path / "dist" / "AksaraSight-test.zip"
+
+    monkeypatch.setattr(build_portable, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(build_portable, "check_environment", lambda: call_order.append("check"))
+    monkeypatch.setattr(build_portable, "clean_build_directories", lambda: call_order.append("clean"))
+    monkeypatch.setattr(build_portable, "run_pyinstaller", lambda: call_order.append("pyinstaller"))
+    monkeypatch.setattr(
+        build_portable,
+        "stage_compliance_files",
+        lambda d: call_order.append(f"stage:{Path(d).name}"),
+    )
+    monkeypatch.setattr(
+        build_portable,
+        "verify_bundle_integrity",
+        lambda d=None: call_order.append("verify") or dist_dir,
+    )
+    monkeypatch.setattr(
+        build_portable,
+        "package_distribution_archive",
+        lambda d: call_order.append("package") or archive,
+    )
+
+    build_portable.main()
+
+    assert call_order == ["check", "clean", "pyinstaller", "stage:AksaraSight", "verify", "package"]
+
+
+def test_verify_frozen_build_preflight_compliance_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """verify_frozen_build preflight compliance check passes when non-empty and fails when missing/empty."""
+    dist_dir = tmp_path / "dist" / "AksaraSight"
+    dist_dir.mkdir(parents=True)
+    gui_exe = dist_dir / verify_frozen_build._resolve_exe_name("AksaraSight")
+    cli_exe = dist_dir / verify_frozen_build._resolve_exe_name("AksaraSight-CLI")
+    gui_exe.write_bytes(b"mock gui")
+    cli_exe.write_bytes(b"mock cli")
+
+    monkeypatch.setattr(verify_frozen_build, "DIST_DIR", dist_dir)
+    monkeypatch.setattr(verify_frozen_build, "GUI_EXE", gui_exe)
+    monkeypatch.setattr(verify_frozen_build, "CLI_EXE", cli_exe)
+
+    # Missing both -> False and main() exits 1
+    assert verify_frozen_build.verify_compliance_files(dist_dir) is False
+    with pytest.raises(SystemExit) as exc_missing:
+        verify_frozen_build.main()
+    assert exc_missing.value.code == 1
+
+    # Present but one empty -> False and main() exits 1
+    (dist_dir / "LICENSE").write_text("Apache-2.0", encoding="utf-8")
+    (dist_dir / "THIRD_PARTY_NOTICES.txt").write_text("", encoding="utf-8")
+    assert verify_frozen_build.verify_compliance_files(dist_dir) is False
+    with pytest.raises(SystemExit) as exc_empty:
+        verify_frozen_build.main()
+    assert exc_empty.value.code == 1
+
+    # Both non-empty -> True
+    (dist_dir / "THIRD_PARTY_NOTICES.txt").write_text("Notices", encoding="utf-8")
+    assert verify_frozen_build.verify_compliance_files(dist_dir) is True
 

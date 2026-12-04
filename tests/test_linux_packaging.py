@@ -76,6 +76,8 @@ def test_package_archive_windows_produces_zip(
     dist_dir.mkdir(parents=True, exist_ok=True)
     (dist_dir / "AksaraSight.exe").write_text("mock gui exe", encoding="utf-8")
     (dist_dir / "AksaraSight-CLI.exe").write_text("mock cli exe", encoding="utf-8")
+    (dist_dir / "LICENSE").write_text("Apache-2.0 mock license", encoding="utf-8")
+    (dist_dir / "THIRD_PARTY_NOTICES.txt").write_text("Third-party notices mock", encoding="utf-8")
     internal_dir = dist_dir / "_internal"
     internal_dir.mkdir(parents=True, exist_ok=True)
     (internal_dir / "resource.txt").write_text("mock resource", encoding="utf-8")
@@ -92,11 +94,15 @@ def test_package_archive_windows_produces_zip(
 
     with zipfile.ZipFile(archive_path, "r") as zf:
         names = zf.namelist()
-        assert len(names) >= 3
+        assert len(names) >= 5
         assert all(n.startswith("AksaraSight/") for n in names)
         assert "AksaraSight/AksaraSight.exe" in names
         assert "AksaraSight/AksaraSight-CLI.exe" in names
+        assert "AksaraSight/LICENSE" in names
+        assert "AksaraSight/THIRD_PARTY_NOTICES.txt" in names
         assert "AksaraSight/_internal/resource.txt" in names
+        assert zf.getinfo("AksaraSight/LICENSE").file_size > 0
+        assert zf.getinfo("AksaraSight/THIRD_PARTY_NOTICES.txt").file_size > 0
 
 
 def test_package_archive_linux_produces_tar_gz_with_root_and_permissions(
@@ -112,6 +118,8 @@ def test_package_archive_linux_produces_tar_gz_with_root_and_permissions(
     gui_bin.write_text("#!/bin/sh\necho gui", encoding="utf-8")
     cli_bin = dist_dir / "AksaraSight-CLI"
     cli_bin.write_text("#!/bin/sh\necho cli", encoding="utf-8")
+    (dist_dir / "LICENSE").write_text("Apache-2.0 mock license", encoding="utf-8")
+    (dist_dir / "THIRD_PARTY_NOTICES.txt").write_text("Third-party notices mock", encoding="utf-8")
     internal_dir = dist_dir / "_internal"
     internal_dir.mkdir(parents=True, exist_ok=True)
     res_file = internal_dir / "resource.txt"
@@ -135,12 +143,16 @@ def test_package_archive_linux_produces_tar_gz_with_root_and_permissions(
 
     with tarfile.open(archive_path, "r:gz") as tf:
         members = tf.getmembers()
-        assert len(members) >= 3
+        assert len(members) >= 5
         member_names = [m.name for m in members]
         assert all(n.startswith("AksaraSight/") or n == "AksaraSight" for n in member_names)
         assert "AksaraSight/AksaraSight" in member_names
         assert "AksaraSight/AksaraSight-CLI" in member_names
+        assert "AksaraSight/LICENSE" in member_names
+        assert "AksaraSight/THIRD_PARTY_NOTICES.txt" in member_names
         assert "AksaraSight/_internal/resource.txt" in member_names
+        assert tf.getmember("AksaraSight/LICENSE").size > 0
+        assert tf.getmember("AksaraSight/THIRD_PARTY_NOTICES.txt").size > 0
 
         # Executable binaries must preserve executable permission (0o755)
         gui_member = tf.getmember("AksaraSight/AksaraSight")
@@ -259,9 +271,16 @@ def _setup_mock_linux_bundle(
     include_pdfium: bool = True,
     executable_gui: bool = True,
     executable_cli: bool = True,
+    include_license: bool = True,
+    include_notices: bool = True,
 ) -> Path:
     dist_dir = tmp_path / "dist" / "AksaraSight"
     dist_dir.mkdir(parents=True, exist_ok=True)
+
+    if include_license:
+        (dist_dir / "LICENSE").write_text("Apache-2.0 mock license", encoding="utf-8")
+    if include_notices:
+        (dist_dir / "THIRD_PARTY_NOTICES.txt").write_text("Third-party notices mock", encoding="utf-8")
 
     gui_bin = dist_dir / "AksaraSight"
     gui_bin.write_bytes(b"\x7fELF mock gui")

@@ -19,9 +19,11 @@ import socket
 import subprocess
 import sys
 import time
+from typing import Optional
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+COMPLIANCE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.txt")
 
 def _read_version(repo_root: Path) -> str:
     constants_file = repo_root / "core" / "constants.py"
@@ -220,6 +222,17 @@ def test_cli_layout_engine_runtime() -> bool:
     return True
 
 
+def verify_compliance_files(dist_dir: Optional[Path] = None) -> bool:
+    """Verify LICENSE and THIRD_PARTY_NOTICES.txt exist and are non-empty in dist_dir."""
+    target_dir = dist_dir if dist_dir is not None else DIST_DIR
+    for filename in COMPLIANCE_FILES:
+        file_path = target_dir / filename
+        if not file_path.is_file() or file_path.stat().st_size == 0:
+            sys.stderr.write(f"ERROR: Missing or empty compliance file: {file_path}\n")
+            return False
+    return True
+
+
 def main() -> None:
     """Run all frozen build verification checks."""
     print("=" * 60)
@@ -228,6 +241,9 @@ def main() -> None:
 
     if not GUI_EXE.is_file() or not CLI_EXE.is_file():
         sys.stderr.write("ERROR: Distribution binaries missing. Run scripts/build_portable.py first.\n")
+        sys.exit(1)
+
+    if not verify_compliance_files(DIST_DIR):
         sys.exit(1)
 
     checks = [

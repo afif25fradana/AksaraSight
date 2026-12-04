@@ -24,6 +24,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.constants import __version__
 
+COMPLIANCE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.txt")
+
 
 def _resolve_exe_name(base_name: str) -> str:
     """Resolve platform-specific executable name."""
@@ -83,6 +85,22 @@ def run_pyinstaller() -> None:
     if result.returncode != 0:
         sys.stderr.write(f"\nERROR: PyInstaller build failed with exit code {result.returncode}\n")
         sys.exit(result.returncode)
+
+
+def stage_compliance_files(dist_dir: Path, project_root: Optional[Path] = None) -> None:
+    """Copy required license and third-party notice files into dist_dir, failing if missing or empty."""
+    source_root = project_root if project_root is not None else REPO_ROOT
+    if not dist_dir.is_dir():
+        sys.stderr.write(f"ERROR: Expected distribution directory not found: {dist_dir}\n")
+        sys.exit(1)
+
+    for filename in COMPLIANCE_FILES:
+        src_path = source_root / filename
+        if not src_path.is_file() or src_path.stat().st_size == 0:
+            sys.stderr.write(f"ERROR: Missing or empty compliance file: {src_path}\n")
+            sys.exit(1)
+        shutil.copy2(src_path, dist_dir / filename)
+        print(f"  [OK] Staged compliance file: {filename}")
 
 
 def verify_bundle_integrity(dist_dir: Optional[Path] = None) -> Path:
@@ -177,6 +195,13 @@ def verify_bundle_integrity(dist_dir: Optional[Path] = None) -> Path:
         sys.exit(1)
     print(f"  [OK] ONNX Runtime pybind11 state: {ort_pybind[0].relative_to(dist_dir)}")
 
+    for filename in COMPLIANCE_FILES:
+        compliance_path = dist_dir / filename
+        if not compliance_path.is_file() or compliance_path.stat().st_size == 0:
+            sys.stderr.write(f"ERROR: Missing or empty compliance file in bundle: {compliance_path}\n")
+            sys.exit(1)
+        print(f"  [OK] Compliance file: {filename}")
+
     return dist_dir
 
 
@@ -258,7 +283,9 @@ def main() -> None:
     check_environment()
     clean_build_directories()
     run_pyinstaller()
-    dist_dir = verify_bundle_integrity()
+    dist_dir = REPO_ROOT / "dist" / "AksaraSight"
+    stage_compliance_files(dist_dir)
+    dist_dir = verify_bundle_integrity(dist_dir)
     archive_path = package_distribution_archive(dist_dir)
     print("\n" + "=" * 60)
     print(f"BUILD COMPLETE: {archive_path.name}")

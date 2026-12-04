@@ -25,9 +25,29 @@ function AppContent() {
   const [isQueueOpen, setIsQueueOpen] = useState<boolean>(true);
   const { toast } = useToastContext();
 
+  const urlState = useMemo(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('state');
+    }
+    return null;
+  }, []);
+
+  // Domain Hooks
+  const {
+    selectedDpi, setSelectedDpi, engineSettings, setEngineSettings, modelStatus,
+    fetchModelStatus, handleDpiChange, handleSaveSettings, handleDownloadModel,
+    handleCancelModelDownload, handleDownloadLayoutModel,
+  } = useSettings(urlState);
+
   const handleTabChange = useCallback((nextTab: NavRailTab) => {
     setCurrentTab(nextTab);
-  }, []);
+    if (
+      nextTab === 'settings' &&
+      (modelStatus?.is_downloading || modelStatus?.layout_model?.is_downloading)
+    ) {
+      fetchModelStatus();
+    }
+  }, [modelStatus?.is_downloading, modelStatus?.layout_model?.is_downloading, fetchModelStatus]);
 
   const handleToggleQueue = useCallback(() => {
     if (currentTab !== 'workspace') {
@@ -41,19 +61,6 @@ function AppContent() {
   const handleOpenSettings = useCallback(() => {
     handleTabChange('settings');
   }, [handleTabChange]);
-
-  const urlState = useMemo(() => {
-    if (typeof window !== 'undefined') {
-      return new URLSearchParams(window.location.search).get('state');
-    }
-    return null;
-  }, []);
-
-  // Domain Hooks
-  const {
-    selectedDpi, setSelectedDpi, engineSettings, setEngineSettings, modelStatus,
-    handleDpiChange, handleSaveSettings, handleDownloadModel, handleCancelModelDownload,
-  } = useSettings(urlState);
 
   const isEngineOnline = engineSettings.status === 'running';
 
@@ -203,6 +210,7 @@ function AppContent() {
                 modelStatus={modelStatus}
                 onDownloadModel={handleDownloadModel}
                 onCancelModelDownload={handleCancelModelDownload}
+                onDownloadLayoutModel={handleDownloadLayoutModel}
               />
             </div>
           ) : (

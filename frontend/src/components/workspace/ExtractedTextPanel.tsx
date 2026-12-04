@@ -5,6 +5,7 @@ import { MarkdownRenderer } from '../renderers/MarkdownRenderer';
 import { highlightJson } from '../renderers/jsonHighlighter';
 import { ExtractionOptionsPopover } from './ExtractionOptionsPopover';
 import { ExportDropdown } from './ExportDropdown';
+import { isNonTruncationPartial } from '../../hooks/helpers/queueRehydration';
 
 export interface ExtractedTextPanelProps {
   document: DocumentItem | null;
@@ -122,6 +123,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
     isEngineOnline && !isEmptyState && !isTotalFailure && isCurrentPageViewedProcessed
   );
   const currentPageData = document?.pagesData?.[currentPage];
+  const nonTruncationPartial = Boolean(document && isNonTruncationPartial(document));
 
   const currentTextContent = useMemo(() => {
     if (!document) return '';
@@ -145,10 +147,11 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
     for (let i = 1; i <= totalPages; i++) {
       const pData = document.pagesData?.[i];
       const isPageTruncated = Boolean(pData?.isTruncated);
+      const isPagePartial = Boolean(isPageTruncated || pData?.status === 'PARTIAL' || pData?.error);
       const pageStatus = pData
-        ? isPageTruncated
+        ? isPagePartial
           ? 'PARTIAL'
-          : 'SUCCESS'
+          : pData.status || 'SUCCESS'
         : document.status === 'Failed'
           ? 'FAILED'
           : 'PENDING';
@@ -158,7 +161,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
         latency: pData?.latency ?? 0.0,
         tokens: pData?.tokens ?? 0,
         markdown: pData?.text || '',
-        error: null,
+        error: pData?.error ?? null,
         raw_json: null,
         truncated: isPageTruncated,
       });
@@ -174,11 +177,17 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
             : document.status;
 
     const totalDuration = pagesList.reduce((acc, p) => acc + (p.latency || 0), 0);
+    const rootError =
+      document.status === 'Failed'
+        ? document.statusNote || 'Extraction failed'
+        : (document.status as string) === 'Error' || document.status === 'Truncated'
+          ? document.statusNote || null
+          : null;
     const ocrResult = {
       file_path: document.name,
       status: docStatus,
       total_duration: Number(totalDuration.toFixed(2)),
-      error: document.status === 'Failed' ? document.statusNote || 'Extraction failed' : null,
+      error: rootError,
       aborted: false,
       cancelled: document.statusNote === 'Job cancelled',
       page_count: totalPages,
@@ -399,7 +408,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
         {document?.status === 'Truncated' && (
           <span className="text-2xs font-medium text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-sm flex items-center gap-1 shrink-0">
             <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
-            Ceiling reached (4096 tokens)
+            {nonTruncationPartial ? 'Partial extraction' : 'Ceiling reached (4096 tokens)'}
           </span>
         )}
       </div>
@@ -511,12 +520,31 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
               </button>
             </div>
           )}
+          {!isPartialFailure && (nonTruncationPartial || Boolean(currentPageData?.error)) && (
+            <div
+              role="alert"
+              className="mb-3 p-3 bg-amber-500/10 border border-amber-500/25 rounded-md flex flex-col gap-1 text-xs shrink-0 text-amber-300"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" aria-hidden="true" />
+                <span className="break-words">
+                  <strong className="font-semibold">Partial extraction:</strong>{' '}
+                  {document.statusNote || 'Some pages completed with errors.'}
+                </span>
+              </div>
+              {currentPageData?.error && (
+                <p className="pl-6 text-[11.5px] text-amber-200/90 break-words">
+                  Page {currentPage} error: {currentPageData.error}
+                </p>
+              )}
+            </div>
+          )}
           <div className="py-1 px-3 mb-2 rounded-md text-xs font-mono flex justify-between items-center shrink-0 border bg-white/[0.03] border-white/8 text-[#A6A6A6]">
             <span className="font-medium">
               --- Page {currentPage} of {document.pages} ---
             </span>
             <span className="text-[#60CDFF] text-2xs font-sans font-medium" aria-live="polite">
-              {document.status}
+              {nonTruncationPartial ? 'Partial' : document.status}
             </span>
           </div>
           <div className="flex-1 flex flex-col overflow-hidden min-h-0">

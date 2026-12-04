@@ -21,6 +21,8 @@ export interface SettingsEngineTabProps {
   onDownloadRuntime: () => void;
   onDownloadModel: () => void;
   onCancelModelDownload: () => void;
+  onDownloadLayoutModel?: () => void;
+  isStartingLayoutModelDownload?: boolean;
 }
 
 const formatBytes = (bytes: number): string => {
@@ -46,6 +48,8 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
   onDownloadRuntime,
   onDownloadModel,
   onCancelModelDownload,
+  onDownloadLayoutModel,
+  isStartingLayoutModelDownload,
 }) => {
   const [runtimeIndicator, setRuntimeIndicator] = useState<{ left: number; width: number }>({ left: 2, width: 0 });
   const runtimeContainerRef = useRef<HTMLDivElement>(null);
@@ -216,6 +220,8 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
         effectiveModelStatus={effectiveModelStatus}
         onDownloadModel={onDownloadModel}
         onCancelModelDownload={onCancelModelDownload}
+        onDownloadLayoutModel={onDownloadLayoutModel}
+        isStartingLayoutModelDownload={isStartingLayoutModelDownload}
         formatBytes={formatBytes}
       />
 

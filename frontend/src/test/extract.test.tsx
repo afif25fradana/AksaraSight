@@ -1459,5 +1459,101 @@ describe('F-05 queue rehydration, SSE reconnect sync, and runId edge cases', () 
     );
     expect(screen.getAllByText('Processing 0 of 3 pages')).toHaveLength(2);
   });
+
+  it('Wave 2: surfaces page_progress status/error, non-truncation PARTIAL status_note, QueueItemRow Partial badge, and JSON Tree PARTIAL fields', async () => {
+    const user = userEvent.setup();
+    const docRunning: DocumentItem = {
+      id: 'doc-partial-err-1',
+      name: 'layout-partial.pdf',
+      pages: 2,
+      size: '1.2 MB',
+      status: 'Processing',
+      processedPages: 0,
+      currentPage: 1,
+      docType: 'invoice',
+      extractedText: '',
+    };
+
+    global.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr === '/api/documents' && (!init || !init.method || init.method === 'GET')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => [docRunning],
+        } as Response);
+      }
+      if (urlStr === '/api/server/status') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ status: 'ready', ownership: 'managed' }),
+        } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+    });
+
+    render(<App />);
+
+    await screen.findByRole('button', { name: 'Cancel extraction' });
+    expect(activeEventSource).not.toBeNull();
+
+    // Page 1 succeeds, Page 2 fails with page_progress status PARTIAL + error (not truncated)
+    act(() => {
+      activeEventSource!.emit('page_progress', {
+        job_id: docRunning.id,
+        page_number: 1,
+        total_pages: 2,
+        text: 'Page 1 extracted cleanly',
+        latency: 0.4,
+        tokens: 20,
+        truncated: false,
+        status: 'SUCCESS',
+        error: null,
+      });
+      activeEventSource!.emit('page_progress', {
+        job_id: docRunning.id,
+        page_number: 2,
+        total_pages: 2,
+        text: '',
+        latency: 0.2,
+        tokens: 0,
+        truncated: false,
+        status: 'PARTIAL',
+        error: 'Layout detector timed out on page 2',
+      });
+      activeEventSource!.emit('completed', {
+        job_id: docRunning.id,
+        pages: 2,
+        total_pages: 2,
+        status: 'partial',
+        truncated: false,
+        truncated_pages: [],
+        status_note: null,
+      });
+    });
+
+    // QueueItemRow must show Partial badge (not Truncated) and fallback statusNote (not Output truncated)
+    await waitFor(() => {
+      expect(screen.getByText('Partial · 2 pages')).toBeInTheDocument();
+      expect(screen.queryByText('Truncated · 2 pages')).not.toBeInTheDocument();
+      expect(screen.queryByText('Ceiling reached (4096 tokens)')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Output truncated \(hit token limit\)/i)).not.toBeInTheDocument();
+    });
+    expect(screen.getAllByText(/Partial extraction completed with errors/i).length).toBeGreaterThanOrEqual(1);
+
+    // Navigate to page 2 and verify activePageData.error is surfaced
+    const nextPageBtn = screen.getByRole('button', { name: 'Next' });
+    await user.click(nextPageBtn);
+    expect(await screen.findByText(/Layout detector timed out on page 2/i)).toBeInTheDocument();
+
+    // Switch to JSON Tree tab and verify page status PARTIAL, page error, and root error
+    const jsonTab = screen.getByRole('tab', { name: /JSON Tree/i });
+    await user.click(jsonTab);
+    const jsonPanel = screen.getByRole('tabpanel', { name: /JSON Tree/i });
+    expect(jsonPanel.textContent).toContain('"status": "PARTIAL"');
+    expect(jsonPanel.textContent).toContain('"error": "Layout detector timed out on page 2"');
+    expect(jsonPanel.textContent).toContain('"error": "Partial extraction completed with errors"');
+  });
 });
 

@@ -1503,61 +1503,70 @@ def create_app(
 
         def _bg_layout_download() -> None:
             try:
-                success = layout_downloader.download()
-                if success:
-                    lp = None
-                    try:
-                        lp = get_local_layout_model_path(verify_hash=False)
-                    except LayoutModelCorruptError:
-                        pass
-                    done_payload = {
-                        "status": "completed",
-                        "repo": PINNED_LAYOUT_REPO,
-                        "revision": PINNED_LAYOUT_REVISION,
-                        "downloaded": lp is not None,
-                        "path": str(lp) if lp else None,
-                        "total_bytes": layout_total,
-                        "is_downloading": False,
-                        "bytes_downloaded": layout_total,
-                        "percent": 100.0,
-                        "active_file": None,
-                        "error": None,
-                    }
-                    app.state.last_layout_model_download_status = done_payload
-                    app_orchestrator.broadcast("layout_model_download_progress", done_payload)
-                else:
-                    cancel_payload = {
-                        "status": "cancelled",
+                try:
+                    success = layout_downloader.download()
+                    if success:
+                        lp = None
+                        try:
+                            lp = get_local_layout_model_path(verify_hash=False)
+                        except LayoutModelCorruptError:
+                            pass
+                        done_payload = {
+                            "status": "completed",
+                            "repo": PINNED_LAYOUT_REPO,
+                            "revision": PINNED_LAYOUT_REVISION,
+                            "downloaded": lp is not None,
+                            "path": str(lp) if lp else None,
+                            "total_bytes": layout_total,
+                            "is_downloading": False,
+                            "bytes_downloaded": layout_total,
+                            "percent": 100.0,
+                            "active_file": None,
+                            "error": None,
+                        }
+                        app.state.last_layout_model_download_status = done_payload
+                        app_orchestrator.broadcast("layout_model_download_progress", done_payload)
+                    else:
+                        cancel_payload = {
+                            "status": "cancelled",
+                            "downloaded": False,
+                            "is_downloading": False,
+                            "bytes_downloaded": getattr(layout_downloader, "bytes_downloaded", 0),
+                            "total_bytes": layout_total,
+                            "error": "Download cancelled",
+                        }
+                        app.state.last_layout_model_download_status = cancel_payload
+                        app_orchestrator.broadcast("layout_model_download_progress", cancel_payload)
+                except Exception as exc:
+                    logger.exception("Background layout model download failed: %s", exc)
+                    err_payload = {
+                        "status": "error",
                         "downloaded": False,
                         "is_downloading": False,
-                        "bytes_downloaded": getattr(layout_downloader, "bytes_downloaded", 0),
+                        "bytes_downloaded": 0,
                         "total_bytes": layout_total,
-                        "error": "Download cancelled",
+                        "percent": 0.0,
+                        "error": str(exc),
                     }
-                    app.state.last_layout_model_download_status = cancel_payload
-                    app_orchestrator.broadcast("layout_model_download_progress", cancel_payload)
-            except Exception as exc:
-                logger.exception("Background layout model download failed: %s", exc)
-                err_payload = {
-                    "status": "error",
-                    "downloaded": False,
-                    "is_downloading": False,
-                    "bytes_downloaded": 0,
-                    "total_bytes": layout_total,
-                    "percent": 0.0,
-                    "error": str(exc),
-                }
-                app.state.last_layout_model_download_status = err_payload
-                app_orchestrator.broadcast("layout_model_download_progress", err_payload)
+                    app.state.last_layout_model_download_status = err_payload
+                    app_orchestrator.broadcast("layout_model_download_progress", err_payload)
+            finally:
+                if hasattr(layout_downloader, "is_downloading"):
+                    layout_downloader.is_downloading = False
 
-        if hasattr(layout_downloader, "is_downloading"):
-            layout_downloader.is_downloading = True
         thread = threading.Thread(
             target=_bg_layout_download,
             daemon=True,
             name="AksaraSight-LayoutModelDownloadWorker",
         )
-        thread.start()
+        if hasattr(layout_downloader, "is_downloading"):
+            layout_downloader.is_downloading = True
+        try:
+            thread.start()
+        except BaseException:
+            if hasattr(layout_downloader, "is_downloading"):
+                layout_downloader.is_downloading = False
+            raise
         return {"started": True, "message": "Layout model download initiated"}
 
     @app.post("/api/model/download", status_code=status.HTTP_202_ACCEPTED)
@@ -1623,53 +1632,57 @@ def create_app(
 
         def _bg_download() -> None:
             try:
-                success = downloader.download()
-                if success:
-                    local_paths = get_local_model_paths()
-                    completed_payload = {
-                        "status": "completed",
-                        "repo": PINNED_MODEL_REPO,
-                        "revision": PINNED_MODEL_REVISION,
-                        "downloaded": True,
-                        "model_path": str(local_paths[0]) if local_paths else None,
-                        "mmproj_path": str(local_paths[1]) if local_paths else None,
-                        "total_bytes": TOTAL_MODEL_BYTES,
+                try:
+                    success = downloader.download()
+                    if success:
+                        local_paths = get_local_model_paths()
+                        completed_payload = {
+                            "status": "completed",
+                            "repo": PINNED_MODEL_REPO,
+                            "revision": PINNED_MODEL_REVISION,
+                            "downloaded": True,
+                            "model_path": str(local_paths[0]) if local_paths else None,
+                            "mmproj_path": str(local_paths[1]) if local_paths else None,
+                            "total_bytes": TOTAL_MODEL_BYTES,
+                            "is_downloading": False,
+                            "bytes_downloaded": TOTAL_MODEL_BYTES,
+                            "percent": 100.0,
+                            "active_file": None,
+                            "error": None,
+                        }
+                        app.state.last_model_download_status = completed_payload
+                        app_orchestrator.broadcast("model_download_progress", completed_payload)
+                    else:
+                        cancelled_payload = {
+                            "status": "cancelled",
+                            "repo": PINNED_MODEL_REPO,
+                            "revision": PINNED_MODEL_REVISION,
+                            "downloaded": False,
+                            "is_downloading": False,
+                            "bytes_downloaded": getattr(downloader, "bytes_downloaded", 0),
+                            "total_bytes": TOTAL_MODEL_BYTES,
+                            "percent": getattr(downloader, "get_status", lambda: {})().get("percent", 0.0),
+                            "error": "Download cancelled",
+                        }
+                        app.state.last_model_download_status = cancelled_payload
+                        app_orchestrator.broadcast("model_download_progress", cancelled_payload)
+                except Exception as exc:
+                    logger.exception("Background model download encountered an error: %s", exc)
+                    err_payload = {
+                        "status": "error",
+                        "progress": 0.0,
+                        "percent": 0.0,
+                        "speed": 0.0,
+                        "bytes_downloaded": 0,
+                        "total_bytes": 0,
                         "is_downloading": False,
-                        "bytes_downloaded": TOTAL_MODEL_BYTES,
-                        "percent": 100.0,
-                        "active_file": None,
-                        "error": None,
+                        "error": str(exc),
                     }
-                    app.state.last_model_download_status = completed_payload
-                    app_orchestrator.broadcast("model_download_progress", completed_payload)
-                else:
-                    cancelled_payload = {
-                        "status": "cancelled",
-                        "repo": PINNED_MODEL_REPO,
-                        "revision": PINNED_MODEL_REVISION,
-                        "downloaded": False,
-                        "is_downloading": False,
-                        "bytes_downloaded": getattr(downloader, "bytes_downloaded", 0),
-                        "total_bytes": TOTAL_MODEL_BYTES,
-                        "percent": getattr(downloader, "get_status", lambda: {})().get("percent", 0.0),
-                        "error": "Download cancelled",
-                    }
-                    app.state.last_model_download_status = cancelled_payload
-                    app_orchestrator.broadcast("model_download_progress", cancelled_payload)
-            except Exception as exc:
-                logger.exception("Background model download encountered an error: %s", exc)
-                err_payload = {
-                    "status": "error",
-                    "progress": 0.0,
-                    "percent": 0.0,
-                    "speed": 0.0,
-                    "bytes_downloaded": 0,
-                    "total_bytes": 0,
-                    "is_downloading": False,
-                    "error": str(exc),
-                }
-                app.state.last_model_download_status = err_payload
-                app_orchestrator.broadcast("model_download_progress", err_payload)
+                    app.state.last_model_download_status = err_payload
+                    app_orchestrator.broadcast("model_download_progress", err_payload)
+            finally:
+                if hasattr(downloader, "is_downloading"):
+                    downloader.is_downloading = False
 
         thread = threading.Thread(
             target=_bg_download,
@@ -1678,7 +1691,12 @@ def create_app(
         )
         if hasattr(downloader, "is_downloading"):
             downloader.is_downloading = True
-        thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            if hasattr(downloader, "is_downloading"):
+                downloader.is_downloading = False
+            raise
 
         return {"started": True, "message": "Model download initiated"}
 

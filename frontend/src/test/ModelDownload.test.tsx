@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { SettingsView } from '../components/settings/SettingsView';
 import { ModelStatusInfo } from '../types';
+import { ServerEventsProvider } from '../context/ServerEventsContext';
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -602,5 +603,273 @@ describe('Model Weights Management UI and Download Workflow', () => {
     expect(await screen.findByText(/Downloaded \(Verified Local Weights\)/i)).toBeInTheDocument();
     await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/doctor'));
     await waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith('/api/settings'));
+  });
+
+  // Test 10: PP-DocLayoutV3 card renders not-downloaded and downloaded states and triggers direct POST without modal or cancel button
+  it('renders PP-DocLayoutV3 layout model card and triggers POST /api/layout-model/download directly without modal', async () => {
+    const user = userEvent.setup();
+    let layoutDownloadCalls = 0;
+
+    const statusWithLayoutNotDownloaded: any = {
+      ...mockDownloadedStatus,
+      layout_model: {
+        repo: 'PaddlePaddle/PP-DocLayoutV3_onnx',
+        revision: '46bbdf188bb0a772c08aed74882ce7e51a8f1ea6',
+        downloaded: false,
+        path: null,
+        total_bytes: 130502049,
+        is_downloading: false,
+        bytes_downloaded: 0,
+        percent: 0,
+        active_file: null,
+        error: null,
+      },
+    };
+
+    const statusWithLayoutDownloaded: any = {
+      ...mockDownloadedStatus,
+      layout_model: {
+        ...statusWithLayoutNotDownloaded.layout_model,
+        downloaded: true,
+        path: 'C:\\models\\inference.onnx',
+        bytes_downloaded: 130502049,
+        percent: 100,
+      },
+    };
+
+    let currentStatus = statusWithLayoutNotDownloaded;
+
+    globalThis.fetch = window.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/layout-model/download') && init?.method === 'POST') {
+        layoutDownloadCalls += 1;
+        currentStatus = statusWithLayoutDownloaded;
+        return Promise.resolve({
+          ok: true,
+          status: 202,
+          json: async () => ({ started: true }),
+        } as Response);
+      }
+      if (urlStr.includes('/api/model/status')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => currentStatus,
+        } as Response);
+      }
+      if (urlStr.includes('/api/settings')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+      }
+      if (urlStr.includes('/api/doctor')) {
+        return Promise.resolve({ ok: false, status: 404, json: async () => ({}) } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+    });
+
+    render(<SettingsView />);
+
+    expect(await screen.findByText(/Layout Detection Model \(PP-DocLayoutV3\)/i)).toBeInTheDocument();
+    expect(screen.getByText('PP-DocLayoutV3')).toBeInTheDocument();
+    expect(screen.getByText('124.46 MB')).toBeInTheDocument();
+    expect(screen.getByText(/Optional \(Not Downloaded\)/i)).toBeInTheDocument();
+
+    const downloadLayoutBtn = screen.getByRole('button', { name: 'Download Layout Model' });
+    await user.click(downloadLayoutBtn);
+
+    await waitFor(() => {
+      expect(layoutDownloadCalls).toBe(1);
+    });
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    expect(await screen.findByText(/Layout Model Ready/i)).toBeInTheDocument();
+
+    // Re-download Layout Model also triggers directly without modal
+    const redownloadLayoutBtn = screen.getByRole('button', { name: 'Re-download Layout Model' });
+    await user.click(redownloadLayoutBtn);
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(layoutDownloadCalls).toBe(2);
+    });
+  });
+
+  // Test 11: Standalone SettingsView subscribes to layout_model_download_progress SSE and refreshes on terminal event
+  it('standalone SettingsView updates layout model progress via SSE without Cancel button and refreshes on completion', async () => {
+    const eventListeners: Record<string, ((e: MessageEvent) => void)[]> = {};
+    const mockEventSource = {
+      addEventListener: vi.fn((event: string, cb: (e: MessageEvent) => void) => {
+        if (!eventListeners[event]) eventListeners[event] = [];
+        eventListeners[event].push(cb);
+      }),
+      removeEventListener: vi.fn(),
+      close: vi.fn(),
+    };
+
+    let modelStatusFetchCount = 0;
+    let currentLayoutDownloaded = false;
+
+    globalThis.fetch = window.fetch = vi.fn().mockImplementation((url: string) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/model/status')) {
+        modelStatusFetchCount += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...mockDownloadedStatus,
+            layout_model: {
+              repo: 'PaddlePaddle/PP-DocLayoutV3_onnx',
+              revision: '46bbdf188bb0a772c08aed74882ce7e51a8f1ea6',
+              downloaded: currentLayoutDownloaded,
+              path: currentLayoutDownloaded ? 'C:\\models\\inference.onnx' : null,
+              total_bytes: 130502049,
+              is_downloading: false,
+              bytes_downloaded: currentLayoutDownloaded ? 130502049 : 0,
+              percent: currentLayoutDownloaded ? 100 : 0,
+              active_file: null,
+              error: null,
+            },
+          }),
+        } as Response);
+      }
+      if (urlStr.includes('/api/settings')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+      }
+      if (urlStr.includes('/api/doctor')) {
+        return Promise.resolve({ ok: false, status: 404, json: async () => ({}) } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+    });
+
+    render(
+      <ServerEventsProvider eventSource={mockEventSource}>
+        <SettingsView />
+      </ServerEventsProvider>
+    );
+
+    expect(await screen.findByText(/Optional \(Not Downloaded\)/i)).toBeInTheDocument();
+    expect(modelStatusFetchCount).toBe(1);
+
+    const layoutHandler = eventListeners['layout_model_download_progress']?.[0];
+    expect(layoutHandler).toBeDefined();
+
+    act(() => {
+      layoutHandler!({
+        data: JSON.stringify({
+          is_downloading: true,
+          bytes_downloaded: 65251024,
+          total_bytes: 130502049,
+          percent: 50,
+          active_file: 'inference.onnx',
+          error: null,
+        }),
+      } as MessageEvent);
+    });
+
+    expect(await screen.findByText('inference.onnx')).toBeInTheDocument();
+    expect(screen.getByText(/50%/)).toBeInTheDocument();
+    // No Cancel button for layout model download
+    expect(screen.queryByRole('button', { name: /Cancel Download/i })).not.toBeInTheDocument();
+
+    currentLayoutDownloaded = true;
+    act(() => {
+      layoutHandler!({
+        data: JSON.stringify({
+          status: 'completed',
+          downloaded: true,
+          is_downloading: false,
+          bytes_downloaded: 130502049,
+          total_bytes: 130502049,
+          percent: 100,
+          active_file: null,
+          error: null,
+        }),
+      } as MessageEvent);
+    });
+
+    expect(await screen.findByText(/Layout Model Ready/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(modelStatusFetchCount).toBe(2);
+    });
+  });
+
+  // Test 12: App integration re-fetches /api/model/status on SSE reconnect and on Settings open while download is active
+  it('App integration: re-fetches /api/model/status on SSE reconnect and on Settings open when download is active', async () => {
+    const user = userEvent.setup();
+    let modelStatusFetches = 0;
+
+    globalThis.fetch = window.fetch = vi.fn().mockImplementation((url: string) => {
+      const urlStr = String(url);
+      if (urlStr === '/api/server/status') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            status: 'ready',
+            ownership: 'managed',
+            managed_by_web: true,
+            message: 'Ready',
+            endpoint: 'http://127.0.0.1:8080',
+            pid: 1234,
+            recent_logs: [],
+          }),
+        } as Response);
+      }
+      if (urlStr === '/api/documents') {
+        return Promise.resolve({ ok: true, status: 200, json: async () => [] } as Response);
+      }
+      if (urlStr === '/api/model/status') {
+        modelStatusFetches += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ...mockDownloadedStatus,
+            layout_model: {
+              repo: 'PaddlePaddle/PP-DocLayoutV3_onnx',
+              revision: '46bbdf188bb0a772c08aed74882ce7e51a8f1ea6',
+              downloaded: false,
+              path: null,
+              total_bytes: 130502049,
+              is_downloading: true,
+              bytes_downloaded: 65251024,
+              percent: 50,
+              active_file: 'inference.onnx',
+              error: null,
+            },
+          }),
+        } as Response);
+      }
+      if (urlStr === '/api/settings') {
+        return Promise.resolve({ ok: true, status: 200, json: async () => ({ dpi: 100 }) } as Response);
+      }
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({}) } as Response);
+    });
+
+    render(<App />);
+
+    await waitFor(() => expect(modelStatusFetches).toBe(1));
+    const sseInstance = MockEventSource.instances[0];
+    expect(sseInstance).toBeDefined();
+
+    // Initial open -> no duplicate fetch; disconnect -> reconnect -> triggers fetchModelStatus
+    act(() => {
+      sseInstance.emit('open', {});
+    });
+    expect(modelStatusFetches).toBe(1);
+
+    act(() => {
+      sseInstance.emit('error', {});
+    });
+    act(() => {
+      sseInstance.emit('open', {});
+    });
+
+    await waitFor(() => expect(modelStatusFetches).toBe(2));
+
+    // Opening Settings while layout download is active triggers fetchModelStatus re-sync
+    const settingsNavBtn = await screen.findByRole('button', { name: 'Settings' });
+    await user.click(settingsNavBtn);
+
+    await waitFor(() => expect(modelStatusFetches).toBe(3));
+    expect(await screen.findByText('inference.onnx')).toBeInTheDocument();
   });
 });

@@ -288,6 +288,13 @@ def _setup_mock_linux_bundle(
     templates_dir.mkdir(parents=True, exist_ok=True)
     (templates_dir / "default.docx").write_bytes(b"mock docx template")
 
+    ort_capi = internal_dir / "onnxruntime" / "capi"
+    ort_capi.mkdir(parents=True, exist_ok=True)
+    (ort_capi / "libonnxruntime_providers_shared.so").write_bytes(b"mock ort providers")
+    (ort_capi / "onnxruntime_pybind11_state.cpython-312-x86_64-linux-gnu.so").write_bytes(
+        b"mock ort pybind"
+    )
+
     return dist_dir
 
 

@@ -2117,3 +2117,64 @@ def test_orchestrator_partial_non_truncation_surfaces_real_error_and_preserves_p
     finally:
         orchestrator.stop()
 
+
+def test_orchestrator_page_progress_sse_includes_status_and_error_for_partial_pages(
+    tmp_path: Path,
+) -> None:
+    """page_progress SSE event must include status and error fields for PARTIAL pages."""
+    from core.models import OCRResult, PageResult
+
+    class PartialPageProgressEngine:
+        def process_document(
+            self,
+            source: Any,
+            config: Optional[Any] = None,
+            cancel_token: Optional[threading.Event] = None,
+            progress_callback: Optional[Any] = None,
+        ) -> OCRResult:
+            page1 = PageResult(
+                page_num=1,
+                markdown="Partial output",
+                truncated=False,
+                status=CoreJobStatus.PARTIAL,
+                error="Region 2 (table): Region timeout",
+            )
+            if progress_callback:
+                progress_callback(1, 1, page1)
+            res = OCRResult(file_path=str(source), pages=[page1])
+            res.status = CoreJobStatus.PARTIAL
+            return res
+
+    sample_png = tmp_path / "partial_sse.png"
+    sample_png.write_bytes(_create_sample_png_bytes())
+    orchestrator = WebOrchestrator(engine=PartialPageProgressEngine())
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    orig_broadcast = orchestrator.broadcast
+    orchestrator.broadcast = lambda evt, data: (events.append((evt, data)), orig_broadcast(evt, data))[1]
+
+    try:
+        job = JobState(
+            job_id="job-partial-sse",
+            filename="partial_sse.png",
+            file_path=sample_png,
+            page_count=1,
+            status=JobStatus.UPLOADED,
+        )
+        orchestrator.register_job(job)
+        orchestrator.enqueue("job-partial-sse")
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            j = orchestrator.get_job("job-partial-sse")
+            if j and j.status in (JobStatus.PARTIAL, JobStatus.SUCCESS, JobStatus.FAILED):
+                break
+            time.sleep(0.02)
+
+        page_progress_events = [data for evt, data in events if evt == "page_progress"]
+        assert len(page_progress_events) == 1
+        assert page_progress_events[0]["status"] == "PARTIAL"
+        assert page_progress_events[0]["error"] == "Region 2 (table): Region timeout"
+    finally:
+        orchestrator.stop()
+
+

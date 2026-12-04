@@ -1,5 +1,6 @@
 import React from 'react';
 import { DocumentItem } from '../../types';
+import { isNonTruncationPartial } from '../../hooks/helpers/queueRehydration';
 
 export interface QueueItemRowProps {
   doc: DocumentItem;
@@ -36,8 +37,9 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
     statusBadgeClass = 'bg-red-500/15 text-red-400 border border-red-500/25';
     statusLabel = 'Failed';
   } else if (doc.status === 'Truncated') {
+    const isPartialOnly = isNonTruncationPartial(doc);
     statusBadgeClass = 'bg-amber-500/15 text-amber-400 border border-amber-500/25';
-    statusLabel = `Truncated · ${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'}`;
+    statusLabel = `${isPartialOnly ? 'Partial' : 'Truncated'} · ${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'}`;
   } else if (doc.status === 'Not extracted') {
     statusBadgeClass = 'bg-white/5 text-[#A6A6A6] border border-white/10';
     statusLabel = 'Not extracted';

@@ -3,6 +3,7 @@ import { BackendSettings, EngineSettings, ModelStatusInfo } from '../types';
 import { INITIAL_SETTINGS } from '../data/mockDocuments';
 import { useServerEvents } from '../context/ServerEventsContext';
 import { useToast } from './useToast';
+import { applyLayoutModelProgress, isLayoutTerminalEvent } from './helpers/modelStatusHelpers';
 
 export function useSettings(initialUrlState: string | null) {
   const [selectedDpi, setSelectedDpi] = useState<number>(100);
@@ -13,9 +14,11 @@ export function useSettings(initialUrlState: string | null) {
     return INITIAL_SETTINGS;
   });
   const [modelStatus, setModelStatus] = useState<ModelStatusInfo | null>(null);
-  const { subscribe } = useServerEvents();
+  const { subscribe, isConnected } = useServerEvents();
   const { toast } = useToast();
   const isMountedRef = useRef(true);
+  const wasConnectedRef = useRef(false);
+  const hasHadDisconnectRef = useRef(false);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -64,9 +67,20 @@ export function useSettings(initialUrlState: string | null) {
     fetchModelStatus();
   }, [fetchSettings, fetchModelStatus]);
 
-  // Subscribe to SSE model_download_progress events
+  // Re-fetch model status on real SSE disconnect -> reconnect
   useEffect(() => {
-    const unsubscribe = subscribe('model_download_progress', (data: any) => {
+    if (wasConnectedRef.current && !isConnected) {
+      hasHadDisconnectRef.current = true;
+    } else if (isConnected && hasHadDisconnectRef.current) {
+      hasHadDisconnectRef.current = false;
+      fetchModelStatus();
+    }
+    wasConnectedRef.current = isConnected;
+  }, [isConnected, fetchModelStatus]);
+
+  // Subscribe to SSE model_download_progress and layout_model_download_progress events
+  useEffect(() => {
+    const unsubscribeModel = subscribe('model_download_progress', (data: any) => {
       const isCompleted = data.status === 'completed' || (!data.is_downloading && (data.percent ?? 0) >= 100);
       setModelStatus((prev) => {
         if (!prev) {
@@ -99,7 +113,17 @@ export function useSettings(initialUrlState: string | null) {
       }
     });
 
-    return unsubscribe;
+    const unsubscribeLayout = subscribe('layout_model_download_progress', (data: any) => {
+      setModelStatus((prev) => applyLayoutModelProgress(prev, data));
+      if (isLayoutTerminalEvent(data)) {
+        fetchModelStatus();
+      }
+    });
+
+    return () => {
+      unsubscribeModel();
+      unsubscribeLayout();
+    };
   }, [subscribe, fetchModelStatus]);
 
   const handleDpiChange = useCallback((dpi: number) => {
@@ -179,6 +203,41 @@ export function useSettings(initialUrlState: string | null) {
     }
   }, [fetchModelStatus]);
 
+  const handleDownloadLayoutModel = useCallback(async () => {
+    try {
+      setModelStatus((prev) =>
+        applyLayoutModelProgress(prev, {
+          is_downloading: true,
+          error: null,
+        })
+      );
+      const res = await fetch('/api/layout-model/download', { method: 'POST' });
+      if (res.ok) {
+        await fetchModelStatus();
+      } else {
+        const body = await res.json().catch(() => ({}));
+        const errMsg = body.detail || 'Failed to start layout model download';
+        setModelStatus((prev) =>
+          applyLayoutModelProgress(prev, {
+            is_downloading: false,
+            error: errMsg,
+          })
+        );
+        toast.error(errMsg);
+      }
+    } catch (err: any) {
+      console.error('Failed to start layout model download:', err);
+      const errMsg = err?.message || 'Network error starting layout model download';
+      setModelStatus((prev) =>
+        applyLayoutModelProgress(prev, {
+          is_downloading: false,
+          error: errMsg,
+        })
+      );
+      toast.error(errMsg);
+    }
+  }, [fetchModelStatus, toast]);
+
   return {
     selectedDpi,
     setSelectedDpi,
@@ -191,5 +250,6 @@ export function useSettings(initialUrlState: string | null) {
     handleSaveSettings,
     handleDownloadModel,
     handleCancelModelDownload,
+    handleDownloadLayoutModel,
   };
 }

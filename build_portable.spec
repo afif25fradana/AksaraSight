@@ -35,6 +35,7 @@ all_hiddenimports = [
     'core.constants',
     'core.model_manager',
     'core.diagnostics',
+    'core.layout',
     'web.app',
     'web.orchestrator',
     'web.security',

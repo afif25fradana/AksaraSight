@@ -43,7 +43,16 @@ export function useExtractionSSE({
       );
     });
 
-    const unsubProgress = subscribe('page_progress', (data: any) => {
+    const unsubProgress = subscribe('page_progress', (data: {
+      job_id: string;
+      page_number: number;
+      text: string;
+      latency?: number;
+      tokens?: number;
+      truncated?: boolean;
+      status?: string | null;
+      error?: string | null;
+    }) => {
       setDocuments((prev) =>
         prev.map((doc) =>
           doc.id === data.job_id ? applyPageProgressToDocument(doc, data) : doc

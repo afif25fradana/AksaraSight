@@ -1,11 +1,32 @@
 import React from 'react';
-import { BackendSettings } from '../../types';
+import { BackendSettings, LayoutMode } from '../../types';
 
 export const DPI_OPTIONS: { dpi: number; desc: string }[] = [
   { dpi: 72, desc: 'Draft / Fast preview' },
   { dpi: 100, desc: 'Standard documents (Recommended)' },
   { dpi: 150, desc: 'High resolution / Small fonts' },
   { dpi: 200, desc: 'Archival / Fine manuscript detail' },
+];
+
+export const LAYOUT_MODE_OPTIONS: { mode: LayoutMode; label: string; badge: string; desc: string }[] = [
+  {
+    mode: 'auto',
+    label: 'Auto (Recommended)',
+    badge: 'Auto',
+    desc: 'Uses PP-DocLayoutV3 two-stage routing when installed; falls back to single-stage VLM otherwise.',
+  },
+  {
+    mode: 'two_stage',
+    label: 'Two-Stage (Layout + VLM)',
+    badge: 'Two-Stage',
+    desc: 'Detects reading order and region crops with PP-DocLayoutV3 before VLM recognition.',
+  },
+  {
+    mode: 'single_stage',
+    label: 'Single-Stage (VLM Only)',
+    badge: 'Single-Stage',
+    desc: 'Sends full page directly to the VLM without running the ONNX layout detector.',
+  },
 ];
 
 export interface SettingsProcessingTabProps {
@@ -17,6 +38,10 @@ export const SettingsProcessingTab: React.FC<SettingsProcessingTabProps> = ({
   formData,
   setFormData,
 }) => {
+  const activeLayoutMode: LayoutMode = formData.layout_mode || 'auto';
+  const activeLayoutOption =
+    LAYOUT_MODE_OPTIONS.find((opt) => opt.mode === activeLayoutMode) || LAYOUT_MODE_OPTIONS[0];
+
   return (
     <div className="space-y-4 animate-fade-in">
       {/* DPI Selection Section */}
@@ -125,6 +150,65 @@ export const SettingsProcessingTab: React.FC<SettingsProcessingTabProps> = ({
           <p className="text-[11.5px] text-[#A6A6A6] mt-1">
             Context window token budget reserved for each page's OCR output
           </p>
+        </div>
+      </div>
+
+      {/* Layout Analysis Mode Section */}
+      <div className="space-y-2.5">
+        <div className="flex justify-between items-center gap-3">
+          <div>
+            <h3 className="text-[13.5px] font-semibold text-[#F3F3F3]">
+              Layout Analysis Mode
+            </h3>
+            <p className="text-[11.5px] text-[#A6A6A6] mt-0.5">
+              Controls whether PP-DocLayoutV3 segments page regions before VLM text recognition.
+            </p>
+          </div>
+          <span className="font-mono text-[12px] font-bold text-[#60CDFF] px-2.5 py-0.5 rounded-sm bg-[#60CDFF]/10 border border-[#60CDFF]/30 shrink-0">
+            {activeLayoutOption.badge}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5" role="group" aria-label="Layout Analysis Mode">
+          {LAYOUT_MODE_OPTIONS.map((option) => {
+            const isSelected = activeLayoutMode === option.mode;
+            return (
+              <button
+                key={option.mode}
+                type="button"
+                aria-pressed={isSelected}
+                aria-label={option.label}
+                onClick={() => setFormData((prev) => ({ ...prev, layout_mode: option.mode }))}
+                className={`p-3.5 rounded-lg border text-left cursor-pointer transition-all duration-150 flex flex-col justify-between gap-1.5 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] active:scale-[0.98] ${
+                  isSelected
+                    ? 'bg-[#60CDFF]/10 border-[#60CDFF] ring-1 ring-[#60CDFF]/30 shadow-xs'
+                    : 'bg-[#272727] border-white/[0.08] hover:border-white/[0.16] hover:bg-[#2d2d2d]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className={`text-[13px] font-semibold ${
+                    isSelected ? 'text-[#60CDFF]' : 'text-[#F3F3F3]'
+                  }`}>
+                    {option.label}
+                  </span>
+                  <div className={`w-3.5 h-3.5 rounded-full border shrink-0 flex items-center justify-center transition-colors ${
+                    isSelected
+                      ? 'border-[#60CDFF] bg-[#60CDFF]'
+                      : 'border-white/40 bg-transparent'
+                  }`}>
+                    {isSelected && (
+                      <div className="w-1.5 h-1.5 rounded-full bg-[#000000]" />
+                    )}
+                  </div>
+                </div>
+                <span className={`text-[11.5px] leading-relaxed ${
+                  isSelected ? 'text-[#60CDFF]/90 font-medium' : 'text-[#A6A6A6]'
+                }`}>
+                  {option.desc}
+                </span>
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>

@@ -47,7 +47,7 @@ CLI_EXE = DIST_DIR / _resolve_exe_name("AksaraSight-CLI")
 
 def test_cli_version() -> bool:
     """Verify AksaraSight-CLI.exe --version outputs expected version."""
-    print("[1/5] Testing CLI binary version output...")
+    print("[1/6] Testing CLI binary version output...")
     res = subprocess.run([str(CLI_EXE), "--version"], capture_output=True, text=True, timeout=10)
     print(f"  Stdout: {res.stdout.strip()}")
     if res.returncode != 0 or f"AksaraSight-CLI {__version__}" not in res.stdout:
@@ -59,7 +59,7 @@ def test_cli_version() -> bool:
 
 def test_cli_hardware_detection() -> bool:
     """Verify AksaraSight-CLI.exe --detect-hardware runs with zero network and outputs report."""
-    print("\n[2/5] Testing CLI hardware detection (zero-network invariant)...")
+    print("\n[2/6] Testing CLI hardware detection (zero-network invariant)...")
     res = subprocess.run([str(CLI_EXE), "--detect-hardware"], capture_output=True, text=True, timeout=10)
     if res.returncode != 0:
         print(f"  [FAIL] Hardware detection exited with code {res.returncode}:\n{res.stderr}")
@@ -73,7 +73,7 @@ def test_cli_hardware_detection() -> bool:
 
 def test_cli_input_validation() -> bool:
     """Verify AksaraSight-CLI.exe handles nonexistent files with structured exit code 1 and error message."""
-    print("\n[3/5] Testing CLI input validation and error handling...")
+    print("\n[3/6] Testing CLI input validation and error handling...")
     res = subprocess.run([str(CLI_EXE), "nonexistent_sample.png"], capture_output=True, text=True, timeout=10)
     print(f"  Exit code: {res.returncode}")
     if res.returncode != 1 or "Error: Input path does not exist" not in res.stderr:
@@ -85,7 +85,7 @@ def test_cli_input_validation() -> bool:
 
 def test_web_server_startup_and_endpoints() -> bool:
     """Launch real AksaraSight.exe on ephemeral port with --no-browser and verify HTTP endpoints."""
-    print("\n[4/5] Testing Web UI desktop server startup and endpoints (ephemeral port)...")
+    print("\n[4/6] Testing Web UI desktop server startup and endpoints (ephemeral port)...")
 
     # Allocate an ephemeral loopback port
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -189,7 +189,7 @@ def _resolve_frozen_log_path() -> Path:
 
 def test_frozen_log_file() -> bool:
     """Verify log file exists and contains startup message."""
-    print("\n[5/5] Verifying file-based logging for frozen runtime...")
+    print("\n[5/6] Verifying file-based logging for frozen runtime...")
     log_file = _resolve_frozen_log_path()
 
     if not log_file.is_file():
@@ -203,6 +203,20 @@ def test_frozen_log_file() -> bool:
 
     print(f"  [PASS] Log file verified at: {log_file}")
     print(f"         Last line: {content.strip().splitlines()[-1]}")
+    return True
+
+
+def test_cli_layout_engine_runtime() -> bool:
+    """Verify AksaraSight-CLI --doctor initializes Layout Engine with CPUExecutionProvider."""
+    print("\n[6/6] Testing CLI --doctor Layout Engine runtime initialization...")
+    res = subprocess.run([str(CLI_EXE), "--doctor"], capture_output=True, text=True, timeout=20)
+    if res.returncode not in (0, 1):
+        print(f"  [FAIL] CLI --doctor exited with unexpected code {res.returncode}:\n{res.stderr}")
+        return False
+    if "6. Layout Engine" not in res.stdout or "(CPUExecutionProvider)" not in res.stdout:
+        print(f"  [FAIL] Layout Engine runtime missing CPUExecutionProvider in --doctor output:\n{res.stdout}")
+        return False
+    print("  [PASS] Layout Engine runtime verified (CPUExecutionProvider)")
     return True
 
 
@@ -222,6 +236,7 @@ def main() -> None:
         test_cli_input_validation,
         test_web_server_startup_and_endpoints,
         test_frozen_log_file,
+        test_cli_layout_engine_runtime,
     ]
 
     results = []
@@ -233,7 +248,7 @@ def main() -> None:
             sys.exit(1)
 
     print("\n" + "=" * 60)
-    print("ALL 5/5 FROZEN BUILD VERIFICATION CHECKS PASSED")
+    print(f"ALL {len(checks)}/{len(checks)} FROZEN BUILD VERIFICATION CHECKS PASSED")
     print("=" * 60)
 
 

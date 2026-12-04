@@ -18,6 +18,7 @@ const mockDefaultSettings: BackendSettings = {
   max_retries: 2,
   auto_start_server: false,
   model_repo: 'PaddlePaddle/PaddleOCR-VL-1.6-GGUF',
+  layout_mode: 'auto',
   allow_remote: false,
   llama_server_path: null,
 };
@@ -850,5 +851,87 @@ describe('SettingsView backend integration and security', () => {
     expect(dismissBtn.className).toContain('px-1.5');
     expect(dismissBtn.className).toContain('focus-visible:ring-2');
     expect(dismissBtn.className).toContain('focus-visible:ring-[#60CDFF]');
+  });
+
+  it('Wave 2: Processing tab renders layout_mode group with SC 1.4.11 styling, normalizes partial /api/settings, and saves layout_mode', async () => {
+    const user = userEvent.setup();
+    let patchBody: any = null;
+
+    global.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/settings')) {
+        if (init?.method === 'PATCH') {
+          patchBody = JSON.parse(String(init.body));
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              updated: true,
+              settings: { ...mockDefaultSettings, ...patchBody },
+            }),
+          } as Response);
+        }
+        // Partial payload intentionally omitting layout_mode
+        const { ...partialSettings } = mockDefaultSettings as any;
+        delete partialSettings.layout_mode;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => partialSettings,
+        } as Response);
+      }
+      if (urlStr.includes('/api/runtime/status')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => mockRuntimeStatus,
+        } as Response);
+      }
+      if (urlStr.includes('/api/doctor')) {
+        return Promise.resolve({
+          ok: false,
+          status: 404,
+          json: async () => ({ report: null }),
+        } as Response);
+      }
+      if (urlStr.includes('/api/model/status')) {
+        return Promise.resolve(mockModelStatusResponse);
+      }
+      return Promise.reject(new Error(`Unhandled fetch: ${urlStr}`));
+    });
+
+    render(<SettingsView />);
+    await screen.findByText('llama-cpp');
+
+    // Partial payload must normalize savedSettings so Save Settings stays disabled initially
+    const saveButton = screen.getByRole('button', { name: /Save Settings/i });
+    expect(saveButton).toBeDisabled();
+
+    // Switch to Processing & Quality tab
+    const processingTab = screen.getByRole('tab', { name: /Processing/i });
+    await user.click(processingTab);
+
+    const layoutGroup = screen.getByRole('group', { name: 'Layout Analysis Mode' });
+    const autoBtn = within(layoutGroup).getByRole('button', { name: 'Auto (Recommended)' });
+    const twoStageBtn = within(layoutGroup).getByRole('button', { name: 'Two-Stage (Layout + VLM)' });
+    const singleStageBtn = within(layoutGroup).getByRole('button', { name: 'Single-Stage (VLM Only)' });
+
+    expect(autoBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(twoStageBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(singleStageBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(twoStageBtn.className).toContain('focus-visible:ring-2');
+    expect(twoStageBtn.className).toContain('focus-visible:ring-[#60CDFF]');
+    expect(twoStageBtn.querySelector('.rounded-full')?.className).toContain('border-white/40');
+
+    await user.click(twoStageBtn);
+    expect(twoStageBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(autoBtn).toHaveAttribute('aria-pressed', 'false');
+
+    expect(saveButton).not.toBeDisabled();
+    await user.click(saveButton);
+
+    await waitFor(() => {
+      expect(patchBody).toEqual({ layout_mode: 'two_stage' });
+    });
   });
 });

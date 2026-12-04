@@ -85,10 +85,11 @@ def run_pyinstaller() -> None:
         sys.exit(result.returncode)
 
 
-def verify_bundle_integrity() -> Path:
+def verify_bundle_integrity(dist_dir: Optional[Path] = None) -> Path:
     """Verify that expected binaries and required runtime assets were collected."""
     print("\n[3/4] Verifying bundle integrity...")
-    dist_dir = REPO_ROOT / "dist" / "AksaraSight"
+    if dist_dir is None:
+        dist_dir = REPO_ROOT / "dist" / "AksaraSight"
     if not dist_dir.is_dir():
         sys.stderr.write(f"ERROR: Expected distribution directory not found: {dist_dir}\n")
         sys.exit(1)
@@ -152,6 +153,29 @@ def verify_bundle_integrity() -> Path:
         sys.stderr.write("ERROR: python-docx default.docx template not found in _internal!\n")
         sys.exit(1)
     print(f"  [OK] python-docx template: {docx_templates[0].relative_to(dist_dir)}")
+
+    ort_capi_dir = internal_dir / "onnxruntime" / "capi"
+    if not ort_capi_dir.is_dir():
+        sys.stderr.write(f"ERROR: onnxruntime/capi directory not found in _internal: {ort_capi_dir}\n")
+        sys.exit(1)
+
+    if sys.platform == "win32":
+        ort_providers = list(ort_capi_dir.glob("onnxruntime_providers_shared.dll"))
+        ort_prov_name = "onnxruntime_providers_shared.dll"
+    else:
+        ort_providers = list(ort_capi_dir.glob("*onnxruntime_providers_shared*.so*"))
+        ort_prov_name = "*onnxruntime_providers_shared*.so*"
+
+    if not ort_providers:
+        sys.stderr.write(f"ERROR: {ort_prov_name} not found in {ort_capi_dir}!\n")
+        sys.exit(1)
+    print(f"  [OK] ONNX Runtime shared providers: {ort_providers[0].relative_to(dist_dir)}")
+
+    ort_pybind = list(ort_capi_dir.glob("onnxruntime_pybind11_state*"))
+    if not ort_pybind:
+        sys.stderr.write(f"ERROR: onnxruntime_pybind11_state* not found in {ort_capi_dir}!\n")
+        sys.exit(1)
+    print(f"  [OK] ONNX Runtime pybind11 state: {ort_pybind[0].relative_to(dist_dir)}")
 
     return dist_dir
 

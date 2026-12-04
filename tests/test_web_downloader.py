@@ -1032,3 +1032,135 @@ def test_model_status_includes_additive_layout_model_and_download_endpoint(
     )
     assert status_409 == 409
 
+
+def test_layout_model_download_resets_is_downloading_on_worker_error_and_thread_start_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /api/layout-model/download must reset is_downloading if worker or thread.start() raises."""
+    from core.model_manager import PINNED_LAYOUT_MODEL
+
+    class FailingLayoutDownloader(MockModelDownloader):
+        def download(self) -> bool:
+            self.is_downloading = True
+            self.download_started.set()
+            raise RuntimeError("Simulated layout download crash")
+
+    mock_layout_dl = FailingLayoutDownloader(
+        is_downloading=False,
+        total_bytes=int(PINNED_LAYOUT_MODEL["size_bytes"]),
+    )
+    app = create_app(
+        upload_dir=tmp_path,
+        model_downloader=MockModelDownloader(),
+        layout_model_downloader=mock_layout_dl,
+    )
+    client = AsgiClient(app)
+
+    spawned_threads: list[threading.Thread] = []
+    orig_thread_cls = threading.Thread
+
+    def capture_thread(*args: Any, **kwargs: Any) -> threading.Thread:
+        t = orig_thread_cls(*args, **kwargs)
+        if kwargs.get("name") == "AksaraSight-LayoutModelDownloadWorker":
+            spawned_threads.append(t)
+        return t
+
+    monkeypatch.setattr("web.app.threading.Thread", capture_thread)
+
+    status_code, _, _ = client.post(
+        "/api/layout-model/download",
+        headers={"content-type": "application/json"},
+        body=b"{}",
+    )
+    assert status_code == 202
+    assert len(spawned_threads) == 1
+    spawned_threads[0].join(timeout=5.0)
+    assert not spawned_threads[0].is_alive()
+
+    assert mock_layout_dl.is_downloading is False
+    assert app.state.last_layout_model_download_status is not None
+    assert app.state.last_layout_model_download_status["status"] == "error"
+
+    # Thread.start() failure must reset is_downloading and re-raise
+    class StartFailingThread:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("cannot start layout thread")
+
+    monkeypatch.setattr("web.app.threading.Thread", StartFailingThread)
+    with pytest.raises(RuntimeError, match="cannot start layout thread"):
+        client.post(
+            "/api/layout-model/download",
+            headers={"content-type": "application/json"},
+            body=b"{}",
+        )
+    assert mock_layout_dl.is_downloading is False
+
+
+def test_model_download_resets_is_downloading_on_worker_error_and_thread_start_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /api/model/download must reset is_downloading if worker or thread.start() raises."""
+
+    class FailingModelDownloader(MockModelDownloader):
+        def download(self) -> bool:
+            self.is_downloading = True
+            self.download_started.set()
+            raise RuntimeError("Simulated model download crash")
+
+    mock_dl = FailingModelDownloader(is_downloading=False)
+    mock_sm = MockServerManager(status=ServerStatus.OFFLINE)
+    app = create_app(
+        upload_dir=tmp_path,
+        model_downloader=mock_dl,
+        server_manager=mock_sm,
+    )
+    client = AsgiClient(app)
+
+    spawned_threads: list[threading.Thread] = []
+    orig_thread_cls = threading.Thread
+
+    def capture_thread(*args: Any, **kwargs: Any) -> threading.Thread:
+        t = orig_thread_cls(*args, **kwargs)
+        if kwargs.get("name") == "AksaraSight-ModelDownloadWorker":
+            spawned_threads.append(t)
+        return t
+
+    monkeypatch.setattr("web.app.threading.Thread", capture_thread)
+
+    status_code, _, _ = client.post(
+        "/api/model/download",
+        headers={"content-type": "application/json"},
+        body=b"{}",
+    )
+    assert status_code == 202
+    assert len(spawned_threads) == 1
+    spawned_threads[0].join(timeout=5.0)
+    assert not spawned_threads[0].is_alive()
+
+    assert mock_dl.is_downloading is False
+    assert app.state.last_model_download_status is not None
+    assert app.state.last_model_download_status["status"] == "error"
+
+    # Thread.start() failure must reset is_downloading and re-raise
+    class StartFailingThread:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def start(self) -> None:
+            raise RuntimeError("cannot start model thread")
+
+    monkeypatch.setattr("web.app.threading.Thread", StartFailingThread)
+    with pytest.raises(RuntimeError, match="cannot start model thread"):
+        client.post(
+            "/api/model/download",
+            headers={"content-type": "application/json"},
+            body=b"{}",
+        )
+    assert mock_dl.is_downloading is False
+
+

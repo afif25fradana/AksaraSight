@@ -7,7 +7,7 @@ import { SettingsEngineTab } from './SettingsEngineTab';
 import { SettingsProcessingTab } from './SettingsProcessingTab';
 import { SettingsAdvancedTab } from './SettingsAdvancedTab';
 import { useSettingsLifecycle } from './useSettingsLifecycle';
-import { MUTABLE_KEYS, buildInitialFormData } from './settingsDefaults';
+import { DEFAULT_SETTINGS, MUTABLE_KEYS, buildInitialFormData } from './settingsDefaults';
 
 export interface SettingsViewProps {
   settings?: EngineSettings;
@@ -16,6 +16,7 @@ export interface SettingsViewProps {
   modelStatus?: ModelStatusInfo | null;
   onDownloadModel?: () => void | Promise<void>;
   onCancelModelDownload?: () => void | Promise<void>;
+  onDownloadLayoutModel?: () => void | Promise<void>;
   runtimeStatus?: RuntimeStatusInfo | null;
   onDownloadRuntime?: () => void | Promise<void>;
 }
@@ -27,6 +28,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   modelStatus,
   onDownloadModel,
   onCancelModelDownload,
+  onDownloadLayoutModel,
   runtimeStatus: propRuntimeStatus,
   onDownloadRuntime,
 }) => {
@@ -53,6 +55,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [doctorError, setDoctorError] = useState<string | null>(null);
   const [isStartingRuntimeDownload, setIsStartingRuntimeDownload] = useState(false);
   const [isStartingModelDownload, setIsStartingModelDownload] = useState(false);
+  const [isStartingLayoutModelDownload, setIsStartingLayoutModelDownload] = useState(false);
   const [showRedownloadAlert, setShowRedownloadAlert] = useState(false);
   const alertModalRef = useFocusTrap<HTMLDivElement>(showRedownloadAlert);
   const redownloadTriggerRef = useRef<HTMLElement | null>(null);
@@ -162,6 +165,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     await executeModelDownload();
   };
 
+  const executeLayoutModelDownload = async () => {
+    setIsStartingLayoutModelDownload(true);
+    try {
+      if (onDownloadLayoutModel) {
+        await onDownloadLayoutModel();
+      } else {
+        const res = await fetch('/api/layout-model/download', { method: 'POST' });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          const msg = errData.detail || errData.error || `Layout model download failed (HTTP ${res.status})`;
+          toast.error(msg);
+        } else {
+          const statusRes = await fetch('/api/model/status');
+          if (statusRes.ok && isMountedRef.current) {
+            setInternalModelStatus(await statusRes.json());
+          }
+        }
+      }
+    } catch (err: any) {
+      console.error('Layout model download error:', err);
+      toast.error(err?.message || 'Network error starting layout model download');
+    } finally {
+      if (isMountedRef.current) {
+        setIsStartingLayoutModelDownload(false);
+      }
+    }
+  };
+
+  const handleDownloadLayoutModelAction = async () => {
+    if (isStartingLayoutModelDownload || effectiveModelStatus?.layout_model?.is_downloading) return;
+    await executeLayoutModelDownload();
+  };
+
   const handleSave = async () => {
     const baseline = savedSettings || formData;
     const updates: Record<string, any> = {};
@@ -179,7 +215,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
       if (res.ok) {
         const data = await res.json();
-        const updated = data.settings || { ...baseline, ...updates };
+        const updated = { ...DEFAULT_SETTINGS, ...(data.settings || { ...baseline, ...updates }) };
         if (isMountedRef.current) {
           setSavedSettings(updated);
           setFormData(updated);
@@ -363,6 +399,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 if (onCancelModelDownload) onCancelModelDownload();
                 else fetch('/api/model/download/cancel', { method: 'POST' });
               }}
+              onDownloadLayoutModel={handleDownloadLayoutModelAction}
+              isStartingLayoutModelDownload={isStartingLayoutModelDownload}
             />
           )}
           {activeCategory === 'processing' && (

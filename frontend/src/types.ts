@@ -1,9 +1,13 @@
 export type DocumentStatus = 'Done' | 'Processing' | 'Truncated' | 'Waiting' | 'Failed' | 'Not extracted';
 
+export type LayoutMode = 'auto' | 'two_stage' | 'single_stage';
+
 export interface PageExtraction {
   pageNumber: number;
   text: string;
   isTruncated?: boolean;
+  error?: string | null;
+  status?: string | null;
   table?: string;
   formula?: string;
   latency?: number;
@@ -55,6 +59,7 @@ export interface BackendSettings {
   max_retries: number;
   auto_start_server: boolean;
   model_repo: string;
+  layout_mode: LayoutMode;
   allow_remote?: boolean;
   llama_server_path?: string | null;
 }
@@ -85,6 +90,7 @@ export interface EngineSettings extends Partial<BackendSettings> {
   runtime_mode?: string;
   managed_backend_override?: string | null;
   model_repo?: string;
+  layout_mode?: LayoutMode;
 }
 
 export interface DoctorCheckItem {
@@ -126,6 +132,19 @@ export interface ServerStatusInfo {
   recent_logs: string[];
 }
 
+export interface LayoutModelStatusInfo {
+  repo: string;
+  revision: string;
+  downloaded: boolean;
+  path: string | null;
+  total_bytes: number;
+  is_downloading: boolean;
+  bytes_downloaded: number;
+  percent: number;
+  active_file: string | null;
+  error: string | null;
+}
+
 export interface ModelStatusInfo {
   repo: string;
   revision: string;
@@ -138,6 +157,7 @@ export interface ModelStatusInfo {
   percent: number;
   active_file: string | null;
   error: string | null;
+  layout_model?: LayoutModelStatusInfo;
 }
 
 export interface RuntimeStatusInfo {

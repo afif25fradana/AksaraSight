@@ -47,10 +47,17 @@ export function mergeRehydratedDocuments(
         ? existing.status
         : sDoc.status;
 
+    const resolvedStatusNote = isStaleProcessingSnapshot
+      ? existing.statusNote
+      : sDoc.statusNote ||
+        (resolvedStatus === 'Truncated' && Object.values(mergedPagesData).some((p) => !p.isTruncated && (Boolean(p.error) || p.status === 'PARTIAL' || p.status === 'FAILED'))
+          ? 'Partial extraction completed with errors'
+          : sDoc.statusNote);
+
     return {
       ...sDoc,
       status: resolvedStatus,
-      statusNote: isStaleProcessingSnapshot ? existing.statusNote : sDoc.statusNote,
+      statusNote: resolvedStatusNote,
       currentPage: existing.currentPage > 1 ? existing.currentPage : sDoc.currentPage,
       previewImageUrl:
         existing.currentPage > 1 && existing.previewImageUrl
@@ -96,9 +103,30 @@ export function computeConsistentDocuments(
   });
 }
 
+export function isNonTruncationPartial(doc: DocumentItem): boolean {
+  if (doc.status !== 'Truncated') return false;
+  const pages = Object.values(doc.pagesData || {});
+  if (pages.some((p) => Boolean(p.isTruncated))) return false;
+  if (doc.statusNote && /truncat|token limit|ceiling reached/i.test(doc.statusNote)) {
+    return false;
+  }
+  const hasNonTruncPageIssue = pages.some(
+    (p) => !p.isTruncated && (Boolean(p.error) || p.status === 'PARTIAL' || p.status === 'FAILED')
+  );
+  return hasNonTruncPageIssue || Boolean(doc.statusNote);
+}
+
 export function applyPageProgressToDocument(
   doc: DocumentItem,
-  data: { page_number: number; text: string; latency?: number; tokens?: number; truncated?: boolean }
+  data: {
+    page_number: number;
+    text: string;
+    latency?: number;
+    tokens?: number;
+    truncated?: boolean;
+    status?: string | null;
+    error?: string | null;
+  }
 ): DocumentItem {
   const updatedPagesData = { ...(doc.pagesData || {}) };
   updatedPagesData[data.page_number] = {
@@ -107,6 +135,8 @@ export function applyPageProgressToDocument(
     latency: data.latency,
     tokens: data.tokens,
     isTruncated: data.truncated,
+    status: data.status ?? null,
+    error: data.error ?? null,
   };
 
   const sortedKeys = Object.keys(updatedPagesData).map(Number).sort((a, b) => a - b);
@@ -124,16 +154,25 @@ export function applyCompletedToDocument(
   doc: DocumentItem,
   data: SSECompletedEventData
 ): DocumentItem {
-  const isTruncated =
+  const hasTruncatedPage = Object.values(doc.pagesData || {}).some((p) => p.isTruncated);
+  const isPartialOrTruncated =
     data.status === 'partial' ||
     data.truncated === true ||
-    Object.values(doc.pagesData || {}).some((p) => p.isTruncated);
+    hasTruncatedPage;
+
+  const isTruncation =
+    data.truncated === true ||
+    (data.truncated !== false && (hasTruncatedPage || data.status === 'partial'));
 
   return {
     ...doc,
-    status: (isTruncated ? 'Truncated' : 'Done') as DocumentStatus,
-    statusNote: isTruncated
-      ? (data.status_note || doc.statusNote || 'Output truncated (hit token limit)')
+    status: (isPartialOrTruncated ? 'Truncated' : 'Done') as DocumentStatus,
+    statusNote: isPartialOrTruncated
+      ? (data.status_note ||
+          doc.statusNote ||
+          (isTruncation
+            ? 'Output truncated (hit token limit)'
+            : 'Partial extraction completed with errors'))
       : undefined,
     processedPages: data.total_pages || doc.pages,
   };

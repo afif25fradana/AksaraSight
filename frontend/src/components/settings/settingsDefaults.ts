@@ -12,6 +12,7 @@ export const DEFAULT_SETTINGS: BackendSettings = {
   max_retries: 2,
   auto_start_server: false,
   model_repo: 'PaddlePaddle/PaddleOCR-VL-1.6-GGUF',
+  layout_mode: 'auto',
   allow_remote: false,
   llama_server_path: null,
 };
@@ -19,7 +20,7 @@ export const DEFAULT_SETTINGS: BackendSettings = {
 export const MUTABLE_KEYS = [
   'dpi', 'max_image_dimension', 'max_tokens', 'timeout', 'max_retries',
   'auto_start_server', 'backend', 'runtime_mode', 'managed_backend_override',
-  'llama_server_path', 'local_endpoint', 'allow_remote', 'model_repo',
+  'llama_server_path', 'local_endpoint', 'allow_remote', 'model_repo', 'layout_mode',
 ] as const;
 
 export function buildInitialFormData(settings?: EngineSettings): BackendSettings {
@@ -36,6 +37,7 @@ export function buildInitialFormData(settings?: EngineSettings): BackendSettings
     ...(settings?.runtime_mode ? { runtime_mode: settings.runtime_mode } : {}),
     ...(settings?.managed_backend_override !== undefined ? { managed_backend_override: settings.managed_backend_override } : {}),
     ...(settings?.model_repo ? { model_repo: settings.model_repo } : {}),
+    ...(settings?.layout_mode ? { layout_mode: settings.layout_mode } : {}),
     ...(settings?.llama_server_path ? { llama_server_path: settings.llama_server_path } : {}),
     ...(settings?.allow_remote !== undefined ? { allow_remote: settings.allow_remote } : {}),
   };

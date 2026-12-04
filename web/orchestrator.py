@@ -466,6 +466,8 @@ class WebOrchestrator:
                         "latency": latency,
                         "tokens": tokens,
                         "truncated": truncated,
+                        "status": page_status,
+                        "error": page_error,
                     },
                 )
 

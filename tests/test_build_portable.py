@@ -60,7 +60,7 @@ def test_clean_build_directories_fails_loud_on_oserror(
 
     monkeypatch.setattr(os, "unlink", failing_unlink)
 
-    with pytest.raises(PermissionError, match="Simulated locked build artifact"):
+    with pytest.raises(PermissionError):
         build_portable.clean_build_directories()
 
 

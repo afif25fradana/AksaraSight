@@ -7,6 +7,7 @@ from unittest.mock import patch
 import pytest
 from docx import Document
 
+from core.docx_export import build_docx
 from core.formatter import (
     convert_otsl_to_html,
     format_output,
@@ -810,6 +811,77 @@ def test_convert_otsl_to_html_passthrough_when_no_tags() -> None:
     """Verify strings without OTSL cell tags are returned unchanged."""
     raw = "Standard paragraph text without tables."
     assert convert_otsl_to_html(raw) == raw
+
+
+def test_convert_otsl_to_html_strips_stray_tags_in_title_prefix() -> None:
+    """Verify stray OTSL control tags in a title prefix before the first cell are stripped."""
+    otsl = "FINANCIAL SUMMARY 2025<lcel><lcel><nl><fcel>Col 1<fcel>Col 2<fcel>Col 3<nl><fcel>10<fcel>20<fcel>30"
+    html_out = convert_otsl_to_html(otsl)
+
+    for tag in ("<lcel>", "<nl>", "<fcel>", "<ecel>", "<ucel>", "<xcel>"):
+        assert tag not in html_out
+
+    assert html_out.startswith("FINANCIAL SUMMARY 2025\n\n<table>")
+    assert "<td>Col 1</td>" in html_out
+    assert "<td>Col 2</td>" in html_out
+    assert "<td>Col 3</td>" in html_out
+    assert "<td>10</td>" in html_out
+    assert "<td>20</td>" in html_out
+    assert "<td>30</td>" in html_out
+
+
+def test_convert_otsl_to_html_unwrapped_prefix_with_leading_table_wrapper() -> None:
+    """Verify leading html/body/table wrapper before stray-tagged prefix is unwrapped and renders in DOCX."""
+    otsl = "<html><body><table>TITLE TEXT<lcel><lcel><nl><fcel>A<fcel>B<nl></table></body></html>"
+    html_out = convert_otsl_to_html(otsl)
+
+    for tag in ("<lcel>", "<nl>", "<fcel>", "<ecel>", "<ucel>", "<xcel>"):
+        assert tag not in html_out
+
+    assert html_out.startswith("TITLE TEXT\n\n<table>")
+    assert "<td>A</td>" in html_out
+    assert "<td>B</td>" in html_out
+    assert "</body>" not in html_out
+
+    result = OCRResult(
+        file_path="table_prefix.pdf",
+        pages=[PageResult(page_num=1, markdown=html_out, status=JobStatus.SUCCESS)],
+        status=JobStatus.SUCCESS,
+    )
+    doc = build_docx(result)
+    assert any("TITLE TEXT" in p.text for p in doc.paragraphs)
+    assert len(doc.tables) == 1
+    assert [cell.text for cell in doc.tables[0].rows[0].cells] == ["A", "B"]
+
+
+def test_convert_otsl_to_html_strips_stray_tags_in_suffix_and_multiline_prefix() -> None:
+    """Verify stray OTSL tags are stripped from both multiline prefix and trailing suffix."""
+    otsl = "Line 1<lcel><nl>Line 2<ucel><nl><fcel>A<nl></table><nl>Footnote<xcel>"
+    html_out = convert_otsl_to_html(otsl)
+
+    for tag in ("<lcel>", "<nl>", "<fcel>", "<ecel>", "<ucel>", "<xcel>"):
+        assert tag not in html_out
+
+    assert html_out.startswith("Line 1\nLine 2\n\n<table>")
+    assert "<td>A</td>" in html_out
+    assert html_out.endswith("</table>\n\nFootnote")
+
+
+def test_convert_otsl_to_html_strips_otsl_when_no_fcel_or_ecel() -> None:
+    """Verify OTSL control tags are stripped even when no <fcel> or <ecel> cell exists."""
+    assert convert_otsl_to_html("TITLE ONLY<lcel><lcel><nl>") == "TITLE ONLY"
+
+
+def test_convert_otsl_to_html_preserves_preceding_complete_html_table() -> None:
+    """Verify a preceding closed HTML table is preserved while unclosed wrapper on next table prefix is stripped."""
+    otsl = "<table><tr><td>Prev</td></tr></table>\n\n<table>TITLE<lcel><nl><fcel>Next<nl></table>"
+    html_out = convert_otsl_to_html(otsl)
+
+    for tag in ("<lcel>", "<nl>", "<fcel>", "<ecel>", "<ucel>", "<xcel>"):
+        assert tag not in html_out
+
+    assert html_out.startswith("<table><tr><td>Prev</td></tr></table>\n\nTITLE\n\n<table>")
+    assert "<td>Next</td>" in html_out
 
 
 

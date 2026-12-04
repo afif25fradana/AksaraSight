@@ -640,5 +640,106 @@ describe('ServerControls and Live Log Viewer State Machine', () => {
       expect(document.activeElement).toBe(trigger);
     });
   });
+
+  it('clears prior logs when ServerLogsModal is reopened so replayed SSE lines do not duplicate', async () => {
+    const readyStatus: ServerStatusInfo = {
+      status: 'ready',
+      ownership: 'managed',
+      managed_by_web: true,
+      message: 'Ready',
+      endpoint: 'http://127.0.0.1:8080',
+      pid: 14288,
+      recent_logs: [],
+    };
+    const onClose = vi.fn();
+    const line1 = '[2026-10-14 09:00:00] [INFO] [ServerManager] Log line L1';
+    const line2 = '[2026-10-14 09:00:01] [INFO] [ServerManager] Log line L2';
+
+    const { rerender } = render(
+      <ServerLogsModal
+        isOpen={true}
+        onClose={onClose}
+        serverStatus={readyStatus}
+      />
+    );
+
+    expect(MockEventSource.instances).toHaveLength(1);
+    act(() => {
+      MockEventSource.instances[0].emit('log', { line: line1 });
+      MockEventSource.instances[0].emit('log', { line: line2 });
+    });
+    expect(screen.getByText(/Showing 2 of 2 entries/)).toBeInTheDocument();
+
+    rerender(
+      <ServerLogsModal
+        isOpen={false}
+        onClose={onClose}
+        serverStatus={readyStatus}
+      />
+    );
+    rerender(
+      <ServerLogsModal
+        isOpen={true}
+        onClose={onClose}
+        serverStatus={readyStatus}
+      />
+    );
+
+    expect(MockEventSource.instances).toHaveLength(2);
+    act(() => {
+      MockEventSource.instances[1].emit('log', { line: line1 });
+      MockEventSource.instances[1].emit('log', { line: line2 });
+    });
+
+    expect(screen.getByText(/Showing 2 of 2 entries/)).toBeInTheDocument();
+    expect(screen.getAllByText(/Log line L1/)).toHaveLength(1);
+    expect(screen.getAllByText(/Log line L2/)).toHaveLength(1);
+  });
+
+  it('clears logs on EventSource open so SSE auto-reconnect replay does not duplicate lines', async () => {
+    const readyStatus: ServerStatusInfo = {
+      status: 'ready',
+      ownership: 'managed',
+      managed_by_web: true,
+      message: 'Ready',
+      endpoint: 'http://127.0.0.1:8080',
+      pid: 14288,
+      recent_logs: [],
+    };
+    const line1 = '[2026-10-14 09:00:00] [INFO] [ServerManager] Log line L1';
+    const line2 = '[2026-10-14 09:00:01] [INFO] [ServerManager] Log line L2';
+    const line3 = '[2026-10-14 09:00:02] [INFO] [ServerManager] Log line L3';
+
+    render(
+      <ServerLogsModal
+        isOpen={true}
+        onClose={vi.fn()}
+        serverStatus={readyStatus}
+      />
+    );
+
+    expect(MockEventSource.instances).toHaveLength(1);
+    const es = MockEventSource.instances[0];
+
+    act(() => {
+      es.emit('open', {});
+      es.emit('log', { line: line1 });
+      es.emit('log', { line: line2 });
+    });
+    expect(screen.getByText(/Showing 2 of 2 entries/)).toBeInTheDocument();
+
+    // Simulate EventSource auto-reconnect firing open again and replaying history + new line
+    act(() => {
+      es.emit('open', {});
+      es.emit('log', { line: line1 });
+      es.emit('log', { line: line2 });
+      es.emit('log', { line: line3 });
+    });
+
+    expect(screen.getByText(/Showing 3 of 3 entries/)).toBeInTheDocument();
+    expect(screen.getAllByText(/Log line L1/)).toHaveLength(1);
+    expect(screen.getAllByText(/Log line L2/)).toHaveLength(1);
+    expect(screen.getAllByText(/Log line L3/)).toHaveLength(1);
+  });
 });
 

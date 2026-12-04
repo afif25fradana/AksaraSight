@@ -82,7 +82,13 @@ export const ServerLogsModal: React.FC<ServerLogsModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
 
+    setLogs([]);
+
     const es = new EventSource('/api/server/logs/stream');
+
+    const handleOpen = () => {
+      setLogs([]);
+    };
 
     const handleLog = (event: MessageEvent) => {
       try {
@@ -109,6 +115,7 @@ export const ServerLogsModal: React.FC<ServerLogsModalProps> = ({
       }
     };
 
+    es.addEventListener('open', handleOpen);
     es.addEventListener('log', handleLog);
     es.onmessage = handleLog;
     es.onerror = (err) => {
@@ -116,6 +123,8 @@ export const ServerLogsModal: React.FC<ServerLogsModalProps> = ({
     };
 
     return () => {
+      es.removeEventListener('open', handleOpen);
+      es.removeEventListener('log', handleLog);
       es.close();
     };
   }, [isOpen]);

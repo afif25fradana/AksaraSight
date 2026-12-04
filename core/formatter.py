@@ -30,28 +30,41 @@ class _OTSLCell:
         self.rowspan = 1
 
 
+_OTSL_TAG_RE = re.compile(r"<(?:fcel|ecel|lcel|ucel|xcel|nl)>")
+_OTSL_CELL_OR_SPAN_RE = re.compile(r"<(?:lcel|ucel|xcel|fcel|ecel)>")
+
+
+def _strip_stray_otsl_tags(text: str) -> str:
+    """Replace <nl> with newlines and strip stray OTSL cell/span tags."""
+    return _OTSL_CELL_OR_SPAN_RE.sub("", text.replace("<nl>", "\n"))
+
+
 def convert_otsl_to_html(otsl_text: str) -> str:
     """Convert OTSL (Open Table Structure Language) string into standard HTML table.
 
     Supports <fcel> (filled cell), <ecel> (empty cell), <lcel> (left merge/colspan),
     <ucel> (upper merge/rowspan), <xcel> (cross merge), and <nl> (newline/row break).
-    If no OTSL cell tags are detected, returns otsl_text unchanged.
+    If no OTSL tags are detected, returns otsl_text unchanged.
     """
-    if not otsl_text or ("<fcel>" not in otsl_text and "<ecel>" not in otsl_text):
+    if not otsl_text:
         return otsl_text
 
     first_match = re.search(r"<fcel>|<ecel>", otsl_text)
     if not first_match:
+        if _OTSL_TAG_RE.search(otsl_text):
+            return _strip_stray_otsl_tags(otsl_text).strip()
         return otsl_text
 
     prefix = otsl_text[:first_match.start()]
-    prefix = re.sub(r"(?:<html>\s*<body>\s*)?<table>\s*$", "", prefix, flags=re.IGNORECASE)
+    prefix = re.sub(r"(?:<html>\s*<body>\s*)?<table>\s*(?!.*</table>)", "", prefix, flags=re.IGNORECASE | re.DOTALL)
+    prefix = _strip_stray_otsl_tags(prefix)
 
     table_part = otsl_text[first_match.start():]
     suffix = ""
     table_split = re.split(r"</table>(?:\s*</body>\s*</html>)?", table_part, maxsplit=1, flags=re.IGNORECASE)
     if len(table_split) == 2:
         table_raw, suffix = table_split
+        suffix = _strip_stray_otsl_tags(suffix)
     else:
         table_raw = table_part
 

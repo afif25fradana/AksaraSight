@@ -14,7 +14,7 @@ from core.models import JobStatus
 
 MAX_REGIONS_PER_PAGE = 40
 _INPUT_SIZE = 800
-_MIN_BOX_EDGE_PX = 16
+_MIN_BOX_EDGE_PX = 6
 _NMS_IOU_SAME = 0.6
 _NMS_IOU_DIFF = 0.98
 
@@ -193,7 +193,7 @@ def stitch_regions(regions: Sequence[RegionResult]) -> str:
 class LayoutDetector:
     """Lazy, thread-safe CPU ONNX Runtime detector for PP-DocLayoutV3."""
 
-    def __init__(self, model_path: Path, score_threshold: float = 0.5) -> None:
+    def __init__(self, model_path: Path, score_threshold: float = 0.3) -> None:
         self.model_path = Path(model_path)
         self.score_threshold = float(score_threshold)
         self._session: Any = None
@@ -338,12 +338,18 @@ class LayoutDetector:
                     area_j = _box_area(kept[j][2])
                     if area_i < area_j or (area_i == area_j and kept[i][1] < kept[j][1]):
                         small_idx, small_item, small_area = i, kept[i], area_i
+                        large_item = kept[j]
                     else:
                         small_idx, small_item, small_area = j, kept[j], area_j
+                        large_item = kept[i]
                     ratio = inter / float(small_area)
                     if small_item[0] == "inline_formula" and ratio > 0.5:
                         drop_indices.add(small_idx)
-                    elif small_item[0] not in _PROTECTED_OVERLAP_LABELS and ratio > 0.7:
+                    elif (
+                        small_item[0] not in _PROTECTED_OVERLAP_LABELS
+                        and large_item[0] not in (_PROTECTED_OVERLAP_LABELS - TABLE_LABELS)
+                        and ratio > 0.7
+                    ):
                         drop_indices.add(small_idx)
                     if i in drop_indices:
                         break

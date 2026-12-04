@@ -240,7 +240,7 @@ def test_layout_detector_corrupt_model_raises_layout_model_corrupt(
 def test_layout_detector_preprocessing_tensors_and_reading_order(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify exact tensor shapes, [0..1] RGB normalization, col 6 sort, score > 0.5, and clamping."""
+    """Verify exact tensor shapes, [0..1] RGB normalization, col 6 sort, score > 0.3, and clamping."""
     from core.layout import LayoutDetector
 
     model_file = tmp_path / "inference.onnx"
@@ -252,21 +252,25 @@ def test_layout_detector_preprocessing_tensors_and_reading_order(
         captured["output_names"] = list(output_names)
         captured["input_feed"] = {k: np.array(v, copy=True) for k, v in input_feed.items()}
         # Columns: [cls_id, score, xmin, ymin, xmax, ymax, reading_order]
-        # Class 22 = text, Class 21 = table, Class 5 = display_formula
+        # Class 22 = text, Class 21 = table, Class 17 = paragraph_title, Class 16 = number, Class 5 = display_formula
         boxes = np.array(
             [
                 # Higher y (ymin=500) but reading_order=0 -> must come FIRST
                 [22, 0.91, -10.0, 500.0, 300.0, 650.0, 0.0],
-                # Lower y (ymin=50) but reading_order=2 -> must come THIRD
-                [21, 0.88, 50.0, 50.0, 1200.0, 250.0, 2.0],
+                # Lower y (ymin=50) but reading_order=3 -> must come FOURTH
+                [21, 0.88, 50.0, 50.0, 1200.0, 250.0, 3.0],
                 # reading_order=1 -> must come SECOND (non-overlapping with table)
                 [5, 0.75, 400.0, 300.0, 700.0, 400.0, 1.0],
-                # score == 0.5 (strictly > 0.5 required -> must be dropped)
-                [22, 0.50, 10.0, 10.0, 100.0, 100.0, 3.0],
-                # Sliver width 15px (< 16px -> must be dropped)
-                [22, 0.95, 100.0, 100.0, 115.0, 200.0, 4.0],
-                # Sliver height 10px (< 16px -> must be dropped)
-                [22, 0.95, 100.0, 100.0, 200.0, 110.0, 5.0],
+                # score == 0.47 (> 0.3 -> must be KEPT, reading_order=2)
+                [17, 0.47, 50.0, 300.0, 350.0, 340.0, 2.0],
+                # score == 0.29 (<= 0.3 -> must be dropped)
+                [22, 0.29, 10.0, 10.0, 100.0, 100.0, 4.0],
+                # Sliver width 5px (< 6px -> must be dropped)
+                [22, 0.95, 100.0, 100.0, 105.0, 200.0, 5.0],
+                # Sliver height 5px (< 6px -> must be dropped)
+                [22, 0.95, 100.0, 100.0, 200.0, 105.0, 6.0],
+                # Small 6x20px cell (>= 6px -> must be KEPT, reading_order=7)
+                [16, 0.85, 800.0, 400.0, 806.0, 420.0, 7.0],
             ],
             dtype=np.float32,
         )
@@ -303,21 +307,27 @@ def test_layout_detector_preprocessing_tensors_and_reading_order(
     np.testing.assert_allclose(img_tensor[0, 1].mean(), 128.0 / 255.0, atol=1e-3)
     np.testing.assert_allclose(img_tensor[0, 2].mean(), 0.0, atol=1e-4)
 
-    # Sorted by col 6 (reading_order): text(0) -> display_formula(1) -> table(2)
-    assert [b.label for b in result] == ["text", "display_formula", "table"]
-    assert [b.index for b in result] == [0, 1, 2]
-    assert [b.reading_order for b in result] == [0, 1, 2]
-    assert [b.prompt for b in result] == ["OCR:", "Formula Recognition:", "Table Recognition:"]
+    # Sorted by col 6 (reading_order): text(0) -> display_formula(1) -> paragraph_title(2) -> table(3) -> number(7)
+    assert [b.label for b in result] == ["text", "display_formula", "paragraph_title", "table", "number"]
+    assert [b.index for b in result] == [0, 1, 2, 3, 4]
+    assert [b.reading_order for b in result] == [0, 1, 2, 3, 7]
+    assert [b.prompt for b in result] == [
+        "OCR:",
+        "Formula Recognition:",
+        "OCR:",
+        "Table Recognition:",
+        "OCR:",
+    ]
 
     # Clamped to [0, 1000] x [0, 700]
     assert result[0].bbox == (0, 500, 300, 650)
-    assert result[2].bbox == (50, 50, 1000, 250)
+    assert result[3].bbox == (50, 50, 1000, 250)
 
 
 def test_layout_detector_clamps_before_sliver_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Boxes extending past image bounds are clamped and dropped if clamped size < 16px."""
+    """Boxes extending past image bounds are clamped and dropped if clamped size < 6px."""
     from core.layout import LayoutDetector
 
     model_file = tmp_path / "inference.onnx"
@@ -327,8 +337,10 @@ def test_layout_detector_clamps_before_sliver_check(
         [
             # Valid after clamping: (-10, 10, 300, 450) -> (0, 10, 300, 450)
             [22, 0.90, -10.0, 10.0, 300.0, 450.0, 0.0],
-            # Clamped height becomes 490..500 = 10px (<16px) -> dropped
-            [22, 0.95, 10.0, 490.0, 300.0, 600.0, 1.0],
+            # Clamped height becomes 495..500 = 5px (<6px) -> dropped
+            [22, 0.95, 10.0, 495.0, 300.0, 600.0, 1.0],
+            # Clamped height becomes 494..500 = 6px (>=6px) -> kept
+            [22, 0.92, 350.0, 494.0, 500.0, 600.0, 2.0],
         ],
         dtype=np.float32,
     )
@@ -338,8 +350,7 @@ def test_layout_detector_clamps_before_sliver_check(
 
     detector = LayoutDetector(model_path=model_file)
     result = detector.detect(Image.new("RGB", (800, 500), "white"))
-    assert len(result) == 1
-    assert result[0].bbox == (0, 10, 300, 450)
+    assert [b.bbox for b in result] == [(0, 10, 300, 450), (350, 494, 500, 500)]
 
 
 def test_layout_detector_nms_fullpage_image_overlap_and_preserves_all_boxes(
@@ -392,6 +403,54 @@ def test_layout_detector_nms_fullpage_image_overlap_and_preserves_all_boxes(
     assert len(res2) > MAX_REGIONS_PER_PAGE
     assert [b.index for b in res2] == list(range(55))
     assert [b.reading_order for b in res2] == list(range(55))
+
+
+def test_layout_detector_overlap_preserves_text_over_image_seal_chart_drops_inside_table_and_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve text overlapping image/seal/chart (>0.7) while dropping text inside table or larger text."""
+    from core.layout import LayoutDetector
+
+    model_file = tmp_path / "inference.onnx"
+    model_file.write_bytes(b"fake-onnx")
+
+    # Class IDs: 14=image, 20=seal, 3=chart, 21=table, 22=text
+    boxes = np.array(
+        [
+            # 1. text inside image -> both preserved
+            [14, 0.90, 20.0, 20.0, 320.0, 220.0, 0.0],
+            [22, 0.80, 40.0, 40.0, 200.0, 120.0, 1.0],
+            # 2. text inside seal -> both preserved
+            [20, 0.90, 360.0, 20.0, 660.0, 220.0, 2.0],
+            [22, 0.80, 380.0, 40.0, 540.0, 120.0, 3.0],
+            # 3. text inside chart -> both preserved
+            [3, 0.90, 700.0, 20.0, 980.0, 220.0, 4.0],
+            [22, 0.80, 720.0, 40.0, 880.0, 120.0, 5.0],
+            # 4. text inside table -> text suppressed, table kept
+            [21, 0.95, 20.0, 300.0, 500.0, 600.0, 6.0],
+            [22, 0.85, 40.0, 320.0, 300.0, 380.0, 7.0],
+            # 5. smaller text inside larger text -> smaller text suppressed
+            [22, 0.92, 550.0, 300.0, 950.0, 400.0, 8.0],
+            [22, 0.45, 560.0, 310.0, 720.0, 390.0, 9.0],
+        ],
+        dtype=np.float32,
+    )
+    mock_session = MagicMock()
+    mock_session.run.return_value = [boxes, np.array([len(boxes)], dtype=np.int32)]
+    _install_fake_ort(monkeypatch, session_factory=MagicMock(return_value=mock_session))
+
+    detector = LayoutDetector(model_path=model_file)
+    result = detector.detect(Image.new("RGB", (1000, 1000), "white"))
+    assert [(b.label, b.reading_order) for b in result] == [
+        ("image", 0),
+        ("text", 1),
+        ("seal", 2),
+        ("text", 3),
+        ("chart", 4),
+        ("text", 5),
+        ("table", 6),
+        ("text", 8),
+    ]
 
 
 def test_crop_region_is_blank_select_and_stitch() -> None:

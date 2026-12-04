@@ -54,7 +54,7 @@ def test_clean_build_directories_fails_loud_on_oserror(
     real_unlink = os.unlink
 
     def failing_unlink(path: os.PathLike[str] | str, *args: object, **kwargs: object) -> None:
-        if Path(path) == locked_file:
+        if Path(path).name == locked_file.name:
             raise PermissionError("Simulated locked build artifact")
         real_unlink(path, *args, **kwargs)
 

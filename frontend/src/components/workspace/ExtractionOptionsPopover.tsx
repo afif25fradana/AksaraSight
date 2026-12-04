@@ -69,13 +69,13 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
   const resolutionRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
-    if (isOpen) {
-      const activeIdx = TARGET_MODES.findIndex((t) => t.mode === taskMode);
-      const targetIdx = activeIdx >= 0 ? activeIdx : 0;
-      requestAnimationFrame(() => {
-        targetModeRefs.current[targetIdx]?.focus();
-      });
-    }
+    if (!isOpen) return;
+    const activeIdx = TARGET_MODES.findIndex((t) => t.mode === taskMode);
+    const targetIdx = activeIdx >= 0 ? activeIdx : 0;
+    const rafId = requestAnimationFrame(() => {
+      targetModeRefs.current[targetIdx]?.focus();
+    });
+    return () => cancelAnimationFrame(rafId);
   }, [isOpen]);
 
   useEffect(() => {
@@ -92,9 +92,6 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
     const handleClickOutside = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
         onClose();
-        if (triggerButtonRef.current && !triggerButtonRef.current.contains(e.target as Node)) {
-          triggerButtonRef.current.focus();
-        }
       }
     };
 

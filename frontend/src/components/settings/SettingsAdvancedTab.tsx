@@ -45,7 +45,7 @@ export const SettingsAdvancedTab: React.FC<SettingsAdvancedTabProps> = ({
             type="text" 
             value={formData.local_endpoint}
             onChange={(e) => setFormData((prev) => ({ ...prev, local_endpoint: e.target.value }))}
-            className="w-full h-[34px] px-3 font-mono text-[12.5px] bg-white/[0.03] border border-white/[0.06] rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
+            className="w-full h-[34px] px-3 font-mono text-[12.5px] bg-white/[0.03] border border-white/40 rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
           />
         </div>
 
@@ -64,12 +64,13 @@ export const SettingsAdvancedTab: React.FC<SettingsAdvancedTabProps> = ({
             aria-checked={formData.allow_remote || false}
             aria-label="Allow Non-Loopback (Remote) Endpoints"
             onClick={handleToggleRemote}
-            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#202020] ${
-              formData.allow_remote ? 'bg-[#60CDFF]' : 'bg-white/20'
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border p-[1px] transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#272727] ${
+              formData.allow_remote ? 'border-transparent bg-[#60CDFF]' : 'border-white/40 bg-white/20'
             }`} 
             type="button" 
           >
             <span 
+              aria-hidden="true"
               className={`pointer-events-none inline-block h-5 w-5 transform rounded-full shadow-xs ring-0 transition duration-200 ease-in-out ${
                 formData.allow_remote ? 'translate-x-5 bg-[#000000]' : 'translate-x-0 bg-white'
               }`} 
@@ -91,7 +92,7 @@ export const SettingsAdvancedTab: React.FC<SettingsAdvancedTabProps> = ({
                 max={600}
                 value={formData.timeout}
                 onChange={(e) => setFormData((prev) => ({ ...prev, timeout: Number(e.target.value) }))}
-                className="w-full max-w-[100px] h-[34px] px-2.5 text-[13.5px] bg-white/[0.03] border border-white/[0.06] rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
+                className="w-full max-w-[100px] h-[34px] px-2.5 text-[13.5px] bg-white/[0.03] border border-white/40 rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
               />
               <span className="text-[12px] text-[#A6A6A6]">s</span>
             </div>
@@ -108,7 +109,7 @@ export const SettingsAdvancedTab: React.FC<SettingsAdvancedTabProps> = ({
               max={10}
               value={formData.max_retries}
               onChange={(e) => setFormData((prev) => ({ ...prev, max_retries: Number(e.target.value) }))}
-              className="w-full max-w-[100px] h-[34px] px-2.5 text-[13.5px] bg-white/[0.03] border border-white/[0.06] rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
+              className="w-full max-w-[100px] h-[34px] px-2.5 text-[13.5px] bg-white/[0.03] border border-white/40 rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
             />
           </div>
         </div>
@@ -123,7 +124,7 @@ export const SettingsAdvancedTab: React.FC<SettingsAdvancedTabProps> = ({
             type="text" 
             value={formData.model_repo}
             onChange={(e) => setFormData((prev) => ({ ...prev, model_repo: e.target.value }))}
-            className="w-full h-[34px] px-3 font-mono text-[12.5px] bg-white/[0.03] border border-white/[0.06] rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
+            className="w-full h-[34px] px-3 font-mono text-[12.5px] bg-white/[0.03] border border-white/40 rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
           />
         </div>
       </div>
@@ -141,6 +142,7 @@ export const SettingsAdvancedTab: React.FC<SettingsAdvancedTabProps> = ({
             role="alertdialog"
             aria-modal="true"
             aria-labelledby="security-warning-title"
+            aria-describedby="security-warning-desc"
           >
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-md bg-red-500/15 flex items-center justify-center text-[#e58383] shrink-0">
@@ -156,13 +158,14 @@ export const SettingsAdvancedTab: React.FC<SettingsAdvancedTabProps> = ({
               </div>
             </div>
 
-            <p className="text-[13px] text-[#A6A6A6] leading-relaxed">
+            <p id="security-warning-desc" className="text-[13px] text-[#A6A6A6] leading-relaxed">
               Connecting to an external endpoint transmits document images outside this machine. AksaraSight is architected for strict offline-first archival confidentiality.
             </p>
 
             <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/[0.04]">
               <button
                 type="button"
+                autoFocus
                 onClick={() => setShowSecurityWarning(false)}
                 className="px-3.5 py-1.5 text-[12.5px] border border-white/[0.08] hover:border-white/[0.16] bg-[#2D2D2D] text-[#F3F3F3] rounded-md font-medium cursor-pointer active:scale-[0.96] active:translate-y-px transition-all duration-150 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
               >

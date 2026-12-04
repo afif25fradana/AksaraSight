@@ -66,7 +66,7 @@ export const SettingsProcessingTab: React.FC<SettingsProcessingTabProps> = ({
                   <div className={`w-3.5 h-3.5 rounded-full border flex items-center justify-center transition-colors ${
                     isSelected
                       ? 'border-[#60CDFF] bg-[#60CDFF]'
-                      : 'border-white/20 bg-transparent'
+                      : 'border-white/40 bg-transparent'
                   }`}>
                     {isSelected && (
                       <div className="w-1.5 h-1.5 rounded-full bg-[#000000]" />
@@ -100,7 +100,7 @@ export const SettingsProcessingTab: React.FC<SettingsProcessingTabProps> = ({
               max={8192}
               value={formData.max_image_dimension}
               onChange={(e) => setFormData((prev) => ({ ...prev, max_image_dimension: Number(e.target.value) }))}
-              className="w-full max-w-[120px] h-[34px] px-2.5 text-[13.5px] bg-white/[0.03] border border-white/[0.06] rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
+              className="w-full max-w-[120px] h-[34px] px-2.5 text-[13.5px] bg-white/[0.03] border border-white/40 rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
             />
             <span className="text-[12px] text-[#A6A6A6]">px</span>
           </div>
@@ -120,7 +120,7 @@ export const SettingsProcessingTab: React.FC<SettingsProcessingTabProps> = ({
             max={16384}
             value={formData.max_tokens}
             onChange={(e) => setFormData((prev) => ({ ...prev, max_tokens: Number(e.target.value) }))}
-            className="w-full max-w-[120px] h-[34px] px-2.5 text-[13.5px] bg-white/[0.03] border border-white/[0.06] rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
+            className="w-full max-w-[120px] h-[34px] px-2.5 text-[13.5px] bg-white/[0.03] border border-white/40 rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]" 
           />
           <p className="text-[11.5px] text-[#A6A6A6] mt-1">
             Context window token budget reserved for each page's OCR output

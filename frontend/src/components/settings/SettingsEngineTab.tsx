@@ -52,12 +52,17 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
   const runtimeRefs = useRef<{ [key: string]: HTMLButtonElement | null }>({});
 
   useEffect(() => {
-    const currentRuntime = formData.runtime_mode || 'managed';
-    if (runtimeContainerRef.current && runtimeRefs.current[currentRuntime]) {
-      const cRect = runtimeContainerRef.current.getBoundingClientRect();
-      const tRect = runtimeRefs.current[currentRuntime]!.getBoundingClientRect();
-      setRuntimeIndicator({ left: tRect.left - cRect.left, width: tRect.width });
-    }
+    const updateIndicator = () => {
+      const currentRuntime = formData.runtime_mode || 'managed';
+      if (runtimeContainerRef.current && runtimeRefs.current[currentRuntime]) {
+        const cRect = runtimeContainerRef.current.getBoundingClientRect();
+        const tRect = runtimeRefs.current[currentRuntime]!.getBoundingClientRect();
+        setRuntimeIndicator({ left: tRect.left - cRect.left, width: tRect.width });
+      }
+    };
+    updateIndicator();
+    window.addEventListener('resize', updateIndicator);
+    return () => window.removeEventListener('resize', updateIndicator);
   }, [formData.runtime_mode]);
 
   return (
@@ -91,7 +96,7 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
                   className={`w-4 h-4 rounded-full border flex items-center justify-center transition-colors duration-150 shrink-0 ${
                     isSelected 
                       ? 'border-[#60CDFF] bg-[#272727]' 
-                      : 'border-white/[0.15] bg-transparent'
+                      : 'border-white/40 bg-transparent'
                   }`}
                   aria-hidden="true"
                 >
@@ -112,7 +117,7 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
 
       {/* Runtime Binary Source */}
       <div className="bg-[#272727] p-4 rounded-lg border border-white/[0.06] space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <label className="text-[13.5px] font-semibold text-[#F3F3F3] block">
               Runtime Binary Source
@@ -123,27 +128,34 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
           </div>
           <div 
             ref={runtimeContainerRef}
+            role="group"
+            aria-label="Runtime Mode"
             className="relative inline-flex p-0.5 bg-black/20 border border-white/[0.06] rounded-md gap-1 whitespace-nowrap"
           >
             <div 
-              className="absolute top-0.5 bottom-0.5 bg-[#383838] rounded shadow-xs transition-all duration-200 ease-out"
+              aria-hidden="true"
+              className="absolute top-0.5 bottom-0.5 bg-[#383838] border border-white/30 rounded shadow-xs transition-all duration-200 ease-out"
               style={{ left: `${runtimeIndicator.left}px`, width: `${runtimeIndicator.width}px` }}
             />
-            {(['managed', 'custom'] as const).map((mode) => (
-              <button
-                key={mode}
-                ref={(el) => { runtimeRefs.current[mode] = el; }}
-                type="button"
-                onClick={() => setFormData((prev) => ({ ...prev, runtime_mode: mode }))}
-                className={`relative z-10 px-3 py-1 rounded text-[12.5px] font-medium whitespace-nowrap cursor-pointer active:scale-[0.96] active:translate-y-px transition-all duration-150 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none ${
-                  (formData.runtime_mode || 'managed') === mode 
-                    ? 'text-[#F3F3F3]' 
-                    : 'text-[#A6A6A6] hover:text-[#F3F3F3]'
-                }`}
-              >
-                {mode === 'managed' ? 'Managed Local Runtime' : 'Custom Executable Path'}
-              </button>
-            ))}
+            {(['managed', 'custom'] as const).map((mode) => {
+              const isSelected = (formData.runtime_mode || 'managed') === mode;
+              return (
+                <button
+                  key={mode}
+                  ref={(el) => { runtimeRefs.current[mode] = el; }}
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() => setFormData((prev) => ({ ...prev, runtime_mode: mode }))}
+                  className={`relative z-10 px-3 py-1 rounded text-[12.5px] font-medium whitespace-nowrap cursor-pointer active:scale-[0.96] active:translate-y-px transition-all duration-150 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none ${
+                    isSelected 
+                      ? 'text-[#F3F3F3]' 
+                      : 'text-[#A6A6A6] hover:text-[#F3F3F3]'
+                  }`}
+                >
+                  {mode === 'managed' ? 'Managed Local Runtime' : 'Custom Executable Path'}
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -172,7 +184,7 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
                   value={formData.llama_server_path || ''}
                   onChange={(e) => setFormData((prev) => ({ ...prev, llama_server_path: e.target.value }))}
                   placeholder="C:\tools\llama-cpp\llama-server.exe"
-                  className="flex-1 h-[34px] px-3 font-mono text-[12px] bg-white/[0.03] border border-white/[0.06] rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]"
+                  className="flex-1 h-[34px] px-3 font-mono text-[12px] bg-white/[0.03] border border-white/40 rounded-md text-[#F3F3F3] focus:outline-none focus:border-[#60CDFF] focus:ring-1 focus:ring-[#60CDFF]"
                 />
                 <button
                   type="button"
@@ -222,12 +234,13 @@ export const SettingsEngineTab: React.FC<SettingsEngineTabProps> = ({
           aria-checked={formData.auto_start_server}
           aria-label="Start engine automatically with Web UI"
           onClick={() => setFormData((prev) => ({ ...prev, auto_start_server: !prev.auto_start_server }))}
-          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#202020] ${
-            formData.auto_start_server ? 'bg-[#60CDFF]' : 'bg-white/20'
+          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border p-[1px] transition-colors duration-200 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-2 focus-visible:ring-offset-[#272727] ${
+            formData.auto_start_server ? 'border-transparent bg-[#60CDFF]' : 'border-white/40 bg-white/20'
           }`} 
           type="button" 
         >
           <span 
+            aria-hidden="true"
             className={`pointer-events-none inline-block h-5 w-5 transform rounded-full shadow-xs ring-0 transition duration-200 ease-in-out ${
               formData.auto_start_server ? 'translate-x-5 bg-[#000000]' : 'translate-x-0 bg-white'
             }`} 

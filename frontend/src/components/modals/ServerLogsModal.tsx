@@ -40,7 +40,7 @@ export const ServerLogsModal: React.FC<ServerLogsModalProps> = ({
   const logContainerRef = useRef<HTMLDivElement>(null);
   const [isRendered, setIsRendered] = useState(isOpen);
   const [isClosing, setIsClosing] = useState(false);
-  const modalRef = useFocusTrap<HTMLDivElement>(isRendered);
+  const modalRef = useFocusTrap<HTMLDivElement>(isOpen && isRendered);
 
   useEffect(() => {
     if (isOpen) {
@@ -139,7 +139,9 @@ export const ServerLogsModal: React.FC<ServerLogsModalProps> = ({
   }, [isOpen, autoScroll, filteredLogs]);
 
   const handleCopy = () => {
-    navigator.clipboard.writeText(logs.join('\n'));
+    navigator.clipboard?.writeText(logs.join('\n'))?.catch((err) => {
+      console.warn('Failed to copy logs:', err);
+    });
     setCopied(true);
     if (copyTimerRef.current) {
       clearTimeout(copyTimerRef.current);
@@ -256,8 +258,9 @@ export const ServerLogsModal: React.FC<ServerLogsModalProps> = ({
                 <button
                   key={lvl}
                   type="button"
+                  aria-pressed={levelFilter === lvl}
                   onClick={() => setLevelFilter(lvl)}
-                  className={`px-2 py-1 rounded-sm text-[11px] font-mono cursor-pointer active:scale-95 active:translate-y-px transition-all duration-100 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none ${
+                  className={`min-h-6 px-2 py-1 rounded-sm text-[11px] font-mono cursor-pointer active:scale-95 active:translate-y-px transition-all duration-100 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none ${
                     levelFilter === lvl
                       ? 'bg-[#60CDFF] text-[#000000] font-semibold'
                       : 'text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/5'
@@ -272,6 +275,7 @@ export const ServerLogsModal: React.FC<ServerLogsModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
+              aria-pressed={autoScroll}
               onClick={() => setAutoScroll(!autoScroll)}
               className={`px-2.5 py-1.5 rounded-md border text-[11.5px] flex items-center gap-1 cursor-pointer transition-colors focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none ${
                 autoScroll

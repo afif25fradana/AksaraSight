@@ -162,4 +162,42 @@ describe('BottomStatusBar Component', () => {
     expect(footer.getAttribute('role')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Server Logs' })).not.toBeInTheDocument();
   });
+
+  it('Wave 3: exposes role="group" on VRAM telemetry badges and removes opacity-70 dimming', async () => {
+    global.fetch = vi.fn().mockImplementation((url: string) => {
+      if (String(url).includes('/api/hardware/vram')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({
+            available: true,
+            total_mb: 8192,
+            used_mb: 2048,
+            device_name: 'RTX 4070',
+            usage_percent: 25,
+          }),
+        } as Response);
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) } as Response);
+    });
+
+    const { unmount } = render(<BottomStatusBar serverStatus={null} />);
+    const gauge = await screen.findByLabelText('VRAM Telemetry Gauge');
+    expect(gauge).toHaveAttribute('role', 'group');
+    unmount();
+
+    global.fetch = vi.fn().mockImplementation((url: string) => {
+      if (String(url).includes('/api/hardware/vram')) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ available: false, error: 'CPU mode' }),
+        } as Response);
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) } as Response);
+    });
+
+    render(<BottomStatusBar serverStatus={null} />);
+    const unavailable = await screen.findByLabelText('VRAM Telemetry Unavailable');
+    expect(unavailable).toHaveAttribute('role', 'group');
+    expect(unavailable.className).not.toContain('opacity-70');
+  });
 });

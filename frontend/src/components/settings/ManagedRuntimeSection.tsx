@@ -30,12 +30,17 @@ export const ManagedRuntimeSection: React.FC<ManagedRuntimeSectionProps> = ({
   const targetRefs = React.useRef<{ [key: string]: HTMLButtonElement | null }>({});
 
   React.useEffect(() => {
-    const currentTarget = formData.managed_backend_override || 'auto';
-    if (targetContainerRef.current && targetRefs.current[currentTarget]) {
-      const cRect = targetContainerRef.current.getBoundingClientRect();
-      const tRect = targetRefs.current[currentTarget]!.getBoundingClientRect();
-      setTargetIndicator({ left: tRect.left - cRect.left, width: tRect.width });
-    }
+    const updateIndicator = () => {
+      const currentTarget = formData.managed_backend_override || 'auto';
+      if (targetContainerRef.current && targetRefs.current[currentTarget]) {
+        const cRect = targetContainerRef.current.getBoundingClientRect();
+        const tRect = targetRefs.current[currentTarget]!.getBoundingClientRect();
+        setTargetIndicator({ left: tRect.left - cRect.left, width: tRect.width });
+      }
+    };
+    updateIndicator();
+    window.addEventListener('resize', updateIndicator);
+    return () => window.removeEventListener('resize', updateIndicator);
   }, [formData.managed_backend_override]);
 
   const hardwareCheck = React.useMemo(() => {
@@ -75,7 +80,7 @@ export const ManagedRuntimeSection: React.FC<ManagedRuntimeSectionProps> = ({
           type="button"
           onClick={onRefreshHardware}
           disabled={isRefreshingHardware}
-          className="text-xs font-medium text-[#60CDFF] hover:text-[#4CC2FF] hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50"
+          className="min-h-6 px-1.5 rounded text-xs font-medium text-[#60CDFF] hover:text-[#4CC2FF] hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
         >
           <RefreshCw className={`w-3 h-3 ${isRefreshingHardware ? 'animate-spin' : ''}`} />
           <span>Re-detect</span>
@@ -83,7 +88,7 @@ export const ManagedRuntimeSection: React.FC<ManagedRuntimeSectionProps> = ({
       </div>
 
       {/* Target Acceleration Backend Switcher */}
-      <div className="flex items-center justify-between pt-1">
+      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
         <div>
           <span className="text-[13px] font-medium text-[#F3F3F3] block">
             Hardware Acceleration Target
@@ -94,27 +99,34 @@ export const ManagedRuntimeSection: React.FC<ManagedRuntimeSectionProps> = ({
         </div>
         <div 
           ref={targetContainerRef}
+          role="group"
+          aria-label="Hardware Acceleration"
           className="relative inline-flex p-0.5 bg-black/20 border border-white/[0.06] rounded-md gap-0.5"
         >
           <div 
-            className="absolute top-0.5 bottom-0.5 bg-[#383838] rounded shadow-xs transition-all duration-200 ease-out"
+            aria-hidden="true"
+            className="absolute top-0.5 bottom-0.5 bg-[#383838] border border-white/30 rounded shadow-xs transition-all duration-200 ease-out"
             style={{ left: `${targetIndicator.left}px`, width: `${targetIndicator.width}px` }}
           />
-          {(['auto', 'cuda', 'vulkan', 'cpu'] as const).map((backendOption) => (
-            <button
-              key={backendOption}
-              ref={(el) => { targetRefs.current[backendOption] = el; }}
-              type="button"
-              onClick={() => setFormData((prev) => ({ ...prev, managed_backend_override: backendOption }))}
-              className={`relative z-10 px-2.5 py-0.5 rounded text-[12px] font-medium whitespace-nowrap cursor-pointer active:scale-[0.96] active:translate-y-px transition-all duration-150 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none ${
-                (formData.managed_backend_override || 'auto') === backendOption 
-                  ? 'text-[#F3F3F3]' 
-                  : 'text-[#A6A6A6] hover:text-[#F3F3F3]'
-              }`}
-            >
-              {backendOption}
-            </button>
-          ))}
+          {(['auto', 'cuda', 'vulkan', 'cpu'] as const).map((backendOption) => {
+            const isSelected = (formData.managed_backend_override || 'auto') === backendOption;
+            return (
+              <button
+                key={backendOption}
+                ref={(el) => { targetRefs.current[backendOption] = el; }}
+                type="button"
+                aria-pressed={isSelected}
+                onClick={() => setFormData((prev) => ({ ...prev, managed_backend_override: backendOption }))}
+                className={`relative z-10 min-h-6 px-2.5 py-0.5 rounded text-[12px] font-medium whitespace-nowrap cursor-pointer active:scale-[0.96] active:translate-y-px transition-all duration-150 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none ${
+                  isSelected 
+                    ? 'text-[#F3F3F3]' 
+                    : 'text-[#A6A6A6] hover:text-[#F3F3F3]'
+                }`}
+              >
+                {backendOption}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -186,7 +198,7 @@ export const ManagedRuntimeSection: React.FC<ManagedRuntimeSectionProps> = ({
             type="button"
             onClick={onDownloadRuntime}
             disabled={isStartingRuntimeDownload}
-            className="inline-flex items-center gap-1.5 h-8 px-3.5 bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000] rounded-md text-xs font-semibold active:scale-[0.96] transition-all duration-150 cursor-pointer shadow-xs shrink-0 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 h-8 px-3.5 bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000] rounded-md text-xs font-semibold active:scale-[0.96] transition-all duration-150 cursor-pointer shadow-xs shrink-0 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
           >
             <Download className="w-3.5 h-3.5" aria-hidden="true" />
             <span>

@@ -71,6 +71,7 @@ export const FileQueuePanel: React.FC<FileQueuePanelProps> = ({
           </span>
           {!isEmpty && (
             <button
+              type="button"
               onClick={onClearFinished}
               disabled={!hasFinished}
               className={`text-[12px] font-medium transition-all duration-150 px-2 py-0.5 rounded-sm min-h-[24px] min-w-[24px] inline-flex items-center justify-center ${
@@ -122,6 +123,16 @@ export const FileQueuePanel: React.FC<FileQueuePanelProps> = ({
         <>
           {/* Compact Drop Zone */}
           <div className="p-3 shrink-0">
+            <input 
+              ref={fileInputRef}
+              type="file" 
+              className="hidden" 
+              tabIndex={-1}
+              aria-hidden="true"
+              multiple
+              accept=".pdf,.tiff,.tif,.jpg,.jpeg,.png" 
+              onChange={handleFileChange}
+            />
             <div 
               onDragOver={handleDragOver}
               onDrop={handleDrop}
@@ -137,15 +148,6 @@ export const FileQueuePanel: React.FC<FileQueuePanelProps> = ({
                 }
               }}
             >
-              <input 
-                ref={fileInputRef}
-                type="file" 
-                className="sr-only" 
-                multiple
-                accept=".pdf,.tiff,.tif,.jpg,.jpeg,.png" 
-                onChange={handleFileChange}
-                aria-label="Upload document files"
-              />
               <div className="flex items-center justify-center gap-1.5 text-[#F3F3F3]">
                 <PlusCircle className="w-4 h-4 text-[#60CDFF]" aria-hidden="true" />
                 <span className="font-semibold text-[13px] text-[#F3F3F3] dark:text-[var(--text-1)]">

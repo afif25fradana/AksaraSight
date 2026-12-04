@@ -95,6 +95,7 @@ export function useSettingsLifecycle({
 
     fetch('/api/doctor')
       .then((r) => {
+        if (r.status === 404) return null;
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
         return r.json();
       })

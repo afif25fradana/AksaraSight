@@ -245,7 +245,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>{saveError}</span>
             </div>
-            <button type="button" onClick={() => setSaveError(null)} className="text-xs font-semibold underline cursor-pointer">
+            <button type="button" onClick={() => setSaveError(null)} className="min-h-6 px-1.5 text-xs font-semibold underline cursor-pointer rounded focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none">
               Dismiss
             </button>
           </div>

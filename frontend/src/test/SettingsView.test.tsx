@@ -666,4 +666,189 @@ describe('SettingsView backend integration and security', () => {
     expect(tabpanel.className).toContain('focus-visible:ring-inset');
     expect(tabpanel.className).toContain('focus-visible:ring-[#60CDFF]');
   });
+
+  it('Wave 3: useSettingsLifecycle stays quiet on 404 /api/doctor and warns on 500', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      global.fetch = vi.fn().mockImplementation((url: string) => {
+        const urlStr = String(url);
+        if (urlStr.includes('/api/settings')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => mockDefaultSettings } as Response);
+        }
+        if (urlStr.includes('/api/runtime/status')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => mockRuntimeStatus } as Response);
+        }
+        if (urlStr.includes('/api/doctor')) {
+          return Promise.resolve({ ok: false, status: 404, json: async () => ({ detail: 'Not found' }) } as Response);
+        }
+        if (urlStr.includes('/api/model/status')) {
+          return Promise.resolve(mockModelStatusResponse);
+        }
+        return Promise.reject(new Error(`Unhandled fetch: ${urlStr}`));
+      });
+
+      const { unmount } = render(<SettingsView />);
+      await screen.findByText('llama-cpp');
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      const doctorWarnsOn404 = warnSpy.mock.calls.filter((args) =>
+        String(args[0]).includes('diagnostic report')
+      );
+      expect(doctorWarnsOn404).toHaveLength(0);
+      unmount();
+
+      warnSpy.mockClear();
+      global.fetch = vi.fn().mockImplementation((url: string) => {
+        const urlStr = String(url);
+        if (urlStr.includes('/api/settings')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => mockDefaultSettings } as Response);
+        }
+        if (urlStr.includes('/api/runtime/status')) {
+          return Promise.resolve({ ok: true, status: 200, json: async () => mockRuntimeStatus } as Response);
+        }
+        if (urlStr.includes('/api/doctor')) {
+          return Promise.resolve({ ok: false, status: 500, json: async () => ({ detail: 'Server error' }) } as Response);
+        }
+        if (urlStr.includes('/api/model/status')) {
+          return Promise.resolve(mockModelStatusResponse);
+        }
+        return Promise.reject(new Error(`Unhandled fetch: ${urlStr}`));
+      });
+
+      render(<SettingsView />);
+      await screen.findByText('llama-cpp');
+      await waitFor(() => {
+        const doctorWarnsOn500 = warnSpy.mock.calls.filter((args) =>
+          String(args[0]).includes('diagnostic report')
+        );
+        expect(doctorWarnsOn500.length).toBeGreaterThanOrEqual(1);
+      });
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('Wave 3: enforces segmented group/aria-pressed/borders, switch geometry, SC 1.4.11 borders, focus rings, and alertdialog aria-describedby + Cancel autoFocus', async () => {
+    const user = userEvent.setup();
+    global.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      const urlStr = String(url);
+      if (urlStr.includes('/api/settings') && init?.method === 'PATCH') {
+        return Promise.resolve({ ok: false, status: 500, json: async () => ({ detail: 'Save boom' }) } as Response);
+      }
+      if (urlStr.includes('/api/settings')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => mockDefaultSettings } as Response);
+      }
+      if (urlStr.includes('/api/runtime/status')) {
+        return Promise.resolve({ ok: true, status: 200, json: async () => mockRuntimeStatus } as Response);
+      }
+      if (urlStr.includes('/api/doctor')) {
+        return Promise.resolve({ ok: false, status: 404, json: async () => ({ report: null }) } as Response);
+      }
+      if (urlStr.includes('/api/model/status')) {
+        return Promise.resolve(mockModelStatusResponse);
+      }
+      return Promise.reject(new Error(`Unhandled fetch: ${urlStr}`));
+    });
+
+    render(<SettingsView />);
+    await screen.findByText('llama-cpp');
+
+    // Runtime Mode group & aria-pressed & active pill border
+    const runtimeGroup = screen.getByRole('group', { name: 'Runtime Mode' });
+    const managedBtn = within(runtimeGroup).getByRole('button', { name: 'Managed Local Runtime' });
+    const customBtn = within(runtimeGroup).getByRole('button', { name: 'Custom Executable Path' });
+    expect(managedBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(customBtn).toHaveAttribute('aria-pressed', 'false');
+    const runtimePill = runtimeGroup.querySelector('div[aria-hidden="true"]');
+    expect(runtimePill).not.toBeNull();
+    expect(runtimePill?.className).toContain('border-white/30');
+    expect(runtimeGroup.parentElement?.className).toContain('flex-wrap');
+    expect(runtimeGroup.parentElement?.className).toContain('gap-3');
+
+    // Hardware Acceleration group, aria-pressed, min-h-6, pill border
+    const hwGroup = screen.getByRole('group', { name: 'Hardware Acceleration' });
+    const cudaBtn = within(hwGroup).getByRole('button', { name: 'cuda' });
+    const cpuBtn = within(hwGroup).getByRole('button', { name: 'cpu' });
+    expect(cudaBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(cpuBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(cudaBtn.className).toContain('min-h-6');
+    const hwPill = hwGroup.querySelector('div[aria-hidden="true"]');
+    expect(hwPill).not.toBeNull();
+    expect(hwPill?.className).toContain('border-white/30');
+    expect(hwGroup.parentElement?.className).toContain('flex-wrap');
+    expect(hwGroup.parentElement?.className).toContain('gap-3');
+
+    // Re-detect and Download Runtime focus rings & hit target
+    const redetectBtn = screen.getByRole('button', { name: /Re-detect/i });
+    expect(redetectBtn.className).toContain('min-h-6');
+    expect(redetectBtn.className).toContain('px-1.5');
+    expect(redetectBtn.className).toContain('focus-visible:ring-2');
+    expect(redetectBtn.className).toContain('focus-visible:ring-[#60CDFF]');
+
+    const downloadBtn = screen.getByRole('button', { name: /Download Runtime/i });
+    expect(downloadBtn.className).toContain('focus-visible:ring-2');
+    expect(downloadBtn.className).toContain('focus-visible:ring-[#60CDFF]');
+
+    // Engine switch geometry (unchecked -> checked) and unselected radio circle
+    const autoStartSwitch = screen.getByRole('switch', { name: 'Start engine automatically with Web UI' });
+    expect(autoStartSwitch.className).toContain('border-white/40');
+    expect(autoStartSwitch.className).toContain('p-[1px]');
+    expect(autoStartSwitch.className).not.toContain('ring-1');
+    expect(autoStartSwitch.className).not.toContain('ring-inset');
+    expect(autoStartSwitch.className).toContain('focus-visible:ring-offset-[#272727]');
+    expect(autoStartSwitch.querySelector('span')).toHaveAttribute('aria-hidden', 'true');
+
+    await user.click(autoStartSwitch);
+    expect(autoStartSwitch.className).toContain('border-transparent');
+    expect(autoStartSwitch.className).toContain('bg-[#60CDFF]');
+
+    const ollamaLabel = screen.getByRole('radio', { name: /ollama/i }).closest('label');
+    expect(ollamaLabel?.querySelector('div[aria-hidden="true"]')?.className).toContain('border-white/40');
+
+    // Custom server path input border
+    await user.click(customBtn);
+    const customPathInput = screen.getByLabelText(/Custom llama-server Executable Path/i);
+    expect(customPathInput.className).toContain('border-white/40');
+
+    // Processing tab SC 1.4.11 borders
+    await user.click(screen.getByRole('tab', { name: /Processing/i }));
+    const dpi200Btn = screen.getByRole('button', { name: '200 DPI' });
+    expect(dpi200Btn.querySelector('.rounded-full')?.className).toContain('border-white/40');
+    expect(screen.getByLabelText(/Max Image Dimension/i).className).toContain('border-white/40');
+    expect(screen.getByLabelText(/Max Tokens Per Page/i).className).toContain('border-white/40');
+
+    // Advanced tab switch, inputs, and security alertdialog
+    await user.click(screen.getByRole('tab', { name: /Advanced/i }));
+    expect(screen.getByLabelText(/Local Engine HTTP Endpoint URL/i).className).toContain('border-white/40');
+    expect(screen.getByLabelText(/HTTP Request Timeout/i).className).toContain('border-white/40');
+    expect(screen.getByLabelText(/Max Retry Attempts/i).className).toContain('border-white/40');
+    expect(screen.getByLabelText(/Hugging Face Model Repository/i).className).toContain('border-white/40');
+
+    const remoteSwitch = screen.getByRole('switch', { name: /Allow Non-Loopback \(Remote\) Endpoints/i });
+    expect(remoteSwitch.className).toContain('border-white/40');
+    expect(remoteSwitch.className).toContain('p-[1px]');
+    expect(remoteSwitch.className).toContain('focus-visible:ring-offset-[#272727]');
+    expect(remoteSwitch.querySelector('span')).toHaveAttribute('aria-hidden', 'true');
+
+    await user.click(remoteSwitch);
+    const alertDialog = screen.getByRole('alertdialog');
+    expect(alertDialog).toHaveAttribute('aria-describedby', 'security-warning-desc');
+    const descEl = document.getElementById('security-warning-desc');
+    expect(descEl).not.toBeNull();
+    const cancelBtn = within(alertDialog).getByRole('button', { name: 'Cancel' });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(cancelBtn);
+    });
+    await user.click(cancelBtn);
+
+    // Trigger Save Settings error to verify Dismiss button hit target & focus ring
+    await user.click(screen.getByRole('button', { name: /Save Settings/i }));
+    const dismissBtn = await screen.findByRole('button', { name: 'Dismiss' });
+    expect(dismissBtn.className).toContain('min-h-6');
+    expect(dismissBtn.className).toContain('px-1.5');
+    expect(dismissBtn.className).toContain('focus-visible:ring-2');
+    expect(dismissBtn.className).toContain('focus-visible:ring-[#60CDFF]');
+  });
 });

@@ -92,6 +92,7 @@ export const BottomStatusBar: React.FC<BottomStatusBarProps> = ({
         {/* Live NVML VRAM Telemetry */}
         {vram && vram.available && vram.total_mb ? (
           <div
+            role="group"
             className="flex items-center gap-1.5 font-mono text-[11px]"
             title={`GPU: ${vram.device_name || 'NVIDIA'} | VRAM: ${vram.used_mb ?? 0}MB / ${vram.total_mb}MB (${usagePercent}%)`}
             aria-label="VRAM Telemetry Gauge"
@@ -121,7 +122,8 @@ export const BottomStatusBar: React.FC<BottomStatusBarProps> = ({
           </div>
         ) : vram && !vram.available ? (
           <div
-            className="flex items-center gap-1.5 font-mono text-[11px] text-[#929292] opacity-70"
+            role="group"
+            className="flex items-center gap-1.5 font-mono text-[11px] text-[#929292]"
             title={vram.error || 'VRAM telemetry unavailable (CPU inference)'}
             aria-label="VRAM Telemetry Unavailable"
           >
@@ -129,7 +131,7 @@ export const BottomStatusBar: React.FC<BottomStatusBarProps> = ({
             <span>VRAM N/A (CPU)</span>
           </div>
         ) : (
-          <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#929292] opacity-70">
+          <div className="flex items-center gap-1.5 font-mono text-[11px] text-[#929292]">
             <Cpu className="w-3 h-3 text-[#929292] shrink-0" aria-hidden="true" />
             <span>Telemetry</span>
           </div>

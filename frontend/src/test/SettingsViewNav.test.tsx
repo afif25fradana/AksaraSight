@@ -53,28 +53,43 @@ describe('SettingsView WAI-ARIA Navigation & Roving Tabindex', () => {
     global.fetch = originalFetch;
   });
 
-  it('enforces WAI-ARIA roving tabindex (tabIndex=0 for active tab, tabIndex=-1 for inactive)', async () => {
-    render(
-      <ToastProvider>
-        <ServerEventsProvider>
-          <SettingsView />
-        </ServerEventsProvider>
-      </ToastProvider>
-    );
+  it('enforces WAI-ARIA roving tabindex (tabIndex=0 for active tab, tabIndex=-1 for inactive) with zero act warnings', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      render(
+        <ToastProvider>
+          <ServerEventsProvider>
+            <SettingsView />
+          </ServerEventsProvider>
+        </ToastProvider>
+      );
 
-    const engineTab = screen.getByRole('tab', { name: /Engine & Hardware/i });
-    const processingTab = screen.getByRole('tab', { name: /Processing & Quality/i });
-    const advancedTab = screen.getByRole('tab', { name: /Advanced & Network/i });
+      await screen.findByText('llama-cpp');
 
-    // Initial state: 'engine' is active
-    expect(engineTab).toHaveAttribute('tabIndex', '0');
-    expect(engineTab).toHaveAttribute('aria-selected', 'true');
+      const engineTab = screen.getByRole('tab', { name: /Engine & Hardware/i });
+      const processingTab = screen.getByRole('tab', { name: /Processing & Quality/i });
+      const advancedTab = screen.getByRole('tab', { name: /Advanced & Network/i });
 
-    expect(processingTab).toHaveAttribute('tabIndex', '-1');
-    expect(processingTab).toHaveAttribute('aria-selected', 'false');
+      // Initial state: 'engine' is active
+      expect(engineTab).toHaveAttribute('tabIndex', '0');
+      expect(engineTab).toHaveAttribute('aria-selected', 'true');
 
-    expect(advancedTab).toHaveAttribute('tabIndex', '-1');
-    expect(advancedTab).toHaveAttribute('aria-selected', 'false');
+      expect(processingTab).toHaveAttribute('tabIndex', '-1');
+      expect(processingTab).toHaveAttribute('aria-selected', 'false');
+
+      expect(advancedTab).toHaveAttribute('tabIndex', '-1');
+      expect(advancedTab).toHaveAttribute('aria-selected', 'false');
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      const actWarnings = errorSpy.mock.calls.filter((args) =>
+        String(args[0]).includes('not wrapped in act')
+      );
+      expect(actWarnings).toHaveLength(0);
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   it('navigates categories using ArrowRight, ArrowLeft, Home, and End keys', async () => {
@@ -86,6 +101,8 @@ describe('SettingsView WAI-ARIA Navigation & Roving Tabindex', () => {
         </ServerEventsProvider>
       </ToastProvider>
     );
+
+    await screen.findByText('llama-cpp');
 
     const engineTab = screen.getByRole('tab', { name: /Engine & Hardware/i });
     const processingTab = screen.getByRole('tab', { name: /Processing & Quality/i });

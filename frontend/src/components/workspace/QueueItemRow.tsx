@@ -28,7 +28,7 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
     statusLabel = `Done · ${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'}`;
   } else if (doc.status === 'Processing') {
     statusBadgeClass = 'bg-[#60CDFF]/15 text-[#60CDFF] border border-[#60CDFF]/30';
-    statusLabel = `Processing ${doc.processedPages || 1} of ${doc.pages} pages`;
+    statusLabel = `Processing ${doc.processedPages || 0} of ${doc.pages} pages`;
   } else if (doc.status === 'Waiting') {
     statusBadgeClass = 'bg-white/5 text-[#A6A6A6] border border-white/10';
     statusLabel = `Queued #${doc.queuePosition || 1}`;
@@ -54,7 +54,9 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
       tabIndex={0} 
       onClick={() => onSelectDoc(doc.id)}
       onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
         if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
           onSelectDoc(doc.id);
         }
       }}

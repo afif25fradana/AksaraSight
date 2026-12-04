@@ -4,6 +4,9 @@ import { render, screen, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { ExtractedTextPanel } from '../components/workspace/ExtractedTextPanel';
+import { ExtractionOptionsPopover } from '../components/workspace/ExtractionOptionsPopover';
+import { FileQueuePanel } from '../components/workspace/FileQueuePanel';
+import { QueueItemRow } from '../components/workspace/QueueItemRow';
 import { mergeRehydratedDocuments } from '../hooks/helpers/queueRehydration';
 import { DocumentItem } from '../types';
 
@@ -1297,6 +1300,164 @@ describe('F-05 queue rehydration, SSE reconnect sync, and runId edge cases', () 
 
     expect(screen.getAllByText('newer-doc.pdf').length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText('stale-doc.pdf')).not.toBeInTheDocument();
+  });
+
+  it('Wave 3: ExtractionOptionsPopover outside-click closes without stealing focus and cancels rAF on unmount', async () => {
+    const user = userEvent.setup();
+    const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame');
+
+    const PopoverHost: React.FC = () => {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div>
+          <ExtractionOptionsPopover
+            taskMode="text"
+            currentDpi={100}
+            onSelectMode={vi.fn()}
+            onSelectDpi={vi.fn()}
+            isOpen={open}
+            onToggleOpen={() => setOpen((o) => !o)}
+            onClose={() => setOpen(false)}
+          />
+          <button type="button">Outside Target</button>
+        </div>
+      );
+    };
+
+    const { unmount } = render(<PopoverHost />);
+    const triggerBtn = screen.getByRole('button', { name: /Extraction Options/i });
+    const outsideBtn = screen.getByRole('button', { name: 'Outside Target' });
+
+    await user.click(triggerBtn);
+    expect(screen.getByRole('dialog', { name: /Extraction Options/i })).toBeInTheDocument();
+
+    // Outside mousedown closes popover without pulling focus back onto triggerBtn
+    outsideBtn.focus();
+    await user.click(outsideBtn);
+    expect(screen.queryByRole('dialog', { name: /Extraction Options/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(triggerBtn);
+
+    // Unmounting while open cancels pending requestAnimationFrame
+    await user.click(triggerBtn);
+    cancelRafSpy.mockClear();
+    unmount();
+    expect(cancelRafSpy).toHaveBeenCalled();
+    cancelRafSpy.mockRestore();
+  });
+
+  it('Wave 3: FileQueuePanel separates non-empty file input as hidden sibling and sets type="button" on Clear Finished', () => {
+    const doc: DocumentItem = {
+      id: 'doc-1',
+      name: 'doc1.pdf',
+      pages: 1,
+      size: '100 KB',
+      status: 'Done',
+      processedPages: 1,
+      currentPage: 1,
+      docType: 'invoice',
+      extractedText: 'ok',
+    };
+
+    const { rerender, container } = render(
+      <FileQueuePanel
+        documents={[doc]}
+        selectedDocId="doc-1"
+        onSelectDoc={vi.fn()}
+        onAddFiles={vi.fn()}
+        onClearFinished={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />
+    );
+
+    const clearBtn = screen.getByRole('button', { name: /Clear Finished/i });
+    expect(clearBtn).toHaveAttribute('type', 'button');
+
+    const dropButton = screen.getByRole('button', { name: 'Upload documents' });
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(fileInput).not.toBeNull();
+    expect(dropButton).not.toContainElement(fileInput);
+    expect(fileInput.className).toContain('hidden');
+    expect(fileInput).toHaveAttribute('tabindex', '-1');
+    expect(fileInput).toHaveAttribute('aria-hidden', 'true');
+
+    // Empty state input remains focusable
+    rerender(
+      <FileQueuePanel
+        documents={[]}
+        selectedDocId={null}
+        onSelectDoc={vi.fn()}
+        onAddFiles={vi.fn()}
+        onClearFinished={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />
+    );
+    const emptyInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    expect(emptyInput).not.toBeNull();
+    expect(emptyInput).not.toHaveAttribute('tabindex', '-1');
+    expect(emptyInput).not.toHaveAttribute('aria-hidden', 'true');
+  });
+
+  it('Wave 3: QueueItemRow ignores Space/Enter from child buttons, prevents default on row Space/Enter, and aligns processing count fallback to 0', async () => {
+    const user = userEvent.setup();
+    const onSelectDoc = vi.fn();
+    const onRemoveDoc = vi.fn();
+
+    const notExtractedDoc: DocumentItem = {
+      id: 'doc-row-1',
+      name: 'row1.pdf',
+      pages: 2,
+      size: '100 KB',
+      status: 'Not extracted',
+      processedPages: 0,
+      currentPage: 1,
+      docType: 'invoice',
+      extractedText: '',
+    };
+
+    const { rerender } = render(
+      <div role="list">
+        <QueueItemRow
+          doc={notExtractedDoc}
+          isSelected={false}
+          onSelectDoc={onSelectDoc}
+          onOpenSettings={vi.fn()}
+          onRemoveDoc={onRemoveDoc}
+        />
+      </div>
+    );
+
+    const removeBtn = screen.getByRole('button', { name: 'Remove row1.pdf' });
+    removeBtn.focus();
+    await user.keyboard(' ');
+    expect(onRemoveDoc).toHaveBeenCalledWith('doc-row-1');
+    expect(onSelectDoc).not.toHaveBeenCalled();
+
+    const row = screen.getByRole('listitem');
+    row.focus();
+    const spaceEvent = new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true });
+    row.dispatchEvent(spaceEvent);
+    expect(spaceEvent.defaultPrevented).toBe(true);
+    expect(onSelectDoc).toHaveBeenCalledWith('doc-row-1');
+
+    // Aligned processing fallback: || 0 in both badge and progress text
+    const processingDoc: DocumentItem = {
+      ...notExtractedDoc,
+      id: 'doc-proc-0',
+      status: 'Processing',
+      processedPages: 0,
+      pages: 3,
+    };
+    rerender(
+      <div role="list">
+        <QueueItemRow
+          doc={processingDoc}
+          isSelected={false}
+          onSelectDoc={onSelectDoc}
+          onOpenSettings={vi.fn()}
+        />
+      </div>
+    );
+    expect(screen.getAllByText('Processing 0 of 3 pages')).toHaveLength(2);
   });
 });
 

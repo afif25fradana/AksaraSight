@@ -558,5 +558,87 @@ describe('ServerControls and Live Log Viewer State Machine', () => {
       window.history.pushState({}, '', '/');
     }
   });
+
+  it('Wave 3: ServerLogsModal manages aria-pressed pills, min-h-6, clipboard rejection guard, and closed->open->Tab wrap->close focus return', async () => {
+    const user = userEvent.setup();
+    const readyStatus: ServerStatusInfo = {
+      status: 'ready',
+      ownership: 'managed',
+      managed_by_web: true,
+      message: 'Ready',
+      endpoint: 'http://127.0.0.1:8080',
+      pid: 14288,
+      recent_logs: [],
+    };
+
+    const writeTextMock = vi.fn().mockRejectedValue(new Error('Clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const Wrapper: React.FC = () => {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Logs Trigger
+          </button>
+          <ServerLogsModal
+            isOpen={open}
+            onClose={() => setOpen(false)}
+            serverStatus={readyStatus}
+          />
+        </div>
+      );
+    };
+
+    render(<Wrapper />);
+    const trigger = screen.getByRole('button', { name: 'Open Logs Trigger' });
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    await user.click(trigger);
+
+    const dialog = screen.getByRole('dialog', { name: /Server Logs/i });
+    const allPill = screen.getByRole('button', { name: 'ALL' });
+    const infoPill = screen.getByRole('button', { name: 'INFO' });
+    const autoScrollBtn = screen.getByRole('button', { name: /Auto-scroll/i });
+
+    expect(allPill).toHaveAttribute('aria-pressed', 'true');
+    expect(infoPill).toHaveAttribute('aria-pressed', 'false');
+    expect(allPill.className).toContain('min-h-6');
+    expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(infoPill);
+    expect(infoPill).toHaveAttribute('aria-pressed', 'true');
+    expect(allPill).toHaveAttribute('aria-pressed', 'false');
+
+    await user.click(autoScrollBtn);
+    expect(autoScrollBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Clipboard rejection does not throw unhandled error
+    const copyAllBtn = screen.getByRole('button', { name: /Copy All/i });
+    await user.click(copyAllBtn);
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+
+    // Tab wrap from last focusable (footer Close) back to first focusable (header Close)
+    const closeBtns = screen.getAllByRole('button', { name: 'Close' });
+    const headerClose = closeBtns[0];
+    const footerClose = closeBtns[closeBtns.length - 1];
+    expect(dialog).toContainElement(headerClose);
+    expect(dialog).toContainElement(footerClose);
+
+    footerClose.focus();
+    expect(document.activeElement).toBe(footerClose);
+    await user.tab();
+    expect(document.activeElement).toBe(headerClose);
+
+    // Close modal via Escape and verify focus immediately returns to trigger even before 150ms exit animation finishes
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(trigger);
+    });
+  });
 });
 

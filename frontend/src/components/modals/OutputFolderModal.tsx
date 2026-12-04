@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { FolderOpen, X, Trash2, Eye, ExternalLink, Copy, Check, FileText } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { FolderOpen, X, Trash2, Eye, ExternalLink, Copy, Check, FileText, Info } from 'lucide-react';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { useToast } from '../../hooks/useToast';
 import { ExportedFile } from '../../types';
@@ -26,7 +26,19 @@ export const OutputFolderModal: React.FC<OutputFolderModalProps> = ({
   const [explorerOpenedFeedback, setExplorerOpenedFeedback] = useState<string | null>(null);
   const [isRendered, setIsRendered] = useState(isOpen);
   const [isClosing, setIsClosing] = useState(false);
-  const modalRef = useFocusTrap<HTMLDivElement>(isRendered);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const explorerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+  const modalRef = useFocusTrap<HTMLDivElement>(isOpen && isRendered);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (explorerTimerRef.current) clearTimeout(explorerTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (isOpen) {
@@ -61,10 +73,26 @@ export const OutputFolderModal: React.FC<OutputFolderModalProps> = ({
 
   const effectiveFolderPath = folderPath || '~/Documents/AksaraSight/output';
 
+  const scheduleExplorerFeedback = (message: string) => {
+    if (!isMountedRef.current) return;
+    setExplorerOpenedFeedback(message);
+    if (explorerTimerRef.current) clearTimeout(explorerTimerRef.current);
+    explorerTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setExplorerOpenedFeedback(null);
+      explorerTimerRef.current = null;
+    }, 3000);
+  };
+
   const handleCopyFolderPath = () => {
-    navigator.clipboard.writeText(effectiveFolderPath);
+    navigator.clipboard?.writeText(effectiveFolderPath)?.catch((err) => {
+      console.warn('Failed to copy folder path:', err);
+    });
     setCopiedPath(true);
-    setTimeout(() => setCopiedPath(false), 2000);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setCopiedPath(false);
+      copyTimerRef.current = null;
+    }, 2000);
   };
 
   const handleOpenInExplorer = async (filePath?: string) => {
@@ -77,20 +105,16 @@ export const OutputFolderModal: React.FC<OutputFolderModalProps> = ({
       if (res.ok) {
         const body = await res.json().catch(() => ({ opened: false }));
         if (body.opened) {
-          const feedbackText = filePath
-            ? 'Revealed in File Explorer'
-            : 'Opened in File Explorer';
-          setExplorerOpenedFeedback(feedbackText);
-          setTimeout(() => setExplorerOpenedFeedback(null), 3000);
+          scheduleExplorerFeedback(
+            filePath ? 'Revealed in File Explorer' : 'Opened in File Explorer'
+          );
         } else {
-          setExplorerOpenedFeedback('Folder could not be opened on host system');
-          setTimeout(() => setExplorerOpenedFeedback(null), 3000);
+          scheduleExplorerFeedback('Folder could not be opened on host system');
         }
       }
     } catch (err) {
       console.error('Failed to open in explorer:', err);
-      setExplorerOpenedFeedback('Failed to request file explorer open');
-      setTimeout(() => setExplorerOpenedFeedback(null), 3000);
+      scheduleExplorerFeedback('Failed to request file explorer open');
     }
   };
 
@@ -166,7 +190,7 @@ export const OutputFolderModal: React.FC<OutputFolderModalProps> = ({
               <button
                 type="button"
                 onClick={handleCopyFolderPath}
-                className="text-[#A6A6A6] hover:text-[#F3F3F3] ml-1 p-0.5 rounded cursor-pointer active:scale-95 active:translate-y-px transition-all duration-100 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
+                className="min-w-6 min-h-6 inline-flex items-center justify-center text-[#A6A6A6] hover:text-[#F3F3F3] ml-1 p-0.5 rounded cursor-pointer active:scale-95 active:translate-y-px transition-all duration-100 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
                 title="Copy folder path"
                 aria-label="Copy folder path"
               >
@@ -223,28 +247,22 @@ export const OutputFolderModal: React.FC<OutputFolderModalProps> = ({
                 return (
                   <div
                     key={file.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`Select file ${file.filename}`}
-                    aria-pressed={isSelected}
-                    onClick={() => {
-                      setSelectedFile(file);
-                      setDeleteConfirmId(null);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        setSelectedFile(file);
-                        setDeleteConfirmId(null);
-                      }
-                    }}
-                    className={`p-2.5 rounded-md flex items-center justify-between cursor-pointer text-[13px] transition-colors group focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none ${
+                    className={`p-2.5 rounded-md flex items-center justify-between text-[13px] transition-colors group ${
                       isSelected
                         ? 'bg-[#60CDFF]/15 border border-[#60CDFF]/30 text-[#F3F3F3] font-medium shadow-xs'
                         : 'hover:bg-[#2D2D2D] text-[#A6A6A6] border border-transparent'
                     }`}
                   >
-                    <div className="flex items-center gap-2 truncate">
+                    <button
+                      type="button"
+                      aria-label={`Select file ${file.filename}`}
+                      aria-pressed={isSelected}
+                      onClick={() => {
+                        setSelectedFile(file);
+                        setDeleteConfirmId(null);
+                      }}
+                      className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer rounded-sm focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
+                    >
                       <span className={`text-[10px] font-mono font-bold uppercase px-1.5 py-0.5 rounded-sm border ${badgeClass} shrink-0`}>
                         {file.type}
                       </span>
@@ -252,19 +270,16 @@ export const OutputFolderModal: React.FC<OutputFolderModalProps> = ({
                         <div className="truncate font-medium text-[#F3F3F3]">{file.filename}</div>
                         <div className="text-[11px] text-[#929292] font-mono">{file.size} · {file.timestamp}</div>
                       </div>
-                    </div>
+                    </button>
 
                     <div className="flex items-center gap-1 shrink-0 ml-2">
                       <button
                         type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleOpenInExplorer(fullDiskPath);
-                        }}
-                        className="px-2 py-1 text-[11px] border border-white/[0.08] hover:border-[#60CDFF] hover:bg-white/5 text-[#A6A6A6] hover:text-[#60CDFF] rounded-md transition-colors cursor-pointer flex items-center gap-1 focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
+                        onClick={() => handleOpenInExplorer(fullDiskPath)}
+                        className="min-h-6 px-2 py-1 text-[11px] border border-white/[0.08] hover:border-[#60CDFF] hover:bg-white/5 text-[#A6A6A6] hover:text-[#60CDFF] rounded-md transition-colors cursor-pointer flex items-center gap-1 focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
                         title="Reveal file in Windows File Explorer"
                       >
-                        <ExternalLink className="w-3 h-3" />
+                        <ExternalLink className="w-3 h-3" aria-hidden="true" />
                         <span className="hidden sm:inline">Reveal</span>
                       </button>
                     </div>
@@ -311,14 +326,14 @@ export const OutputFolderModal: React.FC<OutputFolderModalProps> = ({
                         <button
                           type="button"
                           onClick={() => handleDeleteFile(selectedFile)}
-                          className="px-2 py-0.5 bg-red-600 hover:bg-red-700 text-white rounded-md text-[11px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:outline-none"
+                          className="min-h-6 px-2 py-0.5 bg-red-600 hover:bg-red-700 text-white rounded-md text-[11px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:outline-none"
                         >
                           Yes
                         </button>
                         <button
                           type="button"
                           onClick={() => setDeleteConfirmId(null)}
-                          className="px-2 py-0.5 border border-white/[0.08] bg-[#2D2D2D] text-[#F3F3F3] rounded-md text-[11px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
+                          className="min-h-6 px-2 py-0.5 border border-white/[0.08] bg-[#2D2D2D] text-[#F3F3F3] rounded-md text-[11px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
                         >
                           Cancel
                         </button>
@@ -341,8 +356,9 @@ export const OutputFolderModal: React.FC<OutputFolderModalProps> = ({
                 <div className="flex-1 overflow-auto bg-[#181818] p-3 rounded-md border border-white/[0.04] font-mono text-[12px] text-[#F3F3F3] leading-relaxed whitespace-pre-wrap selection:bg-[#60CDFF]/20">
                   {selectedFile.type === 'docx' ? (
                     <div className="text-[#A6A6A6]">
-                      <div className="p-2 mb-2 rounded-md bg-[#60CDFF]/10 border border-[#60CDFF]/20 text-[#60CDFF] text-[11.5px] font-sans">
-                        ℹ Microsoft Word OpenXML (.docx) binary package on disk. Structured text content extracted below:
+                      <div className="p-2 mb-2 rounded-md bg-[#60CDFF]/10 border border-[#60CDFF]/20 text-[#60CDFF] text-[11.5px] font-sans flex items-center gap-1.5">
+                        <Info className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                        Microsoft Word OpenXML (.docx) binary package on disk. Structured text content extracted below:
                       </div>
                       {selectedFile.content}
                     </div>

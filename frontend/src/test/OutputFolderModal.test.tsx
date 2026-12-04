@@ -303,6 +303,134 @@ describe('OutputFolderModal Component and Live Backend Integration', () => {
     expect(removeBtn).toHaveTextContent('Remove');
     expect(removeBtn).toHaveAttribute('title', 'Remove file');
   });
+
+  it('Wave 3: un-nests Reveal button into sibling, renders Info icon without emoji, enforces min hit targets, cleans timers, and traps focus across closed->open->Tab->close', async () => {
+    const user = userEvent.setup();
+    const docxFile: ExportedFile = {
+      id: 'out-docx',
+      filename: 'report.docx',
+      type: 'docx',
+      timestamp: '2026-10-14 12:10',
+      size: '5.1 KB',
+      localPath: 'C:\\output\\report.docx',
+      content: 'DOCX structured text',
+    };
+
+    const writeTextMock = vi.fn().mockRejectedValue(new Error('Clipboard denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const Wrapper: React.FC<{ showModal?: boolean }> = () => {
+      const [open, setOpen] = React.useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Output Trigger
+          </button>
+          <OutputFolderModal
+            isOpen={open}
+            onClose={() => setOpen(false)}
+            files={[docxFile, ...mockFiles]}
+            onDeleteFile={vi.fn()}
+            folderPath="C:\\Custom\\Output\\Path"
+          />
+        </div>
+      );
+    };
+
+    render(<Wrapper />);
+    const trigger = screen.getByRole('button', { name: 'Open Output Trigger' });
+    trigger.focus();
+    await user.click(trigger);
+
+    // Sibling buttons inside non-interactive row
+    const selectBtn = screen.getByRole('button', { name: 'Select file report.docx' });
+    expect(selectBtn).toHaveAttribute('aria-pressed', 'true');
+    const rowContainer = selectBtn.parentElement;
+    expect(rowContainer).not.toBeNull();
+    expect(rowContainer?.tagName.toLowerCase()).toBe('div');
+    expect(rowContainer).not.toHaveAttribute('role', 'button');
+
+    const revealButtons = screen.getAllByRole('button', { name: /^Reveal$/i });
+    expect(revealButtons.length).toBeGreaterThanOrEqual(1);
+    expect(selectBtn).not.toContainElement(revealButtons[0]);
+    expect(revealButtons[0].className).toContain('min-h-6');
+
+    // Copy button min-w-6 min-h-6 & clipboard catch
+    const copyBtn = screen.getByRole('button', { name: 'Copy folder path' });
+    expect(copyBtn.className).toContain('min-w-6');
+    expect(copyBtn.className).toContain('min-h-6');
+    await user.click(copyBtn);
+    expect(writeTextMock).toHaveBeenCalledTimes(1);
+
+    // F-31: Lucide Info icon replaces 'ℹ'
+    const docxNotice = screen.getByText(/Microsoft Word OpenXML/i);
+    expect(docxNotice.textContent).not.toContain('ℹ');
+    expect(docxNotice.className).toContain('flex');
+    expect(docxNotice.className).toContain('items-center');
+    expect(docxNotice.className).toContain('gap-1.5');
+    const infoSvg = docxNotice.querySelector('svg');
+    expect(infoSvg).not.toBeNull();
+    expect(infoSvg).toHaveAttribute('aria-hidden', 'true');
+
+    // Inline Delete confirm Yes/Cancel min-h-6
+    await user.click(screen.getByRole('button', { name: 'Delete file' }));
+    const yesBtn = screen.getByRole('button', { name: /^Yes$/i });
+    const inlineCancelBtn = screen.getByRole('button', { name: /^Cancel$/i });
+    expect(yesBtn.className).toContain('min-h-6');
+    expect(inlineCancelBtn.className).toContain('min-h-6');
+    await user.click(inlineCancelBtn);
+
+    // Tab wrap from footer Close to header Close
+    const closeBtns = screen.getAllByRole('button', { name: 'Close' });
+    const headerClose = closeBtns[0];
+    const footerClose = closeBtns[closeBtns.length - 1];
+    footerClose.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(headerClose);
+
+    // Close via Escape returns focus immediately to trigger
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(document.activeElement).toBe(trigger);
+    });
+  });
+
+  it('Wave 3: clears pending Copy and Explorer timers on unmount', async () => {
+    const user = userEvent.setup();
+    const clearTimeoutSpy = vi.spyOn(window, 'clearTimeout');
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: vi.fn().mockResolvedValue(undefined) },
+    });
+    global.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ opened: true, target: 'C:\\Custom\\Output\\Path' }),
+    } as any);
+
+    const { unmount } = render(
+      <OutputFolderModal
+        isOpen={true}
+        onClose={vi.fn()}
+        files={mockFiles}
+        onDeleteFile={vi.fn()}
+        folderPath="C:\\Custom\\Output\\Path"
+      />
+    );
+
+    const copyBtn = screen.getByRole('button', { name: 'Copy folder path' });
+    await user.click(copyBtn);
+    const openBtn = screen.getByRole('button', { name: /Open in File Explorer/i });
+    await user.click(openBtn);
+    await screen.findByText('Opened in File Explorer');
+
+    clearTimeoutSpy.mockClear();
+    unmount();
+    expect(clearTimeoutSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    clearTimeoutSpy.mockRestore();
+  });
 });
 
 

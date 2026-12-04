@@ -29,6 +29,9 @@ A chronological overview of the development, architecture, security hardening, a
 - **Portable Linux `.tar.gz` Packaging (`scripts/build_portable.py`)**: Added automated packaging of Linux ELF portable binaries (`AksaraSight` and `AksaraSight-CLI`) into `AksaraSight-v<version>-linux-x64.tar.gz` rooted at `AksaraSight/` with normalized root ownership (`uid=0, gid=0`) and `0o755` executable modes.
 - **Dual-OS CI Matrix & Release Pipeline (`.github/workflows/tests.yml`, `weekly.yml`, `release.yml`)**: Pinned Windows (`test-windows`) and Linux (`test-linux`) CI jobs to Python 3.12 with `--cov-fail-under=89` parity across both `tests.yml` and `weekly.yml`, added `verify-portable-build-linux` in `quay.io/pypa/manylinux_2_28_x86_64` via `uv`, and decoupled `release.yml` into `build-frontend`, parallel `build-windows` and `build-linux` (running `verify_frozen_build.py` and `verify_frozen_docx.py`), and an atomic draft `publish` job generating `SHA256SUMS.txt` (with `workflow_dispatch` support for build-only verification).
 - **Dependabot Auto-Merge Hardening (`.github/workflows/dependabot-automerge.yml`)**: Scoped workflow execution to `github.event.pull_request.user.login == 'dependabot[bot]'`, added per-PR concurrency cancellation, and captured `gh pr merge` stderr to warn on benign branch-protection status messages while failing on unexpected errors.
+- **Two-Stage `PP-DocLayoutV3` ONNX Layout Pipeline (`core/layout.py`)**: Added optional Stage 1 CPU layout detection using `onnxruntime` (`CPUExecutionProvider`) with `PaddlePaddle/PP-DocLayoutV3_onnx` (`inference.onnx`, `130,502,049` B, pinned revision `46bbdf18`) via `LayoutModelDownloader`, routing detected reading-order regions to Stage 2 VLM OCR with automatic `single_stage` fallback in `auto` mode.
+- **Layout Mode Controls (CLI, Web API, Settings UI, & SSE)**: Added `--layout-mode {auto,two_stage,single_stage}` and `--download-layout` CLI flags, `OCR_LAYOUT_MODE` configuration, `layout_mode` support in `PATCH /api/settings` and `POST /api/documents/{job_id}/extract`, `layout_model` status in `GET /api/model/status`, `POST /api/layout-model/download` (HTTP 202 / 409), `layout_model_download_progress` SSE events, and Settings UI controls (`Layout Analysis Mode` selector and `PP-DocLayoutV3` model card).
+- **6-Stage Diagnostics & Frozen `onnxruntime` Verification**: Extended `--doctor` and `GET /api/doctor` with Stage 6 (`Layout Engine`), added `onnxruntime/capi` and `core.layout` bundling checks to `scripts/build_portable.py`, and added check `[6/6]` (`test_cli_layout_engine_runtime`) to `scripts/verify_frozen_build.py`.
 
 ### Changed
 - **VRAM Diagnostic Baseline**: Calibrated recommended GPU VRAM threshold to 3.0 GB (3,000 MB) for an 8k context window; updated low-VRAM pre-flight warning to fire when detected VRAM is below 3,000 MB.
@@ -38,6 +41,7 @@ A chronological overview of the development, architecture, security hardening, a
 - **Platform-Specific Subprocess Kwargs Isolation**: Forwarded `creationflags=CREATE_NO_WINDOW` strictly on Windows (`sys.platform == "win32"`), omitting the keyword on POSIX.
 - **Consolidated Asset Resolution**: Removed function aliases `resolve_required_asset_names`, `package_archive`, and `package_zip_archive`, removed unused constant `_EXE_NAME`, and updated test callers across test suites.
 - **Host Acceleration Diagnostics**: Added dynamic runtime diagnostics probing `libgomp.so.1` and `libvulkan.so.1` via `ctypes.CDLL` with distro remediation guidance in `core/diagnostics.py`.
+- **Non-Truncation `PARTIAL` Page Status Reporting**: Extended `page_progress` SSE payloads with `status` and `error` fields to surface `PARTIAL` page outcomes when individual regions fail in two-stage mode without truncation.
 
 ### Fixed
 - **SSE Terminal Event Eviction on QueueFull**: Implemented `_safe_enqueue_event` in `web/orchestrator.py` evicting non-terminal events when queue capacity is reached, so terminal `completed`, `failed`, and `cancelled` events are not dropped.
@@ -52,6 +56,7 @@ A chronological overview of the development, architecture, security hardening, a
 - **Redundant Legacy Model Migration Loop**: Ensured `_migrate_legacy_models` removes empty legacy directories on zero files, preventing redundant filesystem scans on repeated application startup.
 - **Read-Only Executable Parent `.env` Detection**: Fixed frozen Linux settings resolution by checking `exe_env.parent.exists() and not os.access(exe_env.parent, os.W_OK)`, preventing XDG fallback when executable directory is not present on disk in mock test environments.
 - **Mock-Safe Desktop Shell Return Code Evaluation**: Evaluated `xdg-open` return code safely without breaking under bare `unittest.mock.patch` objects lacking integer return codes.
+- **OTSL & DOCX Multi-Table Fidelity**: Hardened OTSL table parsing and DOCX multi-table export fidelity (`core/formatter.py`, `core/docx_export.py`) and aligned `PP-DocLayoutV3` recall threshold, sliver floor, and overlap filtering (`core/layout.py`).
 
 ---
 

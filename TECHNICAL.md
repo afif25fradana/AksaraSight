@@ -29,10 +29,11 @@ AksaraSight/
 │   ├── engine.py          # OCREngine orchestrating the ingestion-to-artifact pipeline
 │   ├── client.py          # VisionClient communicating with OpenAI-compatible backends
 │   ├── pipeline.py        # PDF/image rasterization, Lanczos downscaling, and pixel guards
+│   ├── layout.py          # Stage 1 in-process CPU ONNX layout detection (PP-DocLayoutV3)
 │   ├── formatter.py       # Artifact generation (Markdown, JSON, DOCX) & OTSL table parser
 │   ├── docx_export.py     # Markdown-to-DOCX conversion with OOXML table fidelity
 │   ├── hardware.py        # NVIDIA CUDA/NVML, Vulkan, and CPU hardware probe
-│   ├── diagnostics.py     # 5-stage system diagnostics & hardware health probe (--doctor)
+│   ├── diagnostics.py     # 6-stage system diagnostics & hardware health probe (--doctor)
 │   ├── runtime_manager.py # Managed llama-server download, SHA-256 verification, and unpack
 │   ├── model_manager.py   # Pinned GGUF model weight downloader and SHA-256 verifier
 │   ├── server_manager.py  # Local inference process lifecycle supervision and health polling
@@ -57,6 +58,7 @@ AksaraSight/
 ```
 
 ### Architectural Guarantees & Concurrency
+- **Two-Stage Layout Pipeline**: When `layout_mode` resolves to two-stage (`two_stage`, or `auto` with `PP-DocLayoutV3` downloaded), `core/layout.py` runs Stage 1 in-process on CPU via `onnxruntime` (`CPUExecutionProvider`) to detect reading-order regions, and `core/engine.py` routes each cropped region to Stage 2 VLM OCR. If the layout model is missing or fails to initialize in `auto` mode, `OCREngine` falls back to `single_stage` whole-page OCR and records `layout_fallback_reason`.
 - **Thread Safety**: `pypdfium2` PDF bindings are not thread-safe; all PDF operations are strictly serialized via `_PDFIUM_LOCK` in `core/pipeline.py`.
 - **Worker Isolation**: Document OCR jobs run on background threads managed by `web/orchestrator.py`, streaming real-time progress over SSE without blocking FastAPI request handling.
 - **Fail-Safe Offline Behavior**: If the local backend is unreachable or drops connection mid-document, processing stops immediately with a `ServerOfflineError` rather than routing files externally.
@@ -83,7 +85,9 @@ python -m cli.main [input] [options]
 | `--prompt` | Custom model instruction prompt (overrides preset). | `None` |
 | `-r, --recursive` | Recursively scan subdirectories for documents. | `False` |
 | `--detect-hardware` | Probe system hardware, print recommended backend, and exit. | `False` |
-| `--doctor` | Run diagnostic checklist (config, hardware, runtime, server, vision probe). | `False` |
+| `--doctor` | Run 6-stage diagnostic checklist (config, hardware, runtime, server, vision probe, layout engine). | `False` |
+| `--layout-mode` | Layout pipeline mode: `auto`, `two_stage`, or `single_stage`. | `None` (uses `OCR_LAYOUT_MODE`, default `auto`) |
+| `--download-layout` | Download and verify the `PP-DocLayoutV3` ONNX layout model and exit. | `False` |
 | `--backend` | Inference backend: `llama-cpp`, `ollama`, or `vllm`. | `llama-cpp` |
 | `--endpoint` | OpenAI-compatible API base URL. | `http://localhost:8080/v1` |
 | `--allow-remote` | Explicitly permit non-loopback endpoints (see Security). | `False` |
@@ -137,7 +141,7 @@ AksaraSight provides a lightweight local REST API and Server-Sent Events (SSE) s
 
 ### Diagnostics & Server Supervision
 - `GET /health`: Health check returning server status, backend mode, and endpoint diagnostics.
-- `GET /api/doctor`: Returns 5-stage system diagnostics (configuration, hardware, runtime, server reachability, multimodal probe).
+- `GET /api/doctor`: Returns 6-stage system diagnostics (configuration, hardware, runtime, server reachability, multimodal probe, layout engine).
 - `POST /api/doctor`: Triggers a fresh live system diagnostic re-probe.
 - `GET /api/server/status`: Current managed server lifecycle state (`offline`, `starting`, `ready`, `error`).
 - `POST /api/server/start`: Launches the managed local `llama-server` process with hardware-optimized arguments.
@@ -186,14 +190,14 @@ Fallback Response (CPU-only, unsupported GPU, or NVML missing):
 
 ### Settings & Configuration
 - `GET /api/settings`: Returns the active configuration dictionary (with sensitive paths sanitized).
-- `PATCH /api/settings`: Updates mutable runtime parameters (`backend`, `local_endpoint`, `allow_remote`, `runtime_mode`, `managed_backend_override`, `llama_server_path`, `dpi`, `max_image_dimension`, `max_tokens`, `timeout`, `max_retries`, `auto_start_server`, `model_repo`).
+- `PATCH /api/settings`: Updates mutable runtime parameters (`backend`, `local_endpoint`, `allow_remote`, `runtime_mode`, `managed_backend_override`, `llama_server_path`, `dpi`, `max_image_dimension`, `max_tokens`, `timeout`, `max_retries`, `auto_start_server`, `model_repo`, `layout_mode`).
 - `POST /api/dialog/file`: Triggers a native OS file dialog (WinForms on Windows, `zenity`/`kdialog` on Linux, `osascript` on macOS) to select a `llama-server` executable.
 
 ### Document Pipeline & Extraction
 - `GET /api/documents`: Lists all uploaded documents in the session queue.
 - `POST /api/documents`: Multipart upload for documents (`.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.tif`, `.bmp`, `.webp`).
 - `GET /api/documents/{job_id}/pages/{page}/preview`: Renders and returns a PNG page image preview.
-- `POST /api/documents/{job_id}/extract`: Enqueues document extraction with optional JSON payload `{"prompt_mode": "text"|"table"|"formula", "dpi": int}` (`dpi` accepts `50–600`; UI presets offer `100`, `150`, and `200`).
+- `POST /api/documents/{job_id}/extract`: Enqueues document extraction with optional JSON payload `{"prompt_mode": "text"|"table"|"formula", "dpi": int, "layout_mode": "auto"|"two_stage"|"single_stage"}` (`dpi` accepts `50–600`; UI presets offer `100`, `150`, and `200`).
 - `POST /api/documents/{job_id}/cancel`: Requests cooperative cancellation of an active extraction job (supports optional `?delete_file=true` to delete uploaded file on cancellation).
 - `DELETE /api/documents/{job_id}`: Removes a document from the queue and cleans up cached artifacts.
 
@@ -204,9 +208,10 @@ Fallback Response (CPU-only, unsupported GPU, or NVML missing):
 - `DELETE /api/output/{filename}`: Deletes an exported artifact from the output directory.
 
 ### Model & Runtime Management
-- `GET /api/model/status`: Returns downloaded status and integrity of PaddleOCR-VL-1.6 model weights.
+- `GET /api/model/status`: Returns downloaded status and integrity of PaddleOCR-VL-1.6 model weights, plus a nested `layout_model` object (`repo`, `revision`, `downloaded`, `path`, `total_bytes`, `is_downloading`, `bytes_downloaded`, `percent`, `active_file`, `error`).
 - `POST /api/model/download`: Initiates background download of model weights with SHA-256 verification.
 - `POST /api/model/download/cancel`: Cancels an active model download while retaining partial files for resumable download.
+- `POST /api/layout-model/download`: Initiates background download of the `PP-DocLayoutV3` ONNX layout model (`PaddlePaddle/PP-DocLayoutV3_onnx`, `inference.onnx`, `130,502,049` B) with SHA-256 verification (returns HTTP 202, or HTTP 409 Conflict if already downloading).
 - `GET /api/runtime/status`: Returns detection and installation status of managed `llama-server` binaries.
 - `POST /api/runtime/download`: Initiates background download and staging of managed llama.cpp runtime archives.
 - `POST /api/runtime/download/cancel`: Returns notice that managed runtime download runs to completion/error and does not support mid-flight cancellation.
@@ -218,11 +223,12 @@ The frontend and external scripts subscribe to real-time events over `GET /api/e
 | --- | --- | --- |
 | `queued` | `{"job_id": str}` | Emitted when a document enters the extraction queue. |
 | `started` | `{"job_id": str, "filename": str, "pages": int, "run_id": str}` | Emitted when OCR begins for a document. |
-| `page_progress` | `{"job_id": str, "page_number": int, "total_pages": int, "text": str, "latency": float, "tokens": int, "truncated": bool}` | Emitted as each page finishes rasterization or OCR. |
-| `completed` | `{"job_id": str, "pages": int, "total_pages": int, "status": "success" or "partial", "truncated": bool, "truncated_pages": List[int], "status_note": Optional[str]}` | Emitted when full document finishes processing (`status_note` is `None` on full success or describes truncated pages on `"partial"`). |
+| `page_progress` | `{"job_id": str, "page_number": int, "total_pages": int, "text": str, "latency": float, "tokens": int, "truncated": bool, "status": str, "error": Optional[str]}` | Emitted as each page finishes rasterization or OCR (`status` reports outcomes such as `"SUCCESS"`, `"PARTIAL"` for non-truncation partial region failures, or `"FAILED"`). |
+| `completed` | `{"job_id": str, "pages": int, "total_pages": int, "status": "success" or "partial", "truncated": bool, "truncated_pages": List[int], "status_note": Optional[str]}` | Emitted when full document finishes processing (`status_note` is `None` on full success or describes truncated/partial pages on `"partial"`). |
 | `failed` | `{"job_id": str, "error": str}` | Emitted on unrecoverable processing or server disconnection errors. |
 | `cancelled` | `{"job_id": str}` | Emitted when a job is cooperatively halted. |
 | `model_download_progress` | `{"downloaded": int, "total": int, "bytes_downloaded": int, "total_bytes": int, "percent": float, "speed": float, "is_downloading": bool, "active_file": Optional[str], "error": Optional[str]}` (Note: `"speed"` defaults to `0.0` as `ModelDownloader.get_status()` omits transfer rate; terminal events add `"status"` as `"completed"`, `"cancelled"`, or `"error"`.) | Emitted during GGUF model file retrieval. |
+| `layout_model_download_progress` | `{"bytes_downloaded": int, "total_bytes": int, "percent": float, "active_file": Optional[str], "is_downloading": bool, "error": Optional[str]}` (Terminal events add `"status"` as `"completed"`, `"cancelled"`, or `"error"` plus `"downloaded": bool`, and `"completed"` also adds `"repo": str`, `"revision": str`, `"path": Optional[str]`.) | Emitted during `PP-DocLayoutV3` ONNX layout model download. |
 | `runtime_download_progress`| `{"installed": bool, "is_downloading": bool, "tag": str, "backend": str, "executable_path": Optional[str], "expected_path": str, "message": str, "bytes_downloaded": int, "total_bytes": int, "percent": float, "part": Optional[int], "total_parts": Optional[int], "error": Optional[str]}` | Emitted during llama.cpp archive download/extraction. |
 | `: ping` (comment) | None (raw comment `: ping\n\n`) | Keep-alive heartbeat comment emitted every 15 seconds. |
 
@@ -248,11 +254,12 @@ Settings are loaded from environment variables or a `.env` file via `config/sett
 | `OCR_MAX_PAGES` | None | Global page cap per document (`None` = all pages). |
 | `OCR_MAX_IMAGE_DIMENSION` | `2048` | Longest-edge dimension cap (512–8192 px) to protect VRAM. |
 | `OCR_MAX_TOKENS` | `4096` | Maximum completion tokens allocated per OCR page (128–16384). |
+| `OCR_LAYOUT_MODE` | `auto` | Layout pipeline mode: `auto` (two-stage when `PP-DocLayoutV3` is available, else single-stage), `two_stage`, or `single_stage`. |
 | `OCR_OUTPUT_DIR` | None | Default directory for exported OCR artifacts (.md, .json, .docx). |
 | `AKSARA_ENV_FILE` | None | Optional custom path to load environment variables from. |
 | `HF_HOME` | None | Hugging Face cache root to discover existing local model weights. |
 
-> **Per-Job Extraction Overrides**: While `OCR_DPI` sets the global default, individual document extraction requests (`POST /api/documents/{job_id}/extract`) accept dynamic `dpi` (`50–600`; UI presets offer `100`, `150`, and `200`) and `prompt_mode` (`text`, `table`, or `formula`) overrides.
+> **Per-Job Extraction Overrides**: While `OCR_DPI` and `OCR_LAYOUT_MODE` set global defaults, individual document extraction requests (`POST /api/documents/{job_id}/extract`) accept dynamic `dpi` (`50–600`; UI presets offer `100`, `150`, and `200`), `prompt_mode` (`text`, `table`, or `formula`), and `layout_mode` (`auto`, `two_stage`, or `single_stage`) overrides.
 
 A documented template is provided in [`.env.example`](.env.example).
 
@@ -295,7 +302,7 @@ llama-server -m path/to/PaddleOCR-VL-1.6-GGUF.gguf --mmproj path/to/PaddleOCR-VL
 
 - **Markdown (`.md`)**: Raw transcription retaining headings, Markdown pipe tables, list hierarchies, and LaTeX inline equations.
 - **Word Document (`.docx`)**: Generated via `core/docx_export.py` using OOXML styling. Tables include repeating header rows (`w:tblHeader`) and row-split prevention (`w:cantSplit`). Document styles map headings to native Word levels (`Heading 1–3`), and page breaks are inserted strictly between non-empty scanned pages.
-- **Structured JSON (`.json`)**: Contains complete processing metadata matching `OCRResult.to_dict()`:
+- **Structured JSON (`.json`)**: Contains complete processing metadata matching `OCRResult.to_dict()`. When `auto` mode falls back to single-stage OCR, the root object includes optional `"layout_fallback_reason": str`:
   ```json
   {
     "file_path": "sample.pdf",
@@ -318,6 +325,34 @@ llama-server -m path/to/PaddleOCR-VL-1.6-GGUF.gguf --mmproj path/to/PaddleOCR-VL
     ]
   }
   ```
+  In two-stage layout mode, each page's `raw_json` object records layout telemetry and per-region OCR results:
+  ```json
+  {
+    "usage": {"prompt_tokens": 512, "completion_tokens": 128, "total_tokens": 640},
+    "pipeline_mode": "two_stage",
+    "layout_model": "PP-DocLayoutV3",
+    "layout_latency": 0.14,
+    "regions_detected": 3,
+    "layout_fallback_reason": null,
+    "regions": [
+      {
+        "index": 0,
+        "label": "text",
+        "category": "text",
+        "bbox": [48, 72, 910, 210],
+        "confidence": 0.94,
+        "reading_order": 0,
+        "prompt": "OCR:",
+        "status": "SUCCESS",
+        "latency": 0.85,
+        "truncated": false,
+        "error": null
+      }
+    ],
+    "regions_truncated": 0
+  }
+  ```
+  (`regions_truncated` is included only when greater than `0`.)
 
 ---
 
@@ -376,7 +411,7 @@ CI lints Python with Ruff (`ruff check .`; no Python static type checker is conf
 
 ### Build Verification Scripts
 For standalone binary distributions created with `scripts/build_portable.py` (supporting both Windows and Linux, with optional `AKSARASIGHT_DIST_DIR` or CLI path override):
-- `python scripts/verify_frozen_build.py`: Validates CLI version output, offline hardware detection, input error handling, Web UI desktop server startup and HTTP endpoints, and file logging (`%LOCALAPPDATA%\AksaraSight\logs\app.log` on Windows; `$XDG_STATE_HOME/aksarasight/logs/app.log` on Linux).
+- `python scripts/verify_frozen_build.py`: Runs 6 checks validating CLI version output, offline hardware detection, input error handling, Web UI desktop server startup and HTTP endpoints, file logging (`%LOCALAPPDATA%\AksaraSight\logs\app.log` on Windows; `$XDG_STATE_HOME/aksarasight/logs/app.log` on Linux), and CLI `--doctor` Layout Engine runtime initialization (`test_cli_layout_engine_runtime`). `build_portable.spec` declares `core.layout` in `all_hiddenimports`, and `scripts/build_portable.py` verifies that `_internal/onnxruntime/capi/` (`onnxruntime_providers_shared*` and `onnxruntime_pybind11_state*`) is bundled in the frozen distribution.
 - `python scripts/verify_frozen_docx.py`: Asserts OOXML table structure, `_internal` asset bundling, and performs a 100% AST parity diff between source and frozen DOCX exports.
 
 ### Compiling Standalone Portable Distribution
@@ -389,6 +424,6 @@ cd frontend && npm ci && npm run build && cd ..
 pip install -r requirements-build.txt
 python scripts/build_portable.py
 ```
-This produces `dist/AksaraSight-v<version>-windows-x64.zip` (`AksaraSight.exe`, `AksaraSight-CLI.exe`, `_internal/`) on Windows, or `dist/AksaraSight-v<version>-linux-x64.tar.gz` (`AksaraSight`, `AksaraSight-CLI`, `_internal/`) on Linux.
+This produces `dist/AksaraSight-v<version>-windows-x64.zip` (`AksaraSight.exe`, `AksaraSight-CLI.exe`, `_internal/`) on Windows, or `dist/AksaraSight-v<version>-linux-x64.tar.gz` (`AksaraSight`, `AksaraSight-CLI`, `_internal/`) on Linux. Runtime requirements: Windows requires Microsoft Visual C++ v14 Redistributable (2015–2022 / VS 2017–2026) x64 (`VCRUNTIME140.dll`, `VCRUNTIME140_1.dll`, `MSVCP140.dll`) for `onnxruntime`; Linux requires `glibc >= 2.28` (`manylinux_2_28`, such as Ubuntu 20.04+ or RHEL 8+).
 
 In CI, tagged releases (`v*`) run `.github/workflows/release.yml` across decoupled jobs: `build-frontend` compiles `web/static/`, `build-windows` and `build-linux` (built inside `quay.io/pypa/manylinux_2_28_x86_64` with Python 3.12 via `uv`) each package and run `verify_frozen_build.py` and `verify_frozen_docx.py`, and `publish` generates `SHA256SUMS.txt` and creates or updates a draft GitHub Release with an integrity verification table.

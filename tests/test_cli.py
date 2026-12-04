@@ -672,7 +672,8 @@ def test_cli_doctor_all_pass(
     assert "[PASS] Endpoint Health:     READY (http://localhost:8080/health)" in captured.out
     assert "5. Multimodal Vision Probe" in captured.out
     assert "[PASS] 1x1 Image Test:      VERIFIED (Vision projector active, inference operational)" in captured.out
-    assert "STATUS: HEALTHY - All checks passed (5/5)." in captured.out
+    assert "6. Layout Engine" in captured.out
+    assert "STATUS: HEALTHY - All checks passed (6/6)." in captured.out
 
 
 @patch("cli.main.OCREngine", autospec=True)
@@ -886,9 +887,12 @@ def test_cli_doctor_golden_output_match(
     mock_engine.verify_backend.return_value = None
     mock_engine_cls.return_value = mock_engine
 
-    exit_code = main(["--doctor"])
+    with patch("core.model_manager.get_local_layout_model_path", return_value=None):
+        exit_code = main(["--doctor"])
     assert exit_code == 0
     captured = capsys.readouterr()
+
+    import onnxruntime as ort
 
     expected_lines = [
         "==================================================",
@@ -915,8 +919,11 @@ def test_cli_doctor_golden_output_match(
         "",
         "5. Multimodal Vision Probe",
         "   [PASS] 1x1 Image Test:      VERIFIED (Vision projector active, inference operational)",
+        "",
+        "6. Layout Engine",
+        f"   [WARN] Layout Engine:       MODEL NOT CACHED (onnxruntime {ort.__version__} (CPUExecutionProvider); auto fallback to single-stage)",
         "==================================================",
-        "STATUS: HEALTHY - All checks passed (5/5). Ready for OCR processing.",
+        "STATUS: HEALTHY - All checks passed (6/6). Ready for OCR processing.",
         "",
     ]
     assert captured.out == "\n".join(expected_lines)
@@ -951,10 +958,13 @@ def test_cli_doctor_golden_output_server_offline(
     mock_get_path.return_value = exe_path
     mock_probe.return_value = (ServerStatus.OFFLINE, "Connection refused (server not running)")
 
-    exit_code = main(["--doctor"])
+    with patch("core.model_manager.get_local_layout_model_path", return_value=None):
+        exit_code = main(["--doctor"])
     assert exit_code == 1
     mock_engine_cls.assert_not_called()
     captured = capsys.readouterr()
+
+    import onnxruntime as ort
 
     expected_lines = [
         "==================================================",
@@ -981,6 +991,9 @@ def test_cli_doctor_golden_output_server_offline(
         "",
         "5. Multimodal Vision Probe",
         "   [SKIP] 1x1 Image Test:      SKIPPED (Server is not ready)",
+        "",
+        "6. Layout Engine",
+        f"   [WARN] Layout Engine:       MODEL NOT CACHED (onnxruntime {ort.__version__} (CPUExecutionProvider); auto fallback to single-stage)",
         "==================================================",
         "STATUS: UNHEALTHY - 1 check failed.",
         "Remediation:",
@@ -1482,3 +1495,42 @@ def test_cli_main_ensures_engine_closed(tmp_path: Path, mock_success_result: OCR
         exit_code = main([str(test_file), "-q"])
         assert exit_code == 0
         mock_inst.close.assert_called_once()
+
+
+@patch("cli.main.OCREngine", autospec=True)
+def test_cli_layout_mode_forwarded_to_job_config(
+    mock_engine_cls: MagicMock,
+    dummy_png: Path,
+    mock_success_result: OCRResult,
+) -> None:
+    """Verify --layout-mode passes layout_mode to JobConfig and rejects invalid choices."""
+    mock_engine = mock_engine_cls.return_value
+    mock_engine.process_document.return_value = mock_success_result
+
+    exit_code = main([str(dummy_png), "--layout-mode", "two_stage", "-q"])
+    assert exit_code == 0
+    cfg = mock_engine.process_document.call_args.kwargs["config"]
+    assert cfg.layout_mode == "two_stage"
+
+    with pytest.raises(SystemExit) as exc:
+        main([str(dummy_png), "--layout-mode", "bad_mode"])
+    assert exc.value.code == 2
+
+
+def test_cli_download_layout_invokes_downloader(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify --download-layout invokes get_layout_model_downloader().download() without needing input."""
+    fake_dl = MagicMock()
+    fake_dl.dest_dir = tmp_path
+    fake_dl.download.return_value = True
+
+    with patch("cli.main.get_layout_model_downloader", return_value=fake_dl):
+        exit_code = main(["--download-layout"])
+
+    assert exit_code == 0
+    fake_dl.download.assert_called_once()
+    captured = capsys.readouterr()
+    assert str(tmp_path) in captured.out
+

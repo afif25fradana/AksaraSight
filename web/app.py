@@ -43,13 +43,19 @@ from core.hardware import (
     start_hardware_prewarm,
 )
 from core.model_manager import (
+    LayoutModelCorruptError,
+    PINNED_LAYOUT_MODEL,
+    PINNED_LAYOUT_REPO,
+    PINNED_LAYOUT_REVISION,
     PINNED_MODEL_REPO,
     PINNED_MODEL_REVISION,
     TOTAL_MODEL_BYTES,
+    get_layout_model_downloader,
+    get_local_layout_model_path,
     get_local_model_paths,
     get_model_downloader,
 )
-from core.models import OutputFormat, PROMPT_PRESETS
+from core.models import OutputFormat, PROMPT_PRESETS, VALID_LAYOUT_MODES
 from core.pipeline import EncryptedDocumentError, FilePreflightError, OversizedImageError, get_page_count, rasterize_page
 from core.runtime_manager import (
     _get_exe_name,
@@ -251,6 +257,7 @@ MUTABLE_SETTINGS = {
     "local_endpoint",
     "allow_remote",
     "model_repo",
+    "layout_mode",
 }
 
 
@@ -270,6 +277,7 @@ def get_safe_settings_dict(settings: Settings) -> Dict[str, Any]:
         "max_retries": settings.max_retries,
         "auto_start_server": settings.auto_start_server,
         "model_repo": settings.model_repo,
+        "layout_mode": settings.layout_mode,
     }
 
 
@@ -367,6 +375,7 @@ def _launch_os_shell(target: Path) -> Tuple[bool, Path]:
 class ExtractRequest(BaseModel):
     prompt_mode: Optional[str] = "text"
     dpi: Optional[int] = None
+    layout_mode: Optional[str] = None
 
 
 class OutputOpenRequest(BaseModel):
@@ -416,6 +425,7 @@ def create_app(
     model_downloader: Optional[Any] = None,
     max_queue_size: Optional[int] = None,
     output_dir: Optional[Union[str, Path]] = None,
+    layout_model_downloader: Optional[Any] = None,
 ) -> FastAPI:
     env_path = env_path or os.environ.get("AKSARA_ENV_FILE")
     app_settings = settings or Settings.from_env(env_path=env_path)
@@ -425,6 +435,7 @@ def create_app(
     )
     app_server_manager = server_manager or ServerManager(settings=app_settings)
     app_model_downloader = model_downloader or get_model_downloader()
+    app_layout_downloader = layout_model_downloader or get_layout_model_downloader()
     if hasattr(app_server_manager, "on_lifecycle_change") and hasattr(app_engine, "invalidate_backend_verification"):
         app_server_manager.on_lifecycle_change = app_engine.invalidate_backend_verification
 
@@ -573,6 +584,7 @@ def create_app(
     app.state.orchestrator = app_orchestrator
     app.state.server_manager = app_server_manager
     app.state.model_downloader = app_model_downloader
+    app.state.layout_model_downloader = app_layout_downloader
     app.state.server_managed = False
     app.state.upload_dir = target_upload_dir
     app.state.max_upload_size = max_upload_size
@@ -581,6 +593,7 @@ def create_app(
     app.state.instance_lock = None
     app.state.last_doctor_report = None
     app.state.last_model_download_status = None
+    app.state.last_layout_model_download_status = None
     app.state.is_runtime_downloading = False
     app.state.last_runtime_download_status = None
     app.state._runtime_download_lock = threading.Lock()
@@ -893,6 +906,13 @@ def create_app(
                 if not isinstance(val, bool):
                     raise HTTPException(status_code=400, detail=f"Invalid value for setting '{key}'.")
                 updates[key] = bool(val)
+            elif key == "layout_mode":
+                if not isinstance(val, str) or not val.strip():
+                    raise HTTPException(status_code=400, detail=f"Invalid value for setting '{key}'.")
+                clean_lm = val.strip().lower()
+                if clean_lm not in VALID_LAYOUT_MODES:
+                    raise HTTPException(status_code=400, detail=f"Invalid value for setting '{key}'.")
+                updates[key] = clean_lm
 
         current_settings = getattr(app.state, "settings", app_settings)
         try:
@@ -1103,9 +1123,18 @@ def create_app(
             )
 
         dpi = payload.dpi if payload else None
+        layout_mode: Optional[str] = None
+        if payload and payload.layout_mode is not None:
+            clean_lm = payload.layout_mode.strip().lower()
+            if clean_lm not in VALID_LAYOUT_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid layout_mode: '{payload.layout_mode}'. Valid modes: {list(VALID_LAYOUT_MODES)}",
+                )
+            layout_mode = clean_lm
 
         try:
-            app_orchestrator.enqueue(job_id, prompt_mode=mode, dpi=dpi)
+            app_orchestrator.enqueue(job_id, prompt_mode=mode, dpi=dpi, layout_mode=layout_mode)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Document job not found") from exc
         except RuntimeError as e:
@@ -1405,6 +1434,17 @@ def create_app(
         downloader = getattr(app.state, "model_downloader", None) or get_model_downloader()
         local_paths = await asyncio.to_thread(get_local_model_paths)
         status_info = downloader.get_status() if hasattr(downloader, "get_status") else {}
+
+        layout_downloader = getattr(app.state, "layout_model_downloader", None) or get_layout_model_downloader()
+        layout_err: Optional[str] = None
+        layout_path: Optional[Path] = None
+        try:
+            layout_path = await asyncio.to_thread(get_local_layout_model_path, verify_hash=False)
+        except LayoutModelCorruptError as exc:
+            layout_err = str(exc)
+        layout_status = layout_downloader.get_status() if hasattr(layout_downloader, "get_status") else {}
+        layout_total = int(PINNED_LAYOUT_MODEL["size_bytes"])
+
         return {
             "repo": PINNED_MODEL_REPO,
             "revision": PINNED_MODEL_REVISION,
@@ -1417,7 +1457,108 @@ def create_app(
             "percent": status_info.get("percent", 0.0),
             "active_file": status_info.get("active_file") or status_info.get("current_file"),
             "error": status_info.get("error_message"),
+            "layout_model": {
+                "repo": PINNED_LAYOUT_REPO,
+                "revision": PINNED_LAYOUT_REVISION,
+                "downloaded": layout_path is not None,
+                "path": str(layout_path) if layout_path else None,
+                "total_bytes": layout_total,
+                "is_downloading": layout_status.get("is_downloading", False),
+                "bytes_downloaded": layout_status.get("bytes_downloaded", 0),
+                "percent": layout_status.get("percent", 0.0),
+                "active_file": layout_status.get("active_file") or layout_status.get("current_file"),
+                "error": layout_err or layout_status.get("error_message"),
+            },
         }
+
+    @app.post("/api/layout-model/download", status_code=status.HTTP_202_ACCEPTED)
+    async def post_layout_model_download(request: Request) -> Dict[str, Any]:
+        """Initiate background download of the pinned PP-DocLayoutV3 ONNX model."""
+        await _reject_client_download_inputs(request)
+
+        layout_downloader = getattr(app.state, "layout_model_downloader", None) or get_layout_model_downloader()
+        if getattr(layout_downloader, "is_downloading", False):
+            raise HTTPException(
+                status_code=409,
+                detail="Layout model download is already in progress",
+            )
+
+        layout_total = int(PINNED_LAYOUT_MODEL["size_bytes"])
+
+        def on_layout_progress(s: Dict[str, Any]) -> None:
+            if not isinstance(s, dict):
+                return
+            payload = {
+                "bytes_downloaded": s.get("bytes_downloaded", 0),
+                "total_bytes": s.get("total_bytes", layout_total),
+                "percent": s.get("percent", 0.0),
+                "active_file": s.get("active_file") or s.get("current_file", ""),
+                "is_downloading": s.get("is_downloading", False),
+                "error": s.get("error_message") or s.get("error"),
+            }
+            app.state.last_layout_model_download_status = payload
+            app_orchestrator.broadcast("layout_model_download_progress", payload)
+
+        layout_downloader.progress_callback = on_layout_progress
+
+        def _bg_layout_download() -> None:
+            try:
+                success = layout_downloader.download()
+                if success:
+                    lp = None
+                    try:
+                        lp = get_local_layout_model_path(verify_hash=False)
+                    except LayoutModelCorruptError:
+                        pass
+                    done_payload = {
+                        "status": "completed",
+                        "repo": PINNED_LAYOUT_REPO,
+                        "revision": PINNED_LAYOUT_REVISION,
+                        "downloaded": lp is not None,
+                        "path": str(lp) if lp else None,
+                        "total_bytes": layout_total,
+                        "is_downloading": False,
+                        "bytes_downloaded": layout_total,
+                        "percent": 100.0,
+                        "active_file": None,
+                        "error": None,
+                    }
+                    app.state.last_layout_model_download_status = done_payload
+                    app_orchestrator.broadcast("layout_model_download_progress", done_payload)
+                else:
+                    cancel_payload = {
+                        "status": "cancelled",
+                        "downloaded": False,
+                        "is_downloading": False,
+                        "bytes_downloaded": getattr(layout_downloader, "bytes_downloaded", 0),
+                        "total_bytes": layout_total,
+                        "error": "Download cancelled",
+                    }
+                    app.state.last_layout_model_download_status = cancel_payload
+                    app_orchestrator.broadcast("layout_model_download_progress", cancel_payload)
+            except Exception as exc:
+                logger.exception("Background layout model download failed: %s", exc)
+                err_payload = {
+                    "status": "error",
+                    "downloaded": False,
+                    "is_downloading": False,
+                    "bytes_downloaded": 0,
+                    "total_bytes": layout_total,
+                    "percent": 0.0,
+                    "error": str(exc),
+                }
+                app.state.last_layout_model_download_status = err_payload
+                app_orchestrator.broadcast("layout_model_download_progress", err_payload)
+
+        if hasattr(layout_downloader, "is_downloading"):
+            layout_downloader.is_downloading = True
+        thread = threading.Thread(
+            target=_bg_layout_download,
+            daemon=True,
+            name="AksaraSight-LayoutModelDownloadWorker",
+        )
+        thread.start()
+        return {"started": True, "message": "Layout model download initiated"}
 
     @app.post("/api/model/download", status_code=status.HTTP_202_ACCEPTED)
     async def post_model_download(request: Request) -> Dict[str, Any]:

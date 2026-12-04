@@ -18,6 +18,8 @@ from core.hardware import (
     _probe_wsl,
     detect_hardware as default_detect_hardware,
 )
+from core.model_manager import LayoutModelCorruptError
+import core.model_manager as _model_manager
 from core.runtime_manager import (
     _get_exe_name,
     get_installed_runtime_path as default_get_installed_runtime_path,
@@ -602,9 +604,144 @@ def run_diagnostics(
             if hasattr(engine, "close"):
                 engine.close()
 
+    # 6. Layout Engine
+    lines.append("\n6. Layout Engine")
+    if not config_ok or effective_settings is None:
+        lines.append("   [SKIP] Layout Engine:       SKIPPED (Configuration error)")
+        checks.append(
+            DiagnosticCheck(
+                name="Layout Engine",
+                status=DiagnosticStatus.SKIP,
+                message="SKIPPED (Configuration error)",
+                category="Layout",
+                title="Layout Engine",
+            )
+        )
+    elif effective_settings.layout_mode == "single_stage":
+        lines.append("   [INFO] Layout Engine:       DISABLED (layout_mode=single_stage)")
+        checks.append(
+            DiagnosticCheck(
+                name="Layout Engine",
+                status=DiagnosticStatus.INFO,
+                message="DISABLED (layout_mode=single_stage)",
+                details="Two-stage layout detection disabled by configuration",
+                category="Layout",
+                title="Layout Engine",
+            )
+        )
+    else:
+        ort_ok = False
+        ort_detail = ""
+        try:
+            import onnxruntime as ort
+
+            providers = list(getattr(ort, "get_available_providers", lambda: [])())
+            if "CPUExecutionProvider" in providers:
+                ort_ok = True
+                ort_detail = f"onnxruntime {getattr(ort, '__version__', 'unknown')} (CPUExecutionProvider)"
+            else:
+                ort_detail = f"CPUExecutionProvider unavailable (providers: {providers})"
+        except (ImportError, OSError) as exc:
+            ort_detail = f"onnxruntime unavailable: {exc}"
+
+        strict_layout = effective_settings.layout_mode == "two_stage"
+        if not ort_ok:
+            if strict_layout:
+                lines.append(f"   [FAIL] Layout Engine:       {ort_detail}")
+                failed_checks += 1
+                remediation_msg = "Install onnxruntime>=1.24.4 with CPUExecutionProvider support or set OCR_LAYOUT_MODE=single_stage."
+                remediations.append(remediation_msg)
+                checks.append(
+                    DiagnosticCheck(
+                        name="Layout Engine",
+                        status=DiagnosticStatus.FAIL,
+                        message=ort_detail,
+                        details=ort_detail,
+                        category="Layout",
+                        title="Layout Engine",
+                        remediation=remediation_msg,
+                    )
+                )
+            else:
+                lines.append(f"   [WARN] Layout Engine:       {ort_detail} (auto fallback to single-stage)")
+                checks.append(
+                    DiagnosticCheck(
+                        name="Layout Engine",
+                        status=DiagnosticStatus.WARN,
+                        message=f"{ort_detail} (auto fallback to single-stage)",
+                        details=ort_detail,
+                        category="Layout",
+                        title="Layout Engine",
+                        remediation="Install onnxruntime>=1.24.4 to enable two-stage layout detection.",
+                    )
+                )
+        else:
+            try:
+                layout_path = _model_manager.get_local_layout_model_path(verify_hash=True)
+            except LayoutModelCorruptError as exc:
+                lines.append(f"   [FAIL] Layout Engine:       CORRUPT ({exc})")
+                failed_checks += 1
+                remediation_msg = "Re-download the PP-DocLayoutV3 ONNX layout model (corrupt or tampered file detected)."
+                remediations.append(remediation_msg)
+                checks.append(
+                    DiagnosticCheck(
+                        name="Layout Engine",
+                        status=DiagnosticStatus.FAIL,
+                        message=f"CORRUPT ({exc})",
+                        details=str(exc),
+                        category="Layout",
+                        title="Layout Engine",
+                        remediation=remediation_msg,
+                    )
+                )
+            else:
+                if layout_path is None:
+                    if strict_layout:
+                        lines.append(f"   [FAIL] Layout Engine:       MODEL NOT CACHED ({ort_detail})")
+                        failed_checks += 1
+                        remediation_msg = "Download the PP-DocLayoutV3 layout model or switch OCR_LAYOUT_MODE to 'auto' or 'single_stage'."
+                        remediations.append(remediation_msg)
+                        checks.append(
+                            DiagnosticCheck(
+                                name="Layout Engine",
+                                status=DiagnosticStatus.FAIL,
+                                message=f"MODEL NOT CACHED ({ort_detail})",
+                                details=ort_detail,
+                                category="Layout",
+                                title="Layout Engine",
+                                remediation=remediation_msg,
+                            )
+                        )
+                    else:
+                        lines.append(f"   [WARN] Layout Engine:       MODEL NOT CACHED ({ort_detail}; auto fallback to single-stage)")
+                        checks.append(
+                            DiagnosticCheck(
+                                name="Layout Engine",
+                                status=DiagnosticStatus.WARN,
+                                message=f"MODEL NOT CACHED ({ort_detail}; auto fallback to single-stage)",
+                                details=ort_detail,
+                                category="Layout",
+                                title="Layout Engine",
+                                remediation="Download the PP-DocLayoutV3 layout model for two-stage layout detection.",
+                            )
+                        )
+                else:
+                    lines.append(f"   [PASS] Layout Engine:       READY ({ort_detail}, {layout_path.name})")
+                    lines.append(f"          Model:               {layout_path}")
+                    checks.append(
+                        DiagnosticCheck(
+                            name="Layout Engine",
+                            status=DiagnosticStatus.PASS,
+                            message=f"READY ({ort_detail}, {layout_path.name})",
+                            details=str(layout_path),
+                            category="Layout",
+                            title="Layout Engine",
+                        )
+                    )
+
     # Final Result & Summary
     lines.append("==================================================")
-    total_checks = 5
+    total_checks = 6
     if failed_checks == 0:
         lines.append(
             f"STATUS: HEALTHY - All checks passed ({total_checks}/{total_checks}). Ready for OCR processing."

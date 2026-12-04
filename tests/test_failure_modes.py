@@ -533,3 +533,58 @@ def test_failure_isolation_save_artifacts_raises(
     assert "Injected disk write failure" in captured.err
     # Doc 2 still processed and its progress line emitted
     assert "02_write_ok.png" in captured.out
+
+
+def test_failure_isolation_two_stage_layout_unavailable_and_region_offline(tmp_path: Path) -> None:
+    """Verify LayoutUnavailableError fails loud in two_stage, falls back in auto, and ServerOfflineError aborts mid-regions."""
+    from PIL import Image, ImageDraw
+    from core.layout import LayoutBox, LayoutUnavailableError
+
+    img_path = tmp_path / "sample.png"
+    img = Image.new("RGB", (200, 200), "white")
+    ImageDraw.Draw(img).rectangle([20, 20, 180, 80], fill="black")
+    img.save(img_path, format="PNG")
+
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    client = MagicMock(spec=VisionClient)
+    client.complete.return_value = ("Single fallback", {"usage": {"total_tokens": 5}}, 0.1, False)
+
+    broken_detector = MagicMock()
+    broken_detector._ensure_session.side_effect = LayoutUnavailableError("CPUExecutionProvider missing")
+
+    engine = OCREngine(settings=Settings(layout_mode="two_stage"), client=client)
+    engine._layout_detector = broken_detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        res_strict = engine.process_document(img_path)
+        assert res_strict.status == JobStatus.FAILED
+        assert res_strict.aborted is True
+        assert "CPUExecutionProvider missing" in (res_strict.error or "")
+
+        res_auto = engine.process_document(img_path, config=__import__("core.models", fromlist=["JobConfig"]).JobConfig(layout_mode="auto"))
+        assert res_auto.status == JobStatus.SUCCESS
+        assert res_auto.layout_fallback_reason is not None
+
+    # ServerOfflineError mid-regions aborts document immediately
+    good_detector = MagicMock()
+    good_detector.detect.return_value = [
+        LayoutBox(0, "text", "text", (10, 10, 180, 80), 0.9, 0, "OCR:"),
+        LayoutBox(1, "text", "text", (10, 90, 180, 180), 0.9, 1, "OCR:"),
+    ]
+    client2 = MagicMock(spec=VisionClient)
+    client2.complete.side_effect = [
+        ("OK 1", {"usage": {"total_tokens": 3}}, 0.1, False),
+        ServerOfflineError("Backend dropped mid-page"),
+    ]
+    engine2 = OCREngine(settings=Settings(layout_mode="two_stage"), client=client2)
+    engine2._layout_detector = good_detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        res_off = engine2.process_document(img_path)
+
+    assert res_off.status == JobStatus.FAILED
+    assert res_off.aborted is True
+    assert "Backend dropped mid-page" in (res_off.error or "")
+

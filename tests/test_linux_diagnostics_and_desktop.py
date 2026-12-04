@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 from typing import Any, List, Tuple
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import pytest
 
 from config.settings import Settings, _resolve_default_env_path
@@ -459,6 +459,7 @@ def test_linux_frozen_env_path_read_only_fallback_xdg(
 
     resolved = _resolve_default_env_path()
     assert resolved == custom_xdg / "aksarasight" / "settings.env"
+
 
 
 def test_linux_frozen_env_path_read_only_fallback_home_default(
@@ -962,4 +963,65 @@ def test_linux_frozen_env_path_read_only_with_existing_env_file(
 
     resolved = _resolve_default_env_path()
     assert resolved == custom_xdg / "aksarasight" / "settings.env"
+
+
+def test_diagnostics_layout_engine_check_modes(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify 6th diagnostic check (Layout Engine) across auto, two_stage, single_stage, and corrupt states."""
+    from core.model_manager import LayoutModelCorruptError
+
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    common_kwargs = {
+        "hardware_detector": lambda: HardwareProfile(cpu_name="Test CPU", recommended_backend="cpu"),
+        "runtime_checker": lambda **kw: True,
+        "runtime_path_getter": lambda **kw: Path("C:/runtimes/llama-server.exe"),
+        "server_prober": lambda *a, **k: (ServerStatus.READY, "Online"),
+        "engine_factory": lambda **k: MagicMock(),
+    }
+
+    # 1. auto mode + uncached model -> WARN, exit_code == 0
+    with patch("core.model_manager.get_local_layout_model_path", return_value=None):
+        report_warn = run_diagnostics(settings=Settings(layout_mode="auto"), **common_kwargs)
+    layout_checks = [c for c in report_warn.checks if c.name == "Layout Engine"]
+    assert len(layout_checks) == 1
+    assert layout_checks[0].status == DiagnosticStatus.WARN
+    assert report_warn.exit_code == 0
+
+    # 2. two_stage mode + uncached model -> FAIL, exit_code == 1
+    with patch("core.model_manager.get_local_layout_model_path", return_value=None):
+        report_fail = run_diagnostics(settings=Settings(layout_mode="two_stage"), **common_kwargs)
+    layout_checks = [c for c in report_fail.checks if c.name == "Layout Engine"]
+    assert layout_checks[0].status == DiagnosticStatus.FAIL
+    assert report_fail.exit_code == 1
+
+    # 3. auto mode + corrupt model -> FAIL, exit_code == 1
+    with patch("core.model_manager.get_local_layout_model_path", side_effect=LayoutModelCorruptError("SHA-256 mismatch")):
+        report_corrupt = run_diagnostics(settings=Settings(layout_mode="auto"), **common_kwargs)
+    layout_checks = [c for c in report_corrupt.checks if c.name == "Layout Engine"]
+    assert layout_checks[0].status == DiagnosticStatus.FAIL
+    assert report_corrupt.exit_code == 1
+
+    # 4. auto mode + valid cached model -> PASS, 6/6 healthy
+    fake_onnx = tmp_path / "inference.onnx"
+    fake_onnx.write_bytes(b"onnx")
+    with patch("core.model_manager.get_local_layout_model_path", return_value=fake_onnx):
+        report_pass = run_diagnostics(settings=Settings(layout_mode="auto"), **common_kwargs)
+    layout_checks = [c for c in report_pass.checks if c.name == "Layout Engine"]
+    assert layout_checks[0].status == DiagnosticStatus.PASS
+    assert report_pass.exit_code == 0
+    assert "All checks passed (6/6)" in report_pass.format_text()
+
+    # 5. single_stage mode -> INFO, exit_code == 0
+    report_single = run_diagnostics(settings=Settings(layout_mode="single_stage"), **common_kwargs)
+    layout_checks = [c for c in report_single.checks if c.name == "Layout Engine"]
+    assert layout_checks[0].status == DiagnosticStatus.INFO
+    assert report_single.exit_code == 0
+
+    # 6. two_stage mode + missing onnxruntime -> FAIL, exit_code == 1
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)  # type: ignore[arg-type]
+    report_no_ort = run_diagnostics(settings=Settings(layout_mode="two_stage"), **common_kwargs)
+    layout_checks = [c for c in report_no_ort.checks if c.name == "Layout Engine"]
+    assert layout_checks[0].status == DiagnosticStatus.FAIL
+    assert report_no_ort.exit_code == 1
+
 

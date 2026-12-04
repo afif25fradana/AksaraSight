@@ -1,7 +1,7 @@
 """Document ingestion, validation, and rasterization pipeline."""
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import io
 import os
 from pathlib import Path
@@ -70,6 +70,7 @@ class ExtractedPage:
     width: int = 0
     height: int = 0
     error: Optional[str] = None
+    pil_image: Optional[Image.Image] = field(default=None, repr=False, compare=False)
 
     @property
     def is_success(self) -> bool:
@@ -160,6 +161,7 @@ def _downscale_if_needed(image: Image.Image, max_dim: int) -> Image.Image:
 def _process_image(
     source: Union[str, Path],
     max_image_dimension: int = 2048,
+    include_pil: bool = False,
 ) -> Iterator[ExtractedPage]:
     """Validate and extract image frames via Pillow using two-stage validation.
 
@@ -227,6 +229,7 @@ def _process_image(
                         image_b64=b64,
                         width=scaled_frame.width,
                         height=scaled_frame.height,
+                        pil_image=scaled_frame.copy() if include_pil else None,
                     )
                 except PipelineError:
                     raise
@@ -254,6 +257,7 @@ def _process_pdf(
     source: Union[str, Path],
     dpi: int = 100,
     max_image_dimension: int = 2048,
+    include_pil: bool = False,
 ) -> Iterator[ExtractedPage]:
     """Render PDF pages to base64 images via pypdfium2.
 
@@ -327,6 +331,7 @@ def _process_pdf(
                 yield from _process_image(
                     source,
                     max_image_dimension=max_image_dimension,
+                    include_pil=include_pil,
                 )
                 return
             except (UnsupportedFormatError, CorruptDocumentError) as img_err:
@@ -389,6 +394,7 @@ def _process_pdf(
                 image_b64=b64,
                 width=scaled_img.width,
                 height=scaled_img.height,
+                pil_image=scaled_img.copy() if include_pil else None,
             )
     finally:
         with _PDFIUM_LOCK:
@@ -399,6 +405,7 @@ def ingest(
     source: Union[str, Path],
     dpi: int = 100,
     max_image_dimension: int = 2048,
+    include_pil: bool = False,
 ) -> Iterator[ExtractedPage]:
     """Ingest, validate, and rasterize a document into base64 vision API pages.
 
@@ -410,6 +417,7 @@ def ingest(
         source: File path (str | Path).
         dpi: PDF rasterization resolution (default: 100, recommended for PaddleOCR-VL).
         max_image_dimension: Longest edge resolution cap for standalone images (default: 2048).
+        include_pil: When True, attach a detached RGB Pillow Image copy on each page.
 
     Yields:
         ExtractedPage: Validated, RGB base64-encoded page objects.
@@ -428,11 +436,13 @@ def ingest(
             source,
             dpi=dpi,
             max_image_dimension=max_image_dimension,
+            include_pil=include_pil,
         )
     else:
         yield from _process_image(
             source,
             max_image_dimension=max_image_dimension,
+            include_pil=include_pil,
         )
 
 

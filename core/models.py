@@ -13,6 +13,8 @@ PROMPT_PRESETS: Dict[str, str] = {
     "formula": "Formula Recognition:",
 }
 
+VALID_LAYOUT_MODES = ("auto", "two_stage", "single_stage")
+
 
 class JobStatus(str, Enum):
     """Execution status for page extraction and document jobs."""
@@ -57,6 +59,7 @@ class JobConfig:
     max_pages: Optional[int] = None
     dpi: Optional[int] = None
     max_image_dimension: Optional[int] = None
+    layout_mode: Optional[str] = None
 
     def __post_init__(self) -> None:
         """Validate configuration parameters."""
@@ -88,6 +91,18 @@ class JobConfig:
                 raise ValueError(
                     f"max_image_dimension must be an integer between 512 and 8192, got: {self.max_image_dimension}"
                 ) from exc
+
+        if self.layout_mode is not None:
+            if not isinstance(self.layout_mode, str):
+                raise ValueError(
+                    f"Invalid layout_mode: '{self.layout_mode}'. Must be one of: {', '.join(VALID_LAYOUT_MODES)}"
+                )
+            clean_layout_mode = self.layout_mode.strip().lower()
+            if clean_layout_mode not in VALID_LAYOUT_MODES:
+                raise ValueError(
+                    f"Invalid layout_mode: '{self.layout_mode}'. Must be one of: {', '.join(VALID_LAYOUT_MODES)}"
+                )
+            object.__setattr__(self, "layout_mode", clean_layout_mode)
 
     @property
     def effective_prompt(self) -> str:
@@ -166,6 +181,7 @@ class OCRResult:
     error: Optional[str] = None
     aborted: bool = False
     cancelled: bool = False
+    layout_fallback_reason: Optional[str] = None
 
     def resolve_status(self) -> JobStatus:
         """Compute and update aggregate status based on file error, cancellation, and page outcomes.
@@ -222,7 +238,7 @@ class OCRResult:
         Returns:
             Dict[str, Any]: Normalized document result dictionary.
         """
-        return {
+        data: Dict[str, Any] = {
             "file_path": str(self.file_path),
             "status": self.status.value,
             "total_duration": self.total_duration,
@@ -232,6 +248,9 @@ class OCRResult:
             "page_count": len(self.pages),
             "pages": [p.to_dict() for p in self.pages],
         }
+        if self.layout_fallback_reason is not None:
+            data["layout_fallback_reason"] = self.layout_fallback_reason
+        return data
 
     def to_json(self, indent: int = 2) -> str:
         """Serialize structured dictionary to formatted JSON string.

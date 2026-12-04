@@ -2007,3 +2007,113 @@ def test_orchestrator_preserves_success_when_completed_broadcast_raises(tmp_path
         assert j2.status == JobStatus.SUCCESS
     finally:
         orchestrator.stop()
+
+
+def test_extract_endpoint_accepts_and_validates_layout_mode(tmp_path: Path) -> None:
+    """Verify POST /api/documents/{id}/extract forwards valid layout_mode to JobConfig and rejects invalid."""
+    mock_eng = MockEngine()
+    orchestrator = WebOrchestrator(engine=mock_eng)
+    app = create_app(engine=mock_eng, orchestrator=orchestrator, upload_dir=tmp_path)
+    client = AsgiClient(app)
+
+    try:
+        png_bytes = _create_sample_png_bytes(50, 50)
+        body, ct = urllib3.encode_multipart_formdata({"file": ("layout_mode.png", png_bytes, "image/png")})
+        status, _, resp = client.post("/api/documents", headers={"content-type": ct}, body=body)
+        assert status == 200
+        doc_id = json.loads(resp.decode("utf-8"))["id"]
+
+        bad_status, _, _ = client.post(
+            f"/api/documents/{doc_id}/extract",
+            headers={"content-type": "application/json"},
+            body=json.dumps({"layout_mode": "invalid_mode"}).encode("utf-8"),
+        )
+        assert bad_status == 400
+
+        ok_status, _, _ = client.post(
+            f"/api/documents/{doc_id}/extract",
+            headers={"content-type": "application/json"},
+            body=json.dumps({"prompt_mode": "text", "layout_mode": "two_stage"}).encode("utf-8"),
+        )
+        assert ok_status == 202
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            j = orchestrator.get_job(doc_id)
+            if j and j.status == JobStatus.SUCCESS:
+                break
+            time.sleep(0.02)
+
+        assert mock_eng.last_config is not None
+        assert mock_eng.last_config.layout_mode == "two_stage"
+    finally:
+        orchestrator.stop()
+
+
+def test_orchestrator_partial_non_truncation_surfaces_real_error_and_preserves_page_fields(
+    tmp_path: Path,
+) -> None:
+    """Non-truncation PARTIAL results preserve page error/status and surface real error instead of token-limit text."""
+    from core.models import OCRResult, PageResult
+
+    class PartialRegionErrorEngine:
+        def process_document(
+            self,
+            source: Any,
+            config: Optional[Any] = None,
+            cancel_token: Optional[threading.Event] = None,
+            progress_callback: Optional[Any] = None,
+        ) -> OCRResult:
+            page1 = PageResult(
+                page_num=1,
+                markdown="Part 1\n\n> [Region 2 (table) failed: Region timeout]",
+                truncated=False,
+                status=CoreJobStatus.PARTIAL,
+                error="Region 2 (table): Region timeout",
+            )
+            if progress_callback:
+                progress_callback(1, 1, page1)
+            res = OCRResult(file_path=str(source), pages=[page1])
+            res.status = CoreJobStatus.PARTIAL
+            return res
+
+    sample_png = tmp_path / "partial_region.png"
+    sample_png.write_bytes(_create_sample_png_bytes())
+    orchestrator = WebOrchestrator(engine=PartialRegionErrorEngine())
+    events: List[Tuple[str, Dict[str, Any]]] = []
+    orig_broadcast = orchestrator.broadcast
+    orchestrator.broadcast = lambda evt, data: (events.append((evt, data)), orig_broadcast(evt, data))[1]
+
+    try:
+        job = JobState(
+            job_id="job-partial-non-trunc",
+            filename="partial_region.png",
+            file_path=sample_png,
+            page_count=1,
+            status=JobStatus.UPLOADED,
+        )
+        orchestrator.register_job(job)
+        orchestrator.enqueue("job-partial-non-trunc")
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            j = orchestrator.get_job("job-partial-non-trunc")
+            if j and j.status in (JobStatus.PARTIAL, JobStatus.SUCCESS, JobStatus.FAILED):
+                break
+            time.sleep(0.02)
+
+        j = orchestrator.get_job("job-partial-non-trunc")
+        assert j is not None
+        assert j.status == JobStatus.PARTIAL
+        assert j.pages_data[1]["error"] == "Region 2 (table): Region timeout"
+        assert j.pages_data[1]["status"] == "PARTIAL"
+        assert "hit token limit" not in (j.error or "")
+        assert "Region timeout" in (j.error or "")
+
+        completed_events = [data for evt, data in events if evt == "completed"]
+        assert len(completed_events) == 1
+        assert completed_events[0]["truncated"] is False
+        assert "Region timeout" in (completed_events[0]["status_note"] or "")
+    finally:
+        orchestrator.stop()
+

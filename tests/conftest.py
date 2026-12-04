@@ -68,6 +68,33 @@ def isolate_test_output_directory(tmp_path_factory: pytest.TempPathFactory):
         shutil.rmtree(test_out_dir, ignore_errors=True)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def isolate_host_data_directories(tmp_path_factory: pytest.TempPathFactory):
+    """Redirect host app-data and cache env vars to an empty session temp directory.
+
+    Prevents tests from reading cached models, layout weights, or runtimes from
+    the developer's profile directories or writing test uploads into them.
+    """
+    isolated_root = tmp_path_factory.mktemp("aksarasight_isolated_app_data")
+    env_targets = {
+        "LOCALAPPDATA": str(isolated_root / "localappdata"),
+        "XDG_DATA_HOME": str(isolated_root / "xdg_data"),
+        "HF_HOME": str(isolated_root / "hf_home"),
+    }
+    previous_env = {key: os.environ.get(key) for key in env_targets}
+    for key, value in env_targets.items():
+        os.environ[key] = value
+    try:
+        yield isolated_root
+    finally:
+        for key, prev_value in previous_env.items():
+            if prev_value is not None:
+                os.environ[key] = prev_value
+            else:
+                os.environ.pop(key, None)
+        shutil.rmtree(isolated_root, ignore_errors=True)
+
+
 @pytest.fixture
 def client(tmp_path: Path):
     """Provide a synchronous AsgiClient wired to a fresh test app instance."""

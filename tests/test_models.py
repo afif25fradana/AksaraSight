@@ -248,3 +248,38 @@ def test_output_format_values():
     assert OutputFormat.DOCX.value == "docx"
     assert OutputFormat("docx") == OutputFormat.DOCX
 
+
+def test_valid_layout_modes_constant():
+    """Verify VALID_LAYOUT_MODES exposes supported layout modes."""
+    import core.models as models
+
+    assert models.VALID_LAYOUT_MODES == ("auto", "two_stage", "single_stage")
+
+
+def test_job_config_layout_mode_validation():
+    """Verify JobConfig.layout_mode defaults to None, normalizes valid modes, and rejects invalid ones."""
+    assert JobConfig().layout_mode is None
+    assert JobConfig(layout_mode="auto").layout_mode == "auto"
+    assert JobConfig(layout_mode="  TWO_STAGE  ").layout_mode == "two_stage"
+    assert JobConfig(layout_mode="single_stage").layout_mode == "single_stage"
+
+    for bad_mode in ["", "invalid", 123]:
+        with pytest.raises(ValueError, match="layout_mode"):
+            JobConfig(layout_mode=bad_mode)  # type: ignore[arg-type]
+
+
+def test_ocr_result_layout_fallback_reason_to_dict():
+    """Verify layout_fallback_reason is omitted from to_dict() when None and included when set."""
+    default_res = OCRResult(file_path="doc.pdf")
+    assert default_res.layout_fallback_reason is None
+    assert "layout_fallback_reason" not in default_res.to_dict()
+
+    fallback_res = OCRResult(
+        file_path="doc.pdf",
+        layout_fallback_reason="Layout detector unavailable; fell back to single-stage OCR",
+    )
+    data = fallback_res.to_dict()
+    assert data["layout_fallback_reason"] == "Layout detector unavailable; fell back to single-stage OCR"
+    parsed = json.loads(fallback_res.to_json())
+    assert parsed["layout_fallback_reason"] == "Layout detector unavailable; fell back to single-stage OCR"
+

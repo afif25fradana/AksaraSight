@@ -32,6 +32,74 @@ class _OTSLCell:
 
 _OTSL_TAG_RE = re.compile(r"<(?:fcel|ecel|lcel|ucel|xcel|nl)>")
 _OTSL_CELL_OR_SPAN_RE = re.compile(r"<(?:lcel|ucel|xcel|fcel|ecel)>")
+_OTSL_SEGMENT_TOKEN_RE = re.compile(
+    r"(?P<open_table>(?:<html>\s*<body>\s*)?<table\b[^>]*>)"
+    r"|(?P<close_table></table>(?:\s*</body>\s*</html>)?)"
+    r"|(?P<nl_blank><nl>[ \t]*\r?\n[ \t]*\r?\n)"
+    r"|(?P<trunc_notice>\n\n\[\.\.\.output truncated at token limit\.\.\.\])",
+    re.IGNORECASE,
+)
+_BARE_OTSL_OR_EMPTY_CELL_RE = re.compile(
+    r"(?:\s*(?:<(?:fcel|ecel|lcel|ucel|xcel|nl)>|<td></td>|<th></th>)\s*)+",
+    re.IGNORECASE,
+)
+_BARE_TAG_ITEM_RE = re.compile(
+    r"<(?:fcel|ecel|lcel|ucel|xcel|nl)>|<td></td>|<th></th>",
+    re.IGNORECASE,
+)
+
+
+def trim_repetition_loop(
+    text: str,
+    *,
+    finish_reason_truncated: bool = False,
+) -> tuple[str, bool]:
+    """Detect and trim degenerate repeating tail loops in OCR model output.
+
+    Scans candidate tails for primitive repeating units (1..200 chars, >= 8 repeats).
+    When finish_reason_truncated is False, gates trimming on a >= 120-char repeated-tail
+    floor and requires >= 24 consecutive tags for bare OTSL/empty HTML cell units so wide
+    legitimate empty rows do not trigger false truncation.
+    """
+    if not text:
+        return text, False
+
+    candidates = [text]
+    stripped = text.rstrip()
+    if stripped and stripped != text:
+        candidates.append(stripped)
+
+    for candidate in candidates:
+        n = len(candidate)
+        max_period = min(200, n // 8)
+        for period in range(1, max_period + 1):
+            unit = candidate[-period:]
+            count = 1
+            pos = n - period
+            while pos >= period and candidate[pos - period : pos] == unit:
+                count += 1
+                pos -= period
+
+            if count < 8:
+                continue
+
+            # Skip non-primitive periods (multiples of a smaller repeating unit)
+            if period > 1 and unit in (unit + unit)[1:-1]:
+                continue
+
+            repeated_chars = period * count
+            if not finish_reason_truncated:
+                if repeated_chars < 120:
+                    continue
+                if _BARE_OTSL_OR_EMPTY_CELL_RE.fullmatch(unit):
+                    bare_tag_count = count * len(_BARE_TAG_ITEM_RE.findall(unit))
+                    if bare_tag_count < 24:
+                        continue
+
+            trimmed = candidate[: pos + period] + "\n\n[...output truncated at token limit...]"
+            return trimmed, True
+
+    return text, False
 
 
 def _strip_stray_otsl_tags(text: str) -> str:
@@ -39,38 +107,56 @@ def _strip_stray_otsl_tags(text: str) -> str:
     return _OTSL_CELL_OR_SPAN_RE.sub("", text.replace("<nl>", "\n"))
 
 
-def convert_otsl_to_html(otsl_text: str) -> str:
-    """Convert OTSL (Open Table Structure Language) string into standard HTML table.
+def _split_otsl_segments(text: str) -> list[str]:
+    """Split text into isolated table/prose segments on </table> and outside-<nl> blank lines."""
+    tokens = list(_OTSL_SEGMENT_TOKEN_RE.finditer(text))
+    if not tokens:
+        return [text]
 
-    Supports <fcel> (filled cell), <ecel> (empty cell), <lcel> (left merge/colspan),
-    <ucel> (upper merge/rowspan), <xcel> (cross merge), and <nl> (newline/row break).
-    If no OTSL tags are detected, returns otsl_text unchanged.
-    """
-    if not otsl_text:
-        return otsl_text
+    close_suffix_counts = [0] * (len(tokens) + 1)
+    for idx in range(len(tokens) - 1, -1, -1):
+        close_suffix_counts[idx] = close_suffix_counts[idx + 1] + (
+            1 if tokens[idx].lastgroup == "close_table" else 0
+        )
 
-    first_match = re.search(r"<fcel>|<ecel>", otsl_text)
-    if not first_match:
-        if _OTSL_TAG_RE.search(otsl_text):
-            return _strip_stray_otsl_tags(otsl_text).strip()
-        return otsl_text
+    segments: list[str] = []
+    seg_start = 0
+    table_depth = 0
 
-    prefix = otsl_text[:first_match.start()]
-    prefix = re.sub(r"(?:<html>\s*<body>\s*)?<table>\s*(?!.*</table>)", "", prefix, flags=re.IGNORECASE | re.DOTALL)
-    prefix = _strip_stray_otsl_tags(prefix)
+    for idx, match in enumerate(tokens):
+        kind = match.lastgroup
+        if kind == "open_table":
+            if close_suffix_counts[idx + 1] > table_depth:
+                if table_depth == 0 and match.start() > seg_start:
+                    preceding = text[seg_start : match.start()]
+                    if _OTSL_TAG_RE.search(preceding):
+                        segments.append(preceding)
+                        seg_start = match.start()
+                table_depth += 1
+        elif kind == "close_table":
+            if table_depth > 0:
+                table_depth -= 1
+            if table_depth == 0:
+                segments.append(text[seg_start : match.end()])
+                seg_start = match.end()
+        elif kind == "nl_blank" and table_depth == 0:
+            nl_end = match.start() + 4
+            segments.append(text[seg_start:nl_end])
+            seg_start = match.end()
+        elif kind == "trunc_notice" and table_depth == 0:
+            if match.start() > seg_start:
+                segments.append(text[seg_start : match.start()])
+            seg_start = match.start()
 
-    table_part = otsl_text[first_match.start():]
-    suffix = ""
-    table_split = re.split(r"</table>(?:\s*</body>\s*</html>)?", table_part, maxsplit=1, flags=re.IGNORECASE)
-    if len(table_split) == 2:
-        table_raw, suffix = table_split
-        suffix = _strip_stray_otsl_tags(suffix)
-    else:
-        table_raw = table_part
+    if seg_start < len(text):
+        segments.append(text[seg_start:])
 
-    tag_pattern = re.compile(r"(<fcel>|<ecel>|<lcel>|<ucel>|<xcel>|<nl>)")
-    parts = tag_pattern.split(table_raw)
+    return segments
 
+
+def _parse_otsl_rows(table_raw: str) -> list[list[_OTSLCell]]:
+    """Parse raw OTSL tag stream into a 2D list of _OTSLCell objects."""
+    parts = re.split(r"(<fcel>|<ecel>|<lcel>|<ucel>|<xcel>|<nl>)", table_raw)
     rows: list[list[_OTSLCell]] = []
     current_row: list[_OTSLCell] = []
     current_cell: Optional[_OTSLCell] = None
@@ -105,61 +191,208 @@ def convert_otsl_to_html(otsl_text: str) -> str:
         current_row.append(current_cell)
     if current_row:
         rows.append(current_row)
+    return rows
+
+
+def _should_absorb_leading_cell(
+    leading_text: str,
+    rows: list[list[_OTSLCell]],
+) -> bool:
+    """Return True when leading_text before the first OTSL tag is an omitted <fcel>."""
+    if not rows or not leading_text.strip() or _OTSL_TAG_RE.search(leading_text):
+        return False
+    if leading_text.endswith((" ", "\t", ":")):
+        return False
+    if len(rows) == 1:
+        return not leading_text.endswith((".", "!", "?", ";"))
+    return len(rows[0]) < max(len(row) for row in rows[1:])
+
+
+def _convert_otsl_segment(seg: str) -> str:
+    """Convert a single isolated OTSL segment into HTML table + surrounding prose."""
+    if not _OTSL_TAG_RE.search(seg):
+        return seg.strip("\r\n")
+
+    first_match = re.search(r"<fcel>|<ecel>", seg)
+    if not first_match:
+        return _strip_stray_otsl_tags(seg).strip()
+
+    raw_prefix = seg[:first_match.start()]
+    raw_prefix = re.sub(
+        r"(?:<html>\s*<body>\s*)?<table\b[^>]*>\s*(?!.*</table>)",
+        "",
+        raw_prefix,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    last_nl_idx = max(raw_prefix.rfind("\n"), raw_prefix.rfind("<nl>"))
+    if last_nl_idx == -1:
+        prefix_head = ""
+        trailing_line = raw_prefix
+    elif raw_prefix[last_nl_idx:].startswith("<nl>"):
+        prefix_head = raw_prefix[: last_nl_idx + 4]
+        trailing_line = raw_prefix[last_nl_idx + 4 :]
+    else:
+        prefix_head = raw_prefix[: last_nl_idx + 1]
+        trailing_line = raw_prefix[last_nl_idx + 1 :]
+
+    span_tail_match = re.search(
+        r"(?P<spans>(?:<(?:lcel|ucel|xcel)>[ \t]*)+)$",
+        trailing_line,
+    )
+    if span_tail_match:
+        trailing_spans = span_tail_match.group("spans")
+        leading_text = trailing_line[: span_tail_match.start("spans")]
+    else:
+        trailing_spans = ""
+        leading_text = trailing_line
+
+    table_part = seg[first_match.start():]
+    suffix = ""
+    table_split = re.split(
+        r"</table>(?:\s*</body>\s*</html>)?",
+        table_part,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )
+    if len(table_split) == 2:
+        table_raw, suffix = table_split
+        suffix = _strip_stray_otsl_tags(suffix)
+    else:
+        table_raw = table_part
+
+    if not leading_text.strip():
+        prefix = _strip_stray_otsl_tags(prefix_head)
+        rows = _parse_otsl_rows(trailing_spans + table_raw)
+    else:
+        rows_with_spans = _parse_otsl_rows(trailing_spans + table_raw)
+        if _should_absorb_leading_cell(leading_text, rows_with_spans):
+            rows = rows_with_spans
+            rows[0].insert(0, _OTSLCell("fcel", leading_text.strip()))
+            prefix = _strip_stray_otsl_tags(prefix_head)
+        else:
+            prefix = _strip_stray_otsl_tags(raw_prefix)
+            rows = _parse_otsl_rows(table_raw) if trailing_spans else rows_with_spans
 
     if not rows:
-        return otsl_text
+        return seg
 
     num_rows = len(rows)
+    num_cols = max(len(row) for row in rows)
+    for row in rows:
+        while len(row) < num_cols:
+            row.append(_OTSLCell("ecel", ""))
+
+    consumed: set[tuple[int, int]] = set()
+    placements: list[tuple[int, int, _OTSLCell]] = []
+    grid_text: list[list[str]] = [[""] * num_cols for _ in range(num_rows)]
+
     for r in range(num_rows):
-        num_cols = len(rows[r])
         for c in range(num_cols):
+            if (r, c) in consumed:
+                continue
             cell = rows[r][c]
             if cell.cell_type in ("fcel", "ecel"):
-                # Calculate colspan via consecutive <lcel> to the right
                 colspan = 1
-                while c + colspan < num_cols and rows[r][c + colspan].cell_type == "lcel":
-                    colspan += 1
-                cell.colspan = colspan
-
-                # Calculate rowspan via consecutive <ucel> below
-                rowspan = 1
                 while (
-                    r + rowspan < num_rows
-                    and c < len(rows[r + rowspan])
-                    and rows[r + rowspan][c].cell_type == "ucel"
+                    c + colspan < num_cols
+                    and (r, c + colspan) not in consumed
+                    and rows[r][c + colspan].cell_type == "lcel"
                 ):
+                    colspan += 1
+
+                rowspan = 1
+                while r + rowspan < num_rows:
+                    row_valid = True
+                    for dc in range(colspan):
+                        if (r + rowspan, c + dc) in consumed:
+                            row_valid = False
+                            break
+                        target_type = rows[r + rowspan][c + dc].cell_type
+                        if dc == 0:
+                            if target_type != "ucel":
+                                row_valid = False
+                                break
+                        elif target_type in ("fcel", "ecel"):
+                            row_valid = False
+                            break
+                    if not row_valid:
+                        break
                     rowspan += 1
+
+                cell.colspan = colspan
                 cell.rowspan = rowspan
+                for dr in range(rowspan):
+                    for dc in range(colspan):
+                        consumed.add((r + dr, c + dc))
+                        grid_text[r + dr][c + dc] = cell.text
+                placements.append((r, c, cell))
+            else:
+                consumed.add((r, c))
+                placements.append((r, c, _OTSLCell("ecel", "")))
+
+    effective_cols = num_cols
+    while effective_cols > 1 and all(
+        grid_text[r][effective_cols - 1] == "" for r in range(num_rows)
+    ):
+        effective_cols -= 1
+
+    row_placements: list[list[tuple[int, _OTSLCell]]] = [[] for _ in range(num_rows)]
+    for r, c, cell in placements:
+        if c < effective_cols:
+            row_placements[r].append((c, cell))
 
     table_lines = ["<table>"]
     for r in range(num_rows):
-        row_cells_html = []
-        for c in range(len(rows[r])):
-            cell = rows[r][c]
-            if cell.cell_type in ("fcel", "ecel"):
+        if row_placements[r]:
+            table_lines.append("  <tr>")
+            for c, cell in row_placements[r]:
+                emitted_colspan = min(cell.colspan, effective_cols - c)
                 attrs = []
-                if cell.colspan > 1:
-                    attrs.append(f'colspan="{cell.colspan}"')
+                if emitted_colspan > 1:
+                    attrs.append(f'colspan="{emitted_colspan}"')
                 if cell.rowspan > 1:
                     attrs.append(f'rowspan="{cell.rowspan}"')
                 attr_str = f" {' '.join(attrs)}" if attrs else ""
-                escaped_text = html.escape(cell.text)
-                row_cells_html.append(f"<td{attr_str}>{escaped_text}</td>")
-        if row_cells_html:
-            table_lines.append("  <tr>")
-            for cell_html in row_cells_html:
-                table_lines.append(f"    {cell_html}")
+                escaped_text = (
+                    html.escape(cell.text)
+                    .replace("\r\n", "\n")
+                    .replace("\r", "\n")
+                    .replace("\n", "<br />")
+                )
+                table_lines.append(f"    <td{attr_str}>{escaped_text}</td>")
             table_lines.append("  </tr>")
+        else:
+            table_lines.append("  <tr></tr>")
     table_lines.append("</table>")
     table_html = "\n".join(table_lines)
 
     result = ""
     if prefix.strip():
-        result += prefix.rstrip() + "\n\n"
+        result += prefix.strip("\r\n").rstrip() + "\n\n"
     result += table_html
     if suffix.strip():
         result += "\n\n" + suffix.lstrip()
     return result
+
+
+def convert_otsl_to_html(otsl_text: str) -> str:
+    """Convert OTSL (Open Table Structure Language) string into standard HTML table.
+
+    Supports <fcel> (filled cell), <ecel> (empty cell), <lcel> (left merge/colspan),
+    <ucel> (upper merge/rowspan), <xcel> (cross merge), and <nl> (newline/row break).
+    If no OTSL tags are detected, returns otsl_text unchanged.
+    """
+    if not otsl_text or not _OTSL_TAG_RE.search(otsl_text):
+        return otsl_text
+
+    segments = _split_otsl_segments(otsl_text)
+    rendered: list[str] = []
+    for seg in segments:
+        converted = _convert_otsl_segment(seg)
+        if converted.strip():
+            rendered.append(converted)
+
+    return "\n\n".join(rendered) if rendered else ""
 
 
 def sanitize_filename_stem(stem: str) -> str:

@@ -637,6 +637,134 @@ def test_verify_candidate_oserror_logs_warning_and_returns_false(caplog: pytest.
     assert "Disk read failure" in caplog.text
 
 
+def test_pinned_layout_model_spec_and_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify isolated layout model constants and sibling pp-doclayout-v3 directory resolution."""
+    from core.model_manager import (
+        PINNED_LAYOUT_MODEL,
+        PINNED_LAYOUT_REPO,
+        PINNED_LAYOUT_REVISION,
+        get_layout_models_dir,
+    )
+
+    assert PINNED_LAYOUT_REPO == "PaddlePaddle/PP-DocLayoutV3_onnx"
+    assert PINNED_LAYOUT_REVISION == "46bbdf188bb0a772c08aed74882ce7e51a8f1ea6"
+    assert PINNED_LAYOUT_MODEL["filename"] == "inference.onnx"
+    assert PINNED_LAYOUT_MODEL["size_bytes"] == 130502049
+    assert PINNED_LAYOUT_MODEL["sha256"] == "45bf71750b00739a41fc209f132eb104a4d6b5bb29483c9078164d8b87cf28ba"
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+    assert get_layout_models_dir() == tmp_path / "xdg" / "aksarasight" / "models" / "pp-doclayout-v3"
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    assert get_layout_models_dir() == tmp_path / "localappdata" / "AksaraSight" / "models" / "pp-doclayout-v3"
+
+
+def test_get_local_layout_model_path_validation_and_corrupt_error(tmp_path: Path) -> None:
+    """Verify None when absent, valid Path on match, and LayoutModelCorruptError without unlinking on mismatch."""
+    from core.model_manager import (
+        LayoutModelCorruptError,
+        get_local_layout_model_path,
+    )
+
+    assert get_local_layout_model_path(models_dir=tmp_path) is None
+
+    payload = b"valid-layout-onnx-bytes"
+    spec = {
+        "filename": "inference.onnx",
+        "size_bytes": len(payload),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    model_file = tmp_path / "inference.onnx"
+    model_file.write_bytes(payload)
+
+    with patch.dict("core.model_manager.PINNED_LAYOUT_MODEL", spec):
+        assert get_local_layout_model_path(models_dir=tmp_path, verify_hash=True) == model_file
+
+        # Wrong SHA-256 with matching size -> LayoutModelCorruptError (file preserved)
+        model_file.write_bytes(b"X" * len(payload))
+        with pytest.raises(LayoutModelCorruptError, match="SHA-256"):
+            get_local_layout_model_path(models_dir=tmp_path, verify_hash=True)
+        assert model_file.exists()
+
+        # verify_hash=False only checks size
+        assert get_local_layout_model_path(models_dir=tmp_path, verify_hash=False) == model_file
+
+        # Wrong size -> LayoutModelCorruptError even with verify_hash=False (file preserved)
+        model_file.write_bytes(b"short")
+        with pytest.raises(LayoutModelCorruptError, match="size"):
+            get_local_layout_model_path(models_dir=tmp_path, verify_hash=False)
+        assert model_file.exists()
+
+
+def test_layout_model_downloader_resume_and_sha256(tmp_path: Path) -> None:
+    """Verify LayoutModelDownloader resumable Range download, SHA-256 fail-closed check, and singleton."""
+    from core.model_manager import (
+        LayoutModelDownloader,
+        get_layout_model_downloader,
+    )
+
+    part1 = b"onnx-part-1-"
+    part2 = b"onnx-part-2"
+    full_payload = part1 + part2
+    mock_spec = {
+        "filename": "inference.onnx",
+        "size_bytes": len(full_payload),
+        "sha256": hashlib.sha256(full_payload).hexdigest(),
+    }
+
+    part_file = tmp_path / "inference.onnx.part"
+    part_file.write_bytes(part1)
+
+    captured_headers = {}
+
+    def mock_get(url, headers=None, **kwargs):
+        if headers:
+            captured_headers.update(headers)
+        resp = MagicMock()
+        resp.status_code = 206
+        resp.iter_content.return_value = [part2]
+        resp.__enter__.return_value = resp
+        resp.__exit__.return_value = None
+        return resp
+
+    mock_session = MagicMock()
+    mock_session.get.side_effect = mock_get
+    mock_usage = MagicMock(free=50_000_000_000)
+
+    with patch.dict("core.model_manager.PINNED_LAYOUT_MODEL", mock_spec):
+        with patch("shutil.disk_usage", return_value=mock_usage):
+            dl = LayoutModelDownloader(dest_dir=tmp_path, session=mock_session)
+            assert dl.download() is True
+
+    assert captured_headers.get("Range") == f"bytes={len(part1)}-"
+    dest_file = tmp_path / "inference.onnx"
+    assert dest_file.is_file()
+    assert dest_file.read_bytes() == full_payload
+    assert not part_file.exists()
+    assert get_layout_model_downloader() is get_layout_model_downloader()
+
+    # SHA-256 mismatch on download fails closed and unlinks .part
+    bad_resp = MagicMock()
+    bad_resp.status_code = 200
+    bad_resp.iter_content.return_value = [b"corrupt-onnx-bytes"]
+    bad_resp.__enter__.return_value = bad_resp
+    bad_resp.__exit__.return_value = None
+    bad_session = MagicMock()
+    bad_session.get.return_value = bad_resp
+
+    dest_file.unlink()
+    with patch.dict("core.model_manager.PINNED_LAYOUT_MODEL", mock_spec):
+        with patch("shutil.disk_usage", return_value=mock_usage):
+            bad_dl = LayoutModelDownloader(dest_dir=tmp_path, session=bad_session)
+            with pytest.raises(ValueError, match="Digest mismatch"):
+                bad_dl.download()
+    assert not part_file.exists()
+    assert not dest_file.exists()
+
+
+
 
 
 

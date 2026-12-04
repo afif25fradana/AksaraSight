@@ -22,6 +22,7 @@ from core.docx_export import (
     export_to_docx_bytes,
     render_markdown_page,
 )
+from core.formatter import convert_otsl_to_html
 from core.models import JobStatus, OCRResult, PageResult
 
 
@@ -1143,6 +1144,154 @@ def test_docx_xml_content_invariance_for_success_export() -> None:
         xml_notice_none = z2.read("word/document.xml")
 
     assert xml_default == xml_notice_none
+
+
+def test_html_table_wide_colspan_does_not_clobber_active_rowspan() -> None:
+    """Verify a wide colspan in a subsequent row never clobbers an occupied rowspan cell."""
+    html = (
+        "<table>\n"
+        '<tr><td>R0C0</td><td rowspan="2">Tall</td><td>R0C2</td></tr>\n'
+        '<tr><td colspan="3">Wide</td></tr>\n'
+        "</table>"
+    )
+    doc = Document()
+    render_markdown_page(doc, html)
+    assert len(doc.tables) == 1
+    table = doc.tables[0]
+    assert len(table.rows) == 2
+    assert len(table.columns) == 3
+    assert table.rows[0].cells[1].text == "Tall"
+    assert table.rows[1].cells[1].text == "Tall"
+    assert table.rows[1].cells[0].text == "Wide"
+
+
+def test_html_table_trims_trailing_all_empty_columns_preserves_colspan_tail() -> None:
+    """Verify trailing all-empty columns are trimmed while non-empty colspan tails are preserved."""
+    html_trim = (
+        "<table>\n"
+        "<tr><td>A</td><td>B</td><td></td><td></td></tr>\n"
+        "<tr><td>1</td><td>2</td><td></td><td></td></tr>\n"
+        "</table>"
+    )
+    doc_trim = Document()
+    render_markdown_page(doc_trim, html_trim)
+    assert len(doc_trim.tables) == 1
+    assert len(doc_trim.tables[0].columns) == 2
+    assert [c.text for c in doc_trim.tables[0].rows[0].cells] == ["A", "B"]
+    assert [c.text for c in doc_trim.tables[0].rows[1].cells] == ["1", "2"]
+
+    html_span = (
+        "<table>\n"
+        '<tr><td colspan="4">Wide Header</td><td></td></tr>\n'
+        "<tr><td>1</td><td>2</td><td></td><td></td><td></td></tr>\n"
+        "</table>"
+    )
+    doc_span = Document()
+    render_markdown_page(doc_span, html_span)
+    assert len(doc_span.tables) == 1
+    assert len(doc_span.tables[0].columns) == 4
+    assert doc_span.tables[0].rows[0].cells[0].text == "Wide Header"
+    assert doc_span.tables[0].rows[0].cells[3].text == "Wide Header"
+
+
+def test_html_table_extractor_preserves_empty_tr_when_active_rowspan_spans_into_it() -> None:
+    """Verify _HTMLTableExtractor keeps empty <tr></tr> slots spanned by active rowspans and drops idle empty <tr></tr>."""
+    html_spanned = (
+        "<table>"
+        '<tr><td rowspan="2">Tall</td><td rowspan="2">AlsoTall</td></tr>'
+        "<tr></tr>"
+        "</table>"
+    )
+    ext = _HTMLTableExtractor()
+    ext.feed(html_spanned)
+    ext.close()
+    assert len(ext.tables) == 1
+    assert len(ext.tables[0]) == 2
+    assert ext.tables[0][1] == []
+
+    doc = Document()
+    render_markdown_page(doc, html_spanned)
+    assert len(doc.tables) == 1
+    assert len(doc.tables[0].rows) == 2
+    assert doc.tables[0].rows[0].cells[0].text == "Tall"
+    assert doc.tables[0].rows[1].cells[0].text == "Tall"
+
+    html_idle = "<table><tr><td>Only</td></tr><tr></tr></table>"
+    ext_idle = _HTMLTableExtractor()
+    ext_idle.feed(html_idle)
+    ext_idle.close()
+    assert len(ext_idle.tables[0]) == 1
+
+
+def test_otsl_missing_leading_fcel_docx_table_alignment() -> None:
+    """Verify OTSL tables with omitted first <fcel> align columns and spans accurately in DOCX."""
+    peserta_otsl = (
+        "No<fcel>Peserta<fcel>Jumlah<lcel><fcel>Total<fcel>Keterangan<nl>"
+        "<ucel><ucel><fcel>Lk<fcel>Pr<ucel><ucel><nl>"
+        "<fcel>1<fcel>Siswa<fcel>12<fcel>15<fcel>27<fcel>Aktif<nl>"
+        "<fcel>2<fcel>Guru<fcel>3<fcel>5<fcel>8<fcel>Hadir<nl>"
+    )
+    peserta_doc = build_docx(
+        OCRResult(
+            file_path="peserta.pdf",
+            pages=[PageResult(page_num=1, markdown=convert_otsl_to_html(peserta_otsl), status=JobStatus.SUCCESS)],
+            status=JobStatus.SUCCESS,
+        )
+    )
+    assert not any(p.text.strip() for p in peserta_doc.paragraphs)
+    assert len(peserta_doc.tables) == 1
+    t_peserta = peserta_doc.tables[0]
+    assert len(t_peserta.rows) == 4
+    assert len(t_peserta.columns) == 6
+    assert t_peserta.rows[0].cells[0].text == "No"
+    assert t_peserta.rows[1].cells[0].text == "No"
+    assert t_peserta.rows[0].cells[1].text == "Peserta"
+    assert t_peserta.rows[1].cells[1].text == "Peserta"
+    assert [t_peserta.rows[0].cells[c].text for c in (2, 3)] == ["Jumlah", "Jumlah"]
+    assert t_peserta.rows[0].cells[4].text == "Total"
+    assert t_peserta.rows[1].cells[4].text == "Total"
+    assert t_peserta.rows[0].cells[5].text == "Keterangan"
+    assert t_peserta.rows[1].cells[5].text == "Keterangan"
+    assert t_peserta.rows[1].cells[2].text == "Lk"
+    assert t_peserta.rows[1].cells[3].text == "Pr"
+
+    komponen_rows = [
+        f"<fcel>{idx}<fcel>Komponen {idx}<fcel>✓<ecel><ecel><fcel>Baik<ecel><nl>"
+        for idx in range(1, 16)
+    ]
+    komponen_otsl = (
+        "No<fcel>Komponen Kegiatan<fcel>Hasil Monitoring<lcel><lcel><lcel><lcel><nl>"
+        "<ucel><ucel><fcel>Ada Lengkap<fcel>Ada Tidak Lengkap<fcel>Tidak Ada<fcel>Ket<fcel>Catatan<nl>"
+        + "".join(komponen_rows)
+    )
+    komponen_doc = build_docx(
+        OCRResult(
+            file_path="komponen.pdf",
+            pages=[PageResult(page_num=1, markdown=convert_otsl_to_html(komponen_otsl), status=JobStatus.SUCCESS)],
+            status=JobStatus.SUCCESS,
+        )
+    )
+    assert not any(p.text.strip() for p in komponen_doc.paragraphs)
+    assert len(komponen_doc.tables) == 1
+    t_komp = komponen_doc.tables[0]
+    assert len(t_komp.rows) == 17
+    assert len(t_komp.columns) == 7
+    assert t_komp.rows[0].cells[0].text == "No"
+    assert t_komp.rows[1].cells[0].text == "No"
+    assert t_komp.rows[0].cells[1].text == "Komponen Kegiatan"
+    assert t_komp.rows[1].cells[1].text == "Komponen Kegiatan"
+    assert [t_komp.rows[0].cells[c].text for c in range(2, 7)] == ["Hasil Monitoring"] * 5
+    assert [t_komp.rows[1].cells[c].text for c in range(2, 7)] == [
+        "Ada Lengkap",
+        "Ada Tidak Lengkap",
+        "Tidak Ada",
+        "Ket",
+        "Catatan",
+    ]
+    assert t_komp.rows[2].cells[0].text == "1"
+    assert t_komp.rows[2].cells[1].text == "Komponen 1"
+    assert t_komp.rows[2].cells[2].text == "✓"
+
 
 
 

@@ -15,6 +15,7 @@ from core.formatter import (
     sanitize_export_path,
     sanitize_filename_stem,
     save_artifacts,
+    trim_repetition_loop,
 )
 from core.models import JobConfig, JobStatus, OCRResult, OutputFormat, PageResult
 
@@ -882,6 +883,248 @@ def test_convert_otsl_to_html_preserves_preceding_complete_html_table() -> None:
 
     assert html_out.startswith("<table><tr><td>Prev</td></tr></table>\n\nTITLE\n\n<table>")
     assert "<td>Next</td>" in html_out
+
+
+def test_convert_otsl_to_html_multiple_explicit_tables_and_prose() -> None:
+    """Verify multiple explicit <table>...</table> OTSL blocks and surrounding prose convert independently."""
+    otsl = (
+        "Intro heading\n\n"
+        "<table><fcel>A1<fcel>B1<nl><fcel>A2<fcel>B2<nl></table>\n\n"
+        "Middle prose\n\n"
+        "<table><fcel>C1<fcel>D1<nl></table>\n\n"
+        "Trailing prose"
+    )
+    html_out = convert_otsl_to_html(otsl)
+
+    for tag in ("<lcel>", "<nl>", "<fcel>", "<ecel>", "<ucel>", "<xcel>"):
+        assert tag not in html_out
+
+    assert html_out.count("<table>") == 2
+    assert html_out.count("</table>") == 2
+    assert "<td>A1</td>" in html_out
+    assert "<td>C1</td>" in html_out
+    assert "Intro heading" in html_out
+    assert "Middle prose" in html_out
+    assert "Trailing prose" in html_out
+    assert html_out.index("Intro heading") < html_out.index("<td>A1</td>") < html_out.index("Middle prose") < html_out.index("<td>C1</td>") < html_out.index("Trailing prose")
+
+
+def test_convert_otsl_to_html_multiple_unwrapped_tables_and_trailing_prose() -> None:
+    """Verify blank-line transitions after <nl> outside <table>...</table> split multiple tables and trailing prose."""
+    otsl = (
+        "<fcel>A1<fcel>B1<nl><fcel>A2<fcel>B2<nl>\n\n"
+        "Interlude paragraph.\n\n"
+        "<fcel>C1<fcel>D1<nl>\n\n"
+        "Trailing conclusion."
+    )
+    html_out = convert_otsl_to_html(otsl)
+
+    assert html_out.count("<table>") == 2
+    assert html_out.count("</table>") == 2
+    assert "<td>A1</td>" in html_out
+    assert "<td>C1</td>" in html_out
+    assert "<td>Interlude paragraph.</td>" not in html_out
+    assert "<td>Trailing conclusion.</td>" not in html_out
+    assert "\n\nInterlude paragraph.\n\n" in html_out
+    assert html_out.endswith("</table>\n\nTrailing conclusion.")
+
+
+def test_convert_otsl_to_html_preserves_blank_line_inside_explicit_table_wrapper() -> None:
+    """Verify blank lines after <nl> inside explicit <table>...</table> stay in a single table."""
+    otsl = "<table><fcel>Row 1<nl>\n\n<fcel>Row 2<nl></table>"
+    html_out = convert_otsl_to_html(otsl)
+
+    assert html_out.count("<table>") == 1
+    assert html_out.count("</table>") == 1
+    assert "<td>Row 1</td>" in html_out
+    assert "<td>Row 2</td>" in html_out
+
+
+def test_convert_otsl_to_html_normalizes_ragged_rows() -> None:
+    """Verify shorter ragged OTSL rows are padded to uniform logical grid width."""
+    otsl = "<fcel>H1<fcel>H2<fcel>H3<nl><fcel>R1<nl>"
+    html_out = convert_otsl_to_html(otsl)
+
+    assert html_out.count("<tr>") == 2
+    assert html_out.count("<td>") == 6
+    assert "<td>R1</td>" in html_out
+
+
+def test_convert_otsl_to_html_validates_2d_span_rectangle_and_unconsumed_tags() -> None:
+    """Verify 2D rowspan collisions cap rowspan and unconsumed span tags emit <td></td> instead of shifting."""
+    # Row 0 has colspan=2 ('Wide') then 'Right'. Row 1 has <ucel> under col 0, <fcel>Collision under col 1.
+    # Because (1, 1) is <fcel>, 'Wide' must cap rowspan at 1 and (1, 0) <ucel> must emit <td></td>.
+    otsl_collision = "<fcel>Wide<lcel><fcel>Right<nl><ucel><fcel>Collision<fcel>R1C2<nl>"
+    html_col = convert_otsl_to_html(otsl_collision)
+    assert '<td colspan="2">Wide</td>' in html_col
+    assert "rowspan=" not in html_col
+    assert "  <tr>\n    <td></td>\n    <td>Collision</td>\n    <td>R1C2</td>\n  </tr>" in html_col
+
+    # Unconsumed <lcel> at col 0 and unconsumed <xcel> at col 2 must emit <td></td>
+    otsl_orphan = "<lcel><fcel>Col1<xcel><fcel>Col3<nl>"
+    html_orphan = convert_otsl_to_html(otsl_orphan)
+    assert "  <tr>\n    <td></td>\n    <td>Col1</td>\n    <td></td>\n    <td>Col3</td>\n  </tr>" in html_orphan
+
+
+def test_convert_otsl_to_html_escapes_and_converts_internal_newlines_to_br() -> None:
+    """Verify internal newlines inside OTSL cells become <br /> after html.escape and survive DOCX export."""
+    otsl = "<fcel><tag>Line 1\n\nLine 2 & more<fcel>Next<nl>"
+    html_out = convert_otsl_to_html(otsl)
+
+    assert "<td>&lt;tag&gt;Line 1<br /><br />Line 2 &amp; more</td>" in html_out
+    assert "\n\n" not in html_out
+
+    result = OCRResult(
+        file_path="multiline_cell.pdf",
+        pages=[PageResult(page_num=1, markdown=html_out, status=JobStatus.SUCCESS)],
+        status=JobStatus.SUCCESS,
+    )
+    doc = build_docx(result)
+    assert len(doc.tables) == 1
+    assert doc.tables[0].rows[0].cells[0].text == "<tag>Line 1\n\nLine 2 & more"
+    assert doc.tables[0].rows[0].cells[1].text == "Next"
+
+
+def test_convert_otsl_to_html_trims_trailing_empty_columns_preserving_colspan_tails() -> None:
+    """Verify trailing all-empty columns are trimmed while non-empty colspan tails remain intact."""
+    otsl_trim = "<fcel>A<fcel>B<ecel><ecel><nl><fcel>1<fcel>2<ecel><nl>"
+    html_trim = convert_otsl_to_html(otsl_trim)
+    assert html_trim.count("<td>") == 4
+    assert "<td>A</td>" in html_trim
+    assert "<td>B</td>" in html_trim
+    assert "<td>1</td>" in html_trim
+    assert "<td>2</td>" in html_trim
+
+    otsl_span_tail = "<fcel>SpanTitle<lcel><lcel><ecel><nl><fcel>1<fcel>2<ecel><ecel><nl>"
+    html_span = convert_otsl_to_html(otsl_span_tail)
+    assert '<td colspan="3">SpanTitle</td>' in html_span
+    assert "  <tr>\n    <td>1</td>\n    <td>2</td>\n    <td></td>\n  </tr>" in html_span
+
+
+def test_trim_repetition_loop_runaway_and_otsl_guardrail() -> None:
+    """Verify repetition loop trimming detects runaway loops while guarding legitimate wide empty OTSL/HTML cells."""
+    # 1. Truncated finish_reason allows >= 8 repeats even on short OTSL tags
+    trimmed, did_trim = trim_repetition_loop(
+        "<fcel>H<nl>" + ("<ecel>" * 10),
+        finish_reason_truncated=True,
+    )
+    assert did_trim is True
+    assert trimmed == "<fcel>H<nl><ecel>\n\n[...output truncated at token limit...]"
+
+    # 2. Normal stop with >= 120 chars non-OTSL repeated unit trims
+    long_loop = "Intro\n" + ("repeated sentence. " * 8)
+    trimmed_long, did_trim_long = trim_repetition_loop(long_loop, finish_reason_truncated=False)
+    assert did_trim_long is True
+    assert trimmed_long == "Intro\nrepeated sentence. \n\n[...output truncated at token limit...]"
+
+    # 3. Normal stop with >= 24 consecutive bare OTSL tags trims as runaway
+    runaway_otsl = "<fcel>H<nl>" + ("<ecel>" * 24)
+    trimmed_runaway, did_trim_runaway = trim_repetition_loop(runaway_otsl, finish_reason_truncated=False)
+    assert did_trim_runaway is True
+    assert trimmed_runaway == "<fcel>H<nl><ecel>\n\n[...output truncated at token limit...]"
+
+    # 4. CRITICAL GUARDRAIL: 8-20 bare <ecel> or <td></td> on finish_reason_truncated=False must NOT trigger
+    for count in (8, 15, 20):
+        wide_otsl = "<fcel>H<nl>" + ("<ecel>" * count)
+        out_otsl, flag_otsl = trim_repetition_loop(wide_otsl, finish_reason_truncated=False)
+        assert flag_otsl is False
+        assert out_otsl == wide_otsl
+
+    wide_html = "<table><tr>" + ("<td></td>" * 15)
+    out_html, flag_html = trim_repetition_loop(wide_html, finish_reason_truncated=False)
+    assert flag_html is False
+    assert out_html == wide_html
+
+    # 5. Short non-OTSL repeat below 120-char floor on normal stop must NOT trigger
+    short_repeat = "ok " + ("ha" * 10)
+    out_short, flag_short = trim_repetition_loop(short_repeat, finish_reason_truncated=False)
+    assert flag_short is False
+    assert out_short == short_repeat
+
+    assert trim_repetition_loop("") == ("", False)
+
+
+def test_convert_otsl_to_html_recovers_missing_leading_fcel_in_merged_headers() -> None:
+    """Verify omitted leading <fcel> before first header cell is recovered inside the table."""
+    peserta_otsl = (
+        "No<fcel>Peserta<fcel>Jumlah<lcel><fcel>Total<fcel>Keterangan<nl>"
+        "<ucel><ucel><fcel>Lk<fcel>Pr<ucel><ucel><nl>"
+        "<fcel>1<fcel>Siswa<fcel>12<fcel>15<fcel>27<fcel>Aktif<nl>"
+        "<fcel>2<fcel>Guru<fcel>3<fcel>5<fcel>8<fcel>Hadir<nl>"
+    )
+    peserta_html = convert_otsl_to_html(peserta_otsl)
+    assert peserta_html.startswith("<table>")
+    assert peserta_html.count("<tr>") == 4
+    assert '<td rowspan="2">No</td>' in peserta_html
+    assert '<td rowspan="2">Peserta</td>' in peserta_html
+    assert '<td colspan="2">Jumlah</td>' in peserta_html
+    assert '<td rowspan="2">Total</td>' in peserta_html
+    assert '<td rowspan="2">Keterangan</td>' in peserta_html
+    assert "  <tr>\n    <td>Lk</td>\n    <td>Pr</td>\n  </tr>" in peserta_html
+
+    komponen_rows = [
+        f"<fcel>{idx}<fcel>Komponen {idx}<fcel>✓<ecel><ecel><fcel>Baik<ecel><nl>"
+        for idx in range(1, 16)
+    ]
+    komponen_otsl = (
+        "No<fcel>Komponen Kegiatan<fcel>Hasil Monitoring<lcel><lcel><lcel><lcel><nl>"
+        "<ucel><ucel><fcel>Ada Lengkap<fcel>Ada Tidak Lengkap<fcel>Tidak Ada<fcel>Ket<fcel>Catatan<nl>"
+        + "".join(komponen_rows)
+    )
+    komponen_html = convert_otsl_to_html(komponen_otsl)
+    assert komponen_html.startswith("<table>")
+    assert komponen_html.count("<tr>") == 17
+    assert '<td rowspan="2">No</td>' in komponen_html
+    assert '<td rowspan="2">Komponen Kegiatan</td>' in komponen_html
+    assert '<td colspan="5">Hasil Monitoring</td>' in komponen_html
+    assert (
+        "  <tr>\n"
+        "    <td>Ada Lengkap</td>\n"
+        "    <td>Ada Tidak Lengkap</td>\n"
+        "    <td>Tidak Ada</td>\n"
+        "    <td>Ket</td>\n"
+        "    <td>Catatan</td>\n"
+        "  </tr>"
+    ) in komponen_html
+
+
+def test_convert_otsl_to_html_missing_leading_fcel_edge_cases_and_prose_guard() -> None:
+    """Verify leading-cell recovery handles spans/prose boundaries without swallowing genuine prose."""
+    # Top-left cell spans horizontally and vertically with omitted leading <fcel>
+    span_otsl = "No<lcel><fcel>Total<nl><ucel><xcel><fcel>B<nl>"
+    span_html = convert_otsl_to_html(span_otsl)
+    assert span_html.startswith("<table>")
+    assert '<td colspan="2" rowspan="2">No</td>' in span_html
+    assert "<td>Total</td>" in span_html
+    assert "<td>B</td>" in span_html
+
+    # Preceding prose separated by blank line stays outside while 'No' enters the table
+    mixed_otsl = "Ringkasan:\n\nNo<fcel>Nama<nl><fcel>1<fcel>Adi<nl>"
+    mixed_html = convert_otsl_to_html(mixed_otsl)
+    assert mixed_html.startswith("Ringkasan:\n\n<table>")
+    assert "<td>No</td>" in mixed_html
+    assert "<td>Nama</td>" in mixed_html
+
+    # Single-row table with clean adjacent cell token
+    single_otsl = "No<fcel>Peserta<nl>"
+    single_html = convert_otsl_to_html(single_otsl)
+    assert single_html.startswith("<table>")
+    assert "<td>No</td>" in single_html
+    assert "<td>Peserta</td>" in single_html
+
+    # Genuine prose prefixes must remain outside <table>
+    for prose_otsl, expected_prefix in (
+        ("Intro text <fcel>Col 1<fcel>Col 2<nl><fcel>Val 1<fcel>Val 2<nl>", "Intro text\n\n<table>"),
+        ("Intro text <fcel>Col 1<nl>", "Intro text\n\n<table>"),
+        ("Summary:<fcel>Col 1<fcel>Col 2<nl><fcel>Val 1<fcel>Val 2<nl>", "Summary:\n\n<table>"),
+        ("Summary:<fcel>Col 1<nl><fcel>1<fcel>2<nl>", "Summary:\n\n<table>"),
+        ("Intro text<fcel>Col 1<fcel>Col 2<nl><fcel>Val 1<fcel>Val 2<nl>", "Intro text\n\n<table>"),
+        ("Here is the table.<fcel>Col 1<nl>", "Here is the table.\n\n<table>"),
+        ("Intro\n\n<fcel>Col 1<fcel>Col 2<nl><fcel>Val 1<fcel>Val 2<nl>", "Intro\n\n<table>"),
+    ):
+        out = convert_otsl_to_html(prose_otsl)
+        assert out.startswith(expected_prefix), f"Unexpected output for {prose_otsl!r}: {out!r}"
+
 
 
 

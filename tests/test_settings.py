@@ -786,3 +786,47 @@ def test_legacy_glm_ocr_model_repo_migrated_only_in_from_env(
     monkeypatch.setenv("OCR_MODEL_REPO", "custom/my-glm-ocr-finetune.gguf")
     custom_loaded = Settings.from_env()
     assert custom_loaded.model_repo == "custom/my-glm-ocr-finetune.gguf"
+
+
+def test_layout_mode_default_and_env_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """Verify layout_mode defaults to 'auto', loads from env/legacy alias, and round-trips via save_to_env."""
+    import logging
+
+    for k in ["OCR_LAYOUT_MODE", "LAYOUT_MODE"]:
+        monkeypatch.delenv(k, raising=False)
+
+    assert Settings.from_env().layout_mode == "auto"
+    assert Settings(layout_mode="  TWO_STAGE  ").layout_mode == "two_stage"
+
+    monkeypatch.setenv("OCR_LAYOUT_MODE", "single_stage")
+    assert Settings.from_env().layout_mode == "single_stage"
+
+    monkeypatch.delenv("OCR_LAYOUT_MODE", raising=False)
+    monkeypatch.setenv("LAYOUT_MODE", "two_stage")
+    with caplog.at_level(logging.WARNING):
+        legacy_loaded = Settings.from_env()
+    assert legacy_loaded.layout_mode == "two_stage"
+    assert "Legacy environment variable 'LAYOUT_MODE' is deprecated" in caplog.text
+
+    monkeypatch.delenv("LAYOUT_MODE", raising=False)
+    env_file = tmp_path / "layout.env"
+    Settings(layout_mode="two_stage").save_to_env(env_file)
+    assert "OCR_LAYOUT_MODE='two_stage'" in env_file.read_text(encoding="utf-8")
+
+    for k in ["OCR_LAYOUT_MODE", "LAYOUT_MODE"]:
+        monkeypatch.delenv(k, raising=False)
+    assert Settings.from_env(env_file).layout_mode == "two_stage"
+
+
+@pytest.mark.parametrize("bad_mode", ["", "three_stage", 123])
+def test_invalid_layout_mode_rejected(bad_mode) -> None:
+    """Verify Settings rejects invalid layout_mode values."""
+    with pytest.raises(ValueError, match="LAYOUT_MODE"):
+        Settings(layout_mode=bad_mode)
+
+
+def test_invalid_layout_mode_env_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Settings.from_env rejects invalid OCR_LAYOUT_MODE values."""
+    monkeypatch.setenv("OCR_LAYOUT_MODE", "bogus_mode")
+    with pytest.raises(ValueError, match="Invalid LAYOUT_MODE"):
+        Settings.from_env()

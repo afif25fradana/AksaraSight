@@ -328,13 +328,13 @@ def test_engine_forwards_dpi_and_max_image_dimension(mock_client: MagicMock) -> 
     with patch("core.engine.ingest", return_value=iter([])) as mock_ingest:
         # Default config: reads from settings
         engine.process_document("dummy.pdf")
-        mock_ingest.assert_called_with("dummy.pdf", dpi=150, max_image_dimension=1024)
+        mock_ingest.assert_called_with("dummy.pdf", dpi=150, max_image_dimension=1024, include_pil=False)
 
     with patch("core.engine.ingest", return_value=iter([])) as mock_ingest:
         # Explicit JobConfig override
         custom_cfg = JobConfig(dpi=200, max_image_dimension=4096)
         engine.process_document("dummy.pdf", config=custom_cfg)
-        mock_ingest.assert_called_with("dummy.pdf", dpi=200, max_image_dimension=4096)
+        mock_ingest.assert_called_with("dummy.pdf", dpi=200, max_image_dimension=4096, include_pil=False)
 
 
 def test_engine_verify_backend_lifecycle_and_caching(mock_client: MagicMock) -> None:
@@ -680,4 +680,656 @@ def test_process_document_otsl_table_conversion(sample_pdf_path: Path) -> None:
     assert result.status == JobStatus.SUCCESS
     assert "<table>" in result.pages[0].markdown
     assert "<td>Col 1</td>" in result.pages[0].markdown
+
+
+def test_engine_trims_repetition_loop_and_sets_partial_status(sample_pdf_path: Path) -> None:
+    """Verify repetition loop trimming triggers PARTIAL status and preserves table + notice cleanly."""
+    client = MagicMock(spec=VisionClient)
+    loop_otsl = "<fcel>Header<nl>" + ("repeated cell text. " * 10)
+    client.complete.return_value = (loop_otsl, {"id": "cmpl-loop"}, 0.1, False)
+
+    engine = OCREngine(client=client)
+    result = engine.process_document(sample_pdf_path, config=JobConfig(max_pages=1))
+
+    assert result.status == JobStatus.PARTIAL
+    assert result.pages[0].status == JobStatus.PARTIAL
+    assert result.pages[0].truncated is True
+    assert "<table>" in result.pages[0].markdown
+    assert "[...output truncated at token limit...]" in result.pages[0].markdown
+
+
+def test_engine_does_not_false_positive_truncate_wide_empty_table(sample_pdf_path: Path) -> None:
+    """Verify legitimate 15 trailing <ecel> cells on normal stop stay JobStatus.SUCCESS."""
+    client = MagicMock(spec=VisionClient)
+    wide_otsl = "<fcel>Col1" + ("<ecel>" * 15) + "<nl><fcel>Val1" + ("<ecel>" * 15)
+    client.complete.return_value = (wide_otsl, {"id": "cmpl-wide"}, 0.1, False)
+
+    engine = OCREngine(client=client)
+    result = engine.process_document(sample_pdf_path, config=JobConfig(prompt_mode="table", max_pages=1))
+
+    assert result.status == JobStatus.SUCCESS
+    assert result.pages[0].status == JobStatus.SUCCESS
+    assert result.pages[0].truncated is False
+    assert "[...output truncated at token limit...]" not in result.pages[0].markdown
+
+
+def test_engine_triggers_otsl_conversion_on_any_otsl_tag_in_default_mode(sample_pdf_path: Path) -> None:
+    """Verify OTSL conversion triggers on any _OTSL_TAG_RE match (e.g. <lcel><nl>) even in default mode."""
+    client = MagicMock(spec=VisionClient)
+    client.complete.return_value = ("Title<lcel><nl>", {"id": "cmpl-stray"}, 0.1, False)
+
+    engine = OCREngine(client=client)
+    result = engine.process_document(sample_pdf_path, config=JobConfig(prompt_mode="text", max_pages=1))
+
+    assert result.status == JobStatus.SUCCESS
+    assert result.pages[0].markdown == "Title"
+
+
+# Two-Stage Layout Pipeline Tests
+
+
+def _make_non_blank_png(path: Path, width: int = 200, height: int = 200) -> Path:
+    from PIL import ImageDraw
+
+    img = Image.new("RGB", (width, height), "white")
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 20, 180, 60], fill="black")
+    img.save(path, format="PNG")
+    return path
+
+
+def _make_blank_png(path: Path, width: int = 200, height: int = 200) -> Path:
+    img = Image.new("RGB", (width, height), "white")
+    img.save(path, format="PNG")
+    return path
+
+
+def test_engine_init_lazy_layout_detector_and_close() -> None:
+    """Verify OCREngine.__init__ leaves _layout_detector None and close() closes it."""
+    client = MagicMock(spec=VisionClient)
+    engine = OCREngine(client=client)
+    assert engine._layout_detector is None
+    assert hasattr(engine, "_layout_detector_lock")
+
+    fake_detector = MagicMock()
+    engine._layout_detector = fake_detector
+    engine.close()
+    fake_detector.close.assert_called_once()
+    assert engine._layout_detector is None
+
+
+def test_engine_layout_corrupt_fails_loud_never_falls_back(tmp_path: Path, mock_client: MagicMock) -> None:
+    """LayoutModelCorruptError must fail loud with aborted=True even in auto mode."""
+    from core.model_manager import LayoutModelCorruptError
+
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    engine = OCREngine(settings=Settings(layout_mode="auto"), client=mock_client)
+
+    with patch("core.engine.get_local_layout_model_path", side_effect=LayoutModelCorruptError("SHA-256 mismatch")):
+        result = engine.process_document(img_path)
+
+    assert result.status == JobStatus.FAILED
+    assert result.aborted is True
+    assert "SHA-256 mismatch" in (result.error or "")
+    assert result.layout_fallback_reason is None
+    mock_client.complete.assert_not_called()
+
+
+def test_engine_layout_missing_auto_falls_back_two_stage_fails(
+    tmp_path: Path,
+    mock_client: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Missing layout weights fail loud in two_stage and log warning once + fallback in auto."""
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    engine = OCREngine(client=mock_client)
+
+    with patch("core.engine.get_local_layout_model_path", return_value=None):
+        res_strict = engine.process_document(img_path, config=JobConfig(layout_mode="two_stage"))
+        assert res_strict.status == JobStatus.FAILED
+        assert res_strict.aborted is True
+        mock_client.complete.assert_not_called()
+
+        caplog.clear()
+        res_auto = engine.process_document(img_path, config=JobConfig(layout_mode="auto"))
+        assert res_auto.status == JobStatus.SUCCESS
+        assert res_auto.layout_fallback_reason is not None
+        assert res_auto.pages[0].raw_json == load_real_glm_ocr_response(
+            content="# Page Title\nRecognized text.", cmpl_id="test-cmpl"
+        )
+        assert mock_client.complete.call_count == 1
+        warn_records = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warn_records) == 1
+
+
+def test_engine_custom_prompt_and_single_stage_skip_layout(tmp_path: Path, mock_client: MagicMock) -> None:
+    """custom_prompt and layout_mode='single_stage' bypass layout model lookup completely."""
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    engine = OCREngine(client=mock_client)
+
+    with patch("core.engine.get_local_layout_model_path") as mock_get_layout:
+        res_single = engine.process_document(img_path, config=JobConfig(layout_mode="single_stage"))
+        assert res_single.status == JobStatus.SUCCESS
+        mock_get_layout.assert_not_called()
+
+        res_custom = engine.process_document(
+            img_path,
+            config=JobConfig(layout_mode="two_stage", custom_prompt="Custom prompt:"),
+        )
+        assert res_custom.status == JobStatus.SUCCESS
+        mock_get_layout.assert_not_called()
+
+
+def test_engine_two_stage_multi_region_flow_sampling_otsl_and_pil_cleanup(
+    tmp_path: Path,
+) -> None:
+    """Verify two-stage flow: region crops, sampling kwargs, OTSL/loop trim, superset raw_json, PIL close."""
+    from core.layout import LayoutBox
+
+    img_path = _make_non_blank_png(tmp_path / "multi.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    boxes = [
+        LayoutBox(0, "doc_title", "text", (10, 10, 180, 40), 0.95, 0, "OCR:"),
+        LayoutBox(1, "image", "image", (10, 45, 180, 80), 0.90, 1, "OCR:"),
+        LayoutBox(2, "table", "table", (10, 85, 180, 140), 0.92, 2, "Table Recognition:"),
+        LayoutBox(3, "display_formula", "formula", (10, 145, 180, 190), 0.91, 3, "Formula Recognition:"),
+    ]
+
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = boxes
+
+    seen_calls = []
+
+    def complete_side_effect(**kwargs):
+        seen_calls.append(kwargs)
+        prompt = kwargs["prompt"]
+        if prompt == "OCR:":
+            return ("# Title", {"usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}, 0.1, False)
+        if prompt == "Table Recognition:":
+            return (
+                "<fcel>H1<fcel>H2<nl><fcel>A<fcel>B",
+                {"usage": {"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30}},
+                0.2,
+                False,
+            )
+        return ("$$E=mc^2$$", {"usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}}, 0.15, False)
+
+    client = MagicMock(spec=VisionClient)
+    client.complete.side_effect = complete_side_effect
+
+    cancel_token = threading.Event()
+    progress_events = []
+
+    engine = OCREngine(settings=Settings(backend="llama-cpp", layout_mode="two_stage"), client=client)
+    engine._layout_detector = mock_detector
+
+    closed_images = []
+    orig_ingest = __import__("core.engine", fromlist=["ingest"]).ingest
+
+    def tracking_ingest(*args, **kwargs):
+        assert kwargs.get("include_pil") is True
+        for pg in orig_ingest(*args, **kwargs):
+            if pg.pil_image is not None:
+                orig_close = pg.pil_image.close
+
+                def _track_close(fn=orig_close, p=pg):
+                    closed_images.append(p.page_num)
+                    fn()
+
+                pg.pil_image.close = _track_close  # type: ignore[method-assign]
+            yield pg
+
+    with (
+        patch("core.engine.get_local_layout_model_path", return_value=model_path),
+        patch("core.engine.ingest", side_effect=tracking_ingest),
+    ):
+        result = engine.process_document(
+            img_path,
+            cancel_token=cancel_token,
+            progress_callback=lambda p, t, r: progress_events.append((p, t, r)),
+        )
+
+    assert result.status == JobStatus.SUCCESS
+    assert len(progress_events) == 1
+    assert closed_images == [1]
+
+    # Image region skipped; 3 VLM calls executed
+    assert len(seen_calls) == 3
+    assert seen_calls[0]["prompt"] == "OCR:"
+    assert seen_calls[0]["dry_multiplier"] == 0.5
+    assert seen_calls[0]["dry_base"] == 1.75
+    assert seen_calls[0]["dry_allowed_length"] == 3
+    assert seen_calls[0]["dry_penalty_last_n"] == 256
+    assert seen_calls[0]["cancel_token"] is cancel_token
+    assert "repeat_penalty" not in seen_calls[0]
+
+    assert seen_calls[1]["prompt"] == "Table Recognition:"
+    assert seen_calls[1]["dry_multiplier"] == 0.5
+
+    assert seen_calls[2]["prompt"] == "Formula Recognition:"
+    assert seen_calls[2]["repeat_penalty"] == 1.1
+    assert "dry_multiplier" not in seen_calls[2]
+
+    page = result.pages[0]
+    assert "# Title" in page.markdown
+    assert "<table>" in page.markdown
+    assert "$$E=mc^2$$" in page.markdown
+
+    assert page.raw_json is not None
+    assert page.raw_json["pipeline_mode"] == "two_stage"
+    assert page.raw_json["regions_detected"] == 3
+    assert page.raw_json["usage"] == {"prompt_tokens": 42, "completion_tokens": 23, "total_tokens": 65}
+    assert len(page.raw_json["regions"]) == 3
+    assert page.raw_json["layout_latency"] >= 0.0
+    assert "layout_model" in page.raw_json
+    assert "layout_fallback_reason" in page.raw_json
+
+
+def test_engine_dry_kwargs_omitted_for_non_llama_cpp_backend(tmp_path: Path) -> None:
+    """DRY sampling defaults are only passed when doc_settings.backend == 'llama-cpp'."""
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    client = MagicMock(spec=VisionClient)
+    client.complete.return_value = ("Text", {"usage": {"total_tokens": 5}}, 0.1, False)
+
+    engine = OCREngine(settings=Settings(backend="ollama", layout_mode="single_stage"), client=client)
+    res = engine.process_document(img_path)
+
+    assert res.status == JobStatus.SUCCESS
+    call_kw = client.complete.call_args.kwargs
+    assert "dry_multiplier" not in call_kw
+
+
+def test_engine_zero_region_rules_a_b_c_d(tmp_path: Path) -> None:
+    """Verify all 4 zero-region rules: blank skip, non-blank fallback, text-mode fallback, table/formula empty."""
+    from core.layout import LayoutBox
+
+    blank_path = _make_blank_png(tmp_path / "blank.png")
+    non_blank_path = _make_non_blank_png(tmp_path / "non_blank.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    client = MagicMock(spec=VisionClient)
+    client.complete.return_value = ("Fallback OCR", {"usage": {"total_tokens": 12}}, 0.1, False)
+    mock_detector = MagicMock()
+
+    engine = OCREngine(settings=Settings(layout_mode="two_stage"), client=client)
+    engine._layout_detector = mock_detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        # (a) all_boxes == [] and is_blank_page -> SUCCESS, "", 0 VLM calls
+        mock_detector.detect.return_value = []
+        res_a = engine.process_document(blank_path)
+        assert res_a.status == JobStatus.SUCCESS
+        assert res_a.pages[0].markdown == ""
+        assert res_a.pages[0].raw_json is not None
+        assert res_a.pages[0].raw_json["regions_detected"] == 0
+        assert client.complete.call_count == 0
+
+        # (b) all_boxes == [] and non-blank -> fallback to full-page VLM (cfg.effective_prompt)
+        res_b = engine.process_document(non_blank_path, config=JobConfig(prompt_mode="table"))
+        assert res_b.status == JobStatus.SUCCESS
+        assert res_b.pages[0].markdown == "Fallback OCR"
+        assert client.complete.call_count == 1
+        assert client.complete.call_args.kwargs["prompt"] == "Table Recognition:"
+
+        # (c) all_boxes != [] (only image) and matching == [] in text mode -> fallback to full-page "OCR:"
+        client.complete.reset_mock()
+        mock_detector.detect.return_value = [
+            LayoutBox(0, "image", "image", (10, 10, 180, 180), 0.9, 0, "OCR:")
+        ]
+        res_c = engine.process_document(non_blank_path, config=JobConfig(prompt_mode="text"))
+        assert res_c.status == JobStatus.SUCCESS
+        assert res_c.pages[0].markdown == "Fallback OCR"
+        assert client.complete.call_count == 1
+        assert client.complete.call_args.kwargs["prompt"] == "OCR:"
+
+        # (d) all_boxes != [] and matching == [] in table/formula mode -> "", SUCCESS, regions_detected=0, 0 VLM calls
+        client.complete.reset_mock()
+        mock_detector.detect.return_value = [
+            LayoutBox(0, "text", "text", (10, 10, 180, 100), 0.9, 0, "OCR:")
+        ]
+        res_d_table = engine.process_document(non_blank_path, config=JobConfig(prompt_mode="table"))
+        assert res_d_table.status == JobStatus.SUCCESS
+        assert res_d_table.pages[0].markdown == ""
+        assert res_d_table.pages[0].raw_json["regions_detected"] == 0
+        assert client.complete.call_count == 0
+
+
+def test_engine_two_stage_mid_page_cancel_discards_page_and_skips_callback(tmp_path: Path) -> None:
+    """Mid-page cancel after Stage 1 or between regions discards incomplete page and does not fire progress_callback."""
+    from core.layout import LayoutBox
+
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+    cancel_token = threading.Event()
+
+    boxes = [
+        LayoutBox(0, "text", "text", (10, 10, 180, 80), 0.9, 0, "OCR:"),
+        LayoutBox(1, "text", "text", (10, 90, 180, 180), 0.9, 1, "OCR:"),
+    ]
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = boxes
+
+    client = MagicMock(spec=VisionClient)
+
+    def complete_and_cancel(**kwargs):
+        cancel_token.set()
+        return ("Region 1", {"usage": {"total_tokens": 5}}, 0.1, False)
+
+    client.complete.side_effect = complete_and_cancel
+
+    cb_calls = []
+    engine = OCREngine(settings=Settings(layout_mode="two_stage"), client=client)
+    engine._layout_detector = mock_detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        res = engine.process_document(
+            img_path,
+            cancel_token=cancel_token,
+            progress_callback=lambda p, t, r: cb_calls.append((p, t, r)),
+        )
+
+    assert res.cancelled is True
+    assert res.status == JobStatus.CANCELLED
+    assert len(res.pages) == 0
+    assert cb_calls == []
+    assert client.complete.call_count == 1
+
+
+def test_engine_two_stage_per_page_deadline_stops_and_marks_partial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When per-page deadline expires mid-regions, remaining regions are marked failed and page is PARTIAL."""
+    from core.layout import LayoutBox
+
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    boxes = [
+        LayoutBox(0, "text", "text", (10, 10, 180, 80), 0.9, 0, "OCR:"),
+        LayoutBox(1, "table", "table", (10, 90, 180, 180), 0.9, 1, "Table Recognition:"),
+    ]
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = boxes
+
+    now = [1000.0]
+    monkeypatch.setattr("core.engine.time.monotonic", lambda: now[0])
+
+    client = MagicMock(spec=VisionClient)
+
+    def complete_slow(**kwargs):
+        now[0] += 50.0  # Exceeds 10.0 * 4.0 = 40.0s page budget after region 1
+        return ("Region 1 OK", {"usage": {"total_tokens": 5}}, 0.2, False)
+
+    client.complete.side_effect = complete_slow
+
+    engine = OCREngine(settings=Settings(timeout=10.0, layout_mode="two_stage"), client=client)
+    engine._layout_detector = mock_detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        res = engine.process_document(img_path)
+
+    assert res.status == JobStatus.PARTIAL
+    assert res.pages[0].status == JobStatus.PARTIAL
+    assert res.pages[0].truncated is False
+    assert "Region 1 OK" in res.pages[0].markdown
+    assert "> [Region 2 (table) failed:" in res.pages[0].markdown
+    assert client.complete.call_count == 1
+
+
+def test_engine_signature_filtering_and_no_masked_typeerror(tmp_path: Path) -> None:
+    """inspect.signature filters unsupported kwargs and never masks a real TypeError inside complete()."""
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+
+    class MinimalClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, image_b64: str, prompt: str, max_tokens: int | None = None):
+            self.calls += 1
+            return ("Minimal OK", {"usage": {"total_tokens": 3}}, 0.05, False)
+
+    minimal_engine = OCREngine(settings=Settings(layout_mode="single_stage"), client=MinimalClient())  # type: ignore[arg-type]
+    res = minimal_engine.process_document(img_path)
+    assert res.status == JobStatus.SUCCESS
+    assert res.pages[0].markdown == "Minimal OK"
+
+    class BuggyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, image_b64: str, prompt: str, max_tokens: int | None = None):
+            self.calls += 1
+            raise TypeError("real internal bug")
+
+    buggy_client = BuggyClient()
+    buggy_engine = OCREngine(settings=Settings(layout_mode="single_stage"), client=buggy_client)  # type: ignore[arg-type]
+    res_bug = buggy_engine.process_document(img_path)
+    assert res_bug.status == JobStatus.FAILED
+    assert buggy_client.calls == 1
+    assert "real internal bug" in (res_bug.error or "")
+
+
+def test_engine_two_stage_region_client_error_partial_and_all_fail(tmp_path: Path) -> None:
+    """Per-region ClientError emits inline placeholder; partial failure -> PARTIAL, all fail -> FAILED."""
+    from core.layout import LayoutBox
+
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    boxes = [
+        LayoutBox(0, "text", "text", (10, 10, 180, 80), 0.9, 0, "OCR:"),
+        LayoutBox(1, "table", "table", (10, 90, 180, 180), 0.9, 1, "Table Recognition:"),
+    ]
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = boxes
+
+    client = MagicMock(spec=VisionClient)
+    engine = OCREngine(settings=Settings(layout_mode="two_stage"), client=client)
+    engine._layout_detector = mock_detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        # 1 of 2 fails -> PARTIAL
+        client.complete.side_effect = [
+            ("First region OK", {"usage": {"total_tokens": 4}}, 0.1, False),
+            ClientError("region timeout"),
+        ]
+        res_partial = engine.process_document(img_path)
+        assert res_partial.status == JobStatus.PARTIAL
+        assert res_partial.pages[0].status == JobStatus.PARTIAL
+        assert "First region OK" in res_partial.pages[0].markdown
+        assert "> [Region 2 (table) failed: region timeout]" in res_partial.pages[0].markdown
+        assert res_partial.pages[0].error is not None
+
+        # All 2 fail -> FAILED
+        client.complete.side_effect = [
+            ClientError("err 1"),
+            ClientError("err 2"),
+        ]
+        res_failed = engine.process_document(img_path)
+        assert res_failed.status == JobStatus.FAILED
+        assert res_failed.pages[0].status == JobStatus.FAILED
+
+
+def test_engine_two_stage_dense_page_preserves_bottom_table_in_table_mode(tmp_path: Path) -> None:
+    """Dense page with 45 text boxes + bottom table preserves the table in table mode as SUCCESS."""
+    from core.layout import LayoutBox
+
+    img_path = _make_non_blank_png(tmp_path / "dense_table.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    boxes = [
+        LayoutBox(i, "text", "text", (10, 10, 180, 30), 0.9, i, "OCR:")
+        for i in range(45)
+    ]
+    boxes.append(LayoutBox(45, "table", "table", (10, 100, 180, 180), 0.95, 45, "Table Recognition:"))
+
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = boxes
+
+    client = MagicMock(spec=VisionClient)
+    client.complete.return_value = (
+        "<table><tr><td>Preserved</td></tr></table>",
+        {"usage": {"total_tokens": 10}},
+        0.1,
+        False,
+    )
+
+    engine = OCREngine(settings=Settings(layout_mode="two_stage"), client=client)
+    engine._layout_detector = mock_detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        res = engine.process_document(img_path, config=JobConfig(prompt_mode="table"))
+
+    assert res.status == JobStatus.SUCCESS
+    assert res.pages[0].status == JobStatus.SUCCESS
+    assert res.pages[0].error is None
+    assert client.complete.call_count == 1
+    assert "<table><tr><td>Preserved</td></tr></table>" in res.pages[0].markdown
+    assert "[Layout warning:" not in res.pages[0].markdown
+    assert res.pages[0].raw_json is not None
+    assert res.pages[0].raw_json["regions_detected"] == 1
+    assert "regions_truncated" not in res.pages[0].raw_json
+
+
+def test_engine_two_stage_truncates_matching_regions_above_max_as_partial(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Matching regions > MAX_REGIONS_PER_PAGE truncate cleanly, log warning, and mark PARTIAL."""
+    from core.layout import LayoutBox, MAX_REGIONS_PER_PAGE
+
+    img_path = _make_non_blank_png(tmp_path / "dense_text.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    total_boxes = MAX_REGIONS_PER_PAGE + 3
+    boxes = [
+        LayoutBox(i, "text", "text", (10, 10, 180, 50), 0.9, i, "OCR:")
+        for i in range(total_boxes)
+    ]
+
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = boxes
+
+    client = MagicMock(spec=VisionClient)
+    client.complete.return_value = ("Line", {"usage": {"total_tokens": 2}}, 0.01, False)
+
+    engine = OCREngine(settings=Settings(layout_mode="two_stage"), client=client)
+    engine._layout_detector = mock_detector
+
+    with (
+        caplog.at_level("WARNING", logger="core.engine"),
+        patch("core.engine.get_local_layout_model_path", return_value=model_path),
+    ):
+        res = engine.process_document(img_path, config=JobConfig(prompt_mode="text"))
+
+    assert client.complete.call_count == MAX_REGIONS_PER_PAGE
+    assert res.status == JobStatus.PARTIAL
+    page = res.pages[0]
+    assert page.status == JobStatus.PARTIAL
+    assert page.error is not None
+    assert "3" in page.error
+    assert page.raw_json is not None
+    assert page.raw_json["regions_detected"] == MAX_REGIONS_PER_PAGE
+    assert page.raw_json["regions_truncated"] == 3
+    assert (
+        f"> [Layout warning: omitted 3 additional region(s) beyond MAX_REGIONS_PER_PAGE={MAX_REGIONS_PER_PAGE}]"
+        in page.markdown
+    )
+    assert any("MAX_REGIONS_PER_PAGE" in rec.message for rec in caplog.records)
+
+
+def test_engine_two_stage_cancel_wakeup_in_client_error_discards_page(tmp_path: Path) -> None:
+    """When final region raises ClientError while cancel_token is set, cancel cleanly without callback."""
+    from core.layout import LayoutBox
+
+    img_path = _make_non_blank_png(tmp_path / "cancel_reg.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+    cancel_token = threading.Event()
+
+    boxes = [
+        LayoutBox(0, "text", "text", (10, 10, 180, 80), 0.9, 0, "OCR:"),
+        LayoutBox(1, "table", "table", (10, 90, 180, 180), 0.9, 1, "Table Recognition:"),
+    ]
+    mock_detector = MagicMock()
+    mock_detector.detect.return_value = boxes
+
+    call_idx = 0
+
+    def complete_side_effect(**kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return ("Region 1 OK", {"usage": {"total_tokens": 5}}, 0.1, False)
+        cancel_token.set()
+        raise ClientError("Request cancelled by user")
+
+    client = MagicMock(spec=VisionClient)
+    client.complete.side_effect = complete_side_effect
+
+    cb_calls = []
+    engine = OCREngine(settings=Settings(layout_mode="two_stage"), client=client)
+    engine._layout_detector = mock_detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        res = engine.process_document(
+            img_path,
+            cancel_token=cancel_token,
+            progress_callback=lambda p, t, r: cb_calls.append((p, t, r)),
+        )
+
+    assert res.cancelled is True
+    assert res.status == JobStatus.CANCELLED
+    assert res.error == "Processing cancelled by user on page 1"
+    assert len(res.pages) == 0
+    assert cb_calls == []
+    assert client.complete.call_count == 2
+
+
+def test_engine_single_stage_cancel_wakeup_in_client_error_discards_page(
+    sample_pdf_path: Path,
+    mock_client: MagicMock,
+) -> None:
+    """Single-stage ClientError while cancel_token is set cancels cleanly and discards incomplete page."""
+    cancel_token = threading.Event()
+    call_idx = 0
+
+    def complete_side_effect(*args, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return ("# Page 1", load_real_glm_ocr_response(content="# Page 1", cmpl_id="cmpl-1"), 0.1, False)
+        cancel_token.set()
+        raise ClientError("Request cancelled by user")
+
+    mock_client.complete.side_effect = complete_side_effect
+
+    cb_calls = []
+    engine = OCREngine(settings=Settings(layout_mode="single_stage"), client=mock_client)
+    res = engine.process_document(
+        sample_pdf_path,
+        cancel_token=cancel_token,
+        progress_callback=lambda p, t, r: cb_calls.append((p, t, r)),
+    )
+
+    assert res.cancelled is True
+    assert res.status == JobStatus.CANCELLED
+    assert res.error == "Processing cancelled by user on page 2"
+    assert len(res.pages) == 1
+    assert res.pages[0].page_num == 1
+    assert len(cb_calls) == 1
+    assert cb_calls[0][0] == 1
+    assert mock_client.complete.call_count == 2
+
+
+
 

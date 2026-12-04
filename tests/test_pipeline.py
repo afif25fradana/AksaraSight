@@ -680,3 +680,73 @@ def test_rasterize_page_rejects_oversized_image(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setattr("core.pipeline.MAX_RASTER_PIXELS", 5000)
     with pytest.raises(OversizedImageError, match="exceed safety threshold of 5,000 pixels"):
         rasterize_page(img_path, page_idx=0)
+
+
+def test_extracted_page_pil_image_default_and_metadata(tmp_path: Path) -> None:
+    """Verify ExtractedPage.pil_image defaults to None and is excluded from repr/equality."""
+    from core.pipeline import ExtractedPage
+
+    img_a = Image.new("RGB", (10, 10), color="red")
+    img_b = Image.new("RGB", (10, 10), color="blue")
+    page_default = ExtractedPage(page_num=1, image_b64="data:image/jpeg;base64,abc", width=10, height=10)
+    page_with_a = ExtractedPage(
+        page_num=1, image_b64="data:image/jpeg;base64,abc", width=10, height=10, pil_image=img_a
+    )
+    page_with_b = ExtractedPage(
+        page_num=1, image_b64="data:image/jpeg;base64,abc", width=10, height=10, pil_image=img_b
+    )
+
+    assert page_default.pil_image is None
+    assert page_with_a == page_with_b
+    assert "pil_image" not in repr(page_with_a)
+
+
+def test_ingest_image_include_pil_detached_rgb(tmp_path: Path) -> None:
+    """Verify ingest() attaches a detached, downscaled RGB Image only when include_pil=True."""
+    img_path = tmp_path / "rgba_sample.png"
+    Image.new("RGBA", (120, 80), color=(255, 0, 0, 128)).save(img_path, format="PNG")
+
+    default_pages = list(ingest(img_path, max_image_dimension=60))
+    assert len(default_pages) == 1
+    assert default_pages[0].pil_image is None
+
+    pil_pages = list(ingest(img_path, max_image_dimension=60, include_pil=True))
+    assert len(pil_pages) == 1
+    pil_img = pil_pages[0].pil_image
+    assert isinstance(pil_img, Image.Image)
+    assert pil_img.mode == "RGB"
+    assert pil_img.size == (60, 40)
+    assert pil_img.getpixel((0, 0)) == (255, 0, 0)
+
+
+def test_ingest_pdf_include_pil_detached_rgb(tmp_path: Path) -> None:
+    """Verify PDF ingestion attaches detached RGB Image copies when include_pil=True."""
+    pdf_path = tmp_path / "two_page.pdf"
+    doc = pdfium.PdfDocument.new()
+    doc.new_page(200, 100)
+    doc.new_page(100, 200)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    default_pages = list(ingest(pdf_path))
+    assert all(p.pil_image is None for p in default_pages)
+
+    pil_pages = list(ingest(pdf_path, dpi=144, max_image_dimension=300, include_pil=True))
+    assert len(pil_pages) == 2
+    for page in pil_pages:
+        assert isinstance(page.pil_image, Image.Image)
+        assert page.pil_image.mode == "RGB"
+        assert page.pil_image.size == (page.width, page.height)
+        assert page.pil_image.getpixel((0, 0)) is not None
+
+
+def test_ingest_mislabeled_pdf_include_pil(tmp_path: Path) -> None:
+    """Verify PDF format fallback to Pillow preserves include_pil=True."""
+    fake_pdf = tmp_path / "mislabeled.pdf"
+    Image.new("RGB", (40, 30), color="green").save(fake_pdf, format="PNG")
+
+    pages = list(ingest(fake_pdf, include_pil=True))
+    assert len(pages) == 1
+    assert isinstance(pages[0].pil_image, Image.Image)
+    assert pages[0].pil_image.mode == "RGB"
+    assert pages[0].pil_image.size == (40, 30)

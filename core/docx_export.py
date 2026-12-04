@@ -299,6 +299,7 @@ class _HTMLTableExtractor(HTMLParser):
         self._cell_colspan = 1
         self._cell_rowspan = 1
         self._cell_align = WD_ALIGN_PARAGRAPH.LEFT
+        self._rowspan_by_col: dict[int, int] = {}
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         tag = tag.lower()
@@ -319,6 +320,7 @@ class _HTMLTableExtractor(HTMLParser):
             self._current_table = []
             self._in_tr = False
             self._in_cell = False
+            self._rowspan_by_col = {}
             return
 
         if self._table_depth > 1:
@@ -438,9 +440,30 @@ class _HTMLTableExtractor(HTMLParser):
         self._nested_table_rows = 0
 
     def _flush_row(self) -> None:
-        if self._current_row:
+        has_active_rowspan = any(rem > 0 for rem in self._rowspan_by_col.values())
+        if self._current_row or has_active_rowspan:
             if len(self._current_table) < self.max_rows:
                 self._current_table.append(self._current_row)
+            next_rowspans: dict[int, int] = {
+                c: rem - 1 for c, rem in self._rowspan_by_col.items() if rem > 1
+            }
+            col = 0
+            for cell_dict in self._current_row:
+                while self._rowspan_by_col.get(col, 0) > 0:
+                    col += 1
+                cspan = min(cell_dict["colspan"], MAX_WORD_TABLE_COLUMNS)
+                rspan = cell_dict["rowspan"]
+                eff_cspan = 1
+                while eff_cspan < cspan and self._rowspan_by_col.get(col + eff_cspan, 0) == 0:
+                    eff_cspan += 1
+                if rspan > 1:
+                    for dc in range(eff_cspan):
+                        if col + dc < MAX_WORD_TABLE_COLUMNS:
+                            next_rowspans[col + dc] = max(
+                                next_rowspans.get(col + dc, 0), rspan - 1
+                            )
+                col += eff_cspan
+            self._rowspan_by_col = next_rowspans
             self._current_row = []
         self._in_tr = False
 
@@ -449,6 +472,7 @@ class _HTMLTableExtractor(HTMLParser):
             self.tables.append(self._current_table)
             self.sequence.append(("table", self._current_table, self._current_truncated_rows))
             self._current_table = []
+        self._rowspan_by_col = {}
         self._current_truncated_rows = 0
         self._in_table = False
         self._table_depth = 0
@@ -490,16 +514,21 @@ def _render_parsed_html_table(
                 col += 1
             raw_colspan = max(1, int(cell_dict.get("colspan", 1)))
             raw_rowspan = max(1, int(cell_dict.get("rowspan", 1)))
-            attempted_end_col = col + raw_colspan
+            # Clamp colspan before any cell already occupied by an earlier rowspan
+            effective_colspan = 1
+            while effective_colspan < raw_colspan and (r, col + effective_colspan) not in occupied:
+                effective_colspan += 1
+
+            attempted_end_col = col + effective_colspan
             if attempted_end_col > max_attempted_cols:
                 max_attempted_cols = attempted_end_col
 
             for dr in range(raw_rowspan):
-                for dc in range(raw_colspan):
+                for dc in range(effective_colspan):
                     occupied.add((r + dr, col + dc))
 
             if col < MAX_WORD_TABLE_COLUMNS:
-                colspan = min(raw_colspan, MAX_WORD_TABLE_COLUMNS - col)
+                colspan = min(effective_colspan, MAX_WORD_TABLE_COLUMNS - col)
                 rowspan = min(raw_rowspan, max(1, len(table_data) - r))
                 placements.append((r, col, cell_dict, rowspan, colspan))
             else:
@@ -510,13 +539,25 @@ def _render_parsed_html_table(
                     MAX_WORD_TABLE_COLUMNS,
                 )
 
-            col += raw_colspan
+            col += effective_colspan
 
     if not placements:
         return
 
+    non_empty_end_col = 0
+    for r, col, cell_dict, rowspan, colspan in placements:
+        if str(cell_dict.get("text", "")).strip():
+            non_empty_end_col = max(non_empty_end_col, col + colspan)
+
     total_rows = max(r + rowspan for r, col, cell, rowspan, colspan in placements)
-    max_cols = max(col + colspan for r, col, cell, rowspan, colspan in placements)
+    max_cols = max(1, non_empty_end_col) if non_empty_end_col > 0 else max(
+        col + colspan for r, col, cell, rowspan, colspan in placements
+    )
+    placements = [
+        (r, col, cell_dict, rowspan, min(colspan, max_cols - col))
+        for r, col, cell_dict, rowspan, colspan in placements
+        if col < max_cols
+    ]
 
     if total_rows == 0 or max_cols == 0:
         return

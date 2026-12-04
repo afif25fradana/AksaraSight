@@ -964,3 +964,71 @@ def test_runtime_download_rollback_on_pre_thread_failure_and_cancelled_error(
         assert app.state.last_runtime_download_status == prev_status
     finally:
         orchestrator.stop()
+
+
+def test_model_status_includes_additive_layout_model_and_download_endpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify GET /api/model/status includes layout_model and POST /api/layout-model/download works safely."""
+    from core.model_manager import PINNED_LAYOUT_MODEL, PINNED_LAYOUT_REPO, PINNED_LAYOUT_REVISION
+
+    mock_dl = MockModelDownloader()
+    mock_layout_dl = MockModelDownloader(
+        is_downloading=False,
+        bytes_downloaded=0,
+        total_bytes=int(PINNED_LAYOUT_MODEL["size_bytes"]),
+        current_file="",
+        percent=0.0,
+    )
+    app = create_app(
+        upload_dir=tmp_path,
+        model_downloader=mock_dl,
+        layout_model_downloader=mock_layout_dl,
+    )
+    client = AsgiClient(app)
+
+    monkeypatch.setattr("web.app.get_local_model_paths", lambda *a, **k: None)
+    monkeypatch.setattr("web.app.get_local_layout_model_path", lambda *a, **k: None)
+
+    status, _, body = client.get("/api/model/status")
+    assert status == 200
+    data = json.loads(body.decode("utf-8"))
+    assert "layout_model" in data
+    lm = data["layout_model"]
+    assert lm["repo"] == PINNED_LAYOUT_REPO
+    assert lm["revision"] == PINNED_LAYOUT_REVISION
+    assert lm["downloaded"] is False
+    assert lm["path"] is None
+    assert lm["total_bytes"] == int(PINNED_LAYOUT_MODEL["size_bytes"])
+
+    # Reject client-controlled download inputs
+    status_bad, _, _ = client.post(
+        "/api/layout-model/download",
+        headers={"content-type": "application/json"},
+        body=json.dumps({"url": "http://evil.com/x.onnx"}).encode("utf-8"),
+    )
+    assert status_bad == 400
+
+    status_q, _, _ = client.request("POST", "/api/layout-model/download", query_string="repo=evil")
+    assert status_q == 400
+
+    # Start layout model download
+    status_ok, _, resp_ok = client.post(
+        "/api/layout-model/download",
+        headers={"content-type": "application/json"},
+        body=b"{}",
+    )
+    assert status_ok == 202
+    assert json.loads(resp_ok.decode("utf-8"))["started"] is True
+    assert mock_layout_dl.download_started.wait(timeout=2.0) is True
+
+    # Conflict 409 when already downloading
+    mock_layout_dl.is_downloading = True
+    status_409, _, _ = client.post(
+        "/api/layout-model/download",
+        headers={"content-type": "application/json"},
+        body=b"{}",
+    )
+    assert status_409 == 409
+

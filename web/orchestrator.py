@@ -79,6 +79,7 @@ class JobState:
     run_id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     prompt_mode: str = "text"
     dpi: Optional[int] = None
+    layout_mode: Optional[str] = None
 
 
 class WebOrchestrator:
@@ -174,6 +175,8 @@ class WebOrchestrator:
                         "latency": p.get("latency", 0.0),
                         "tokens": p.get("tokens", 0),
                         "isTruncated": p.get("truncated", False),
+                        "error": p.get("error"),
+                        "status": p.get("status"),
                     }
 
                 file_size_str = "0.0 MB"
@@ -251,7 +254,13 @@ class WebOrchestrator:
             job.cancel_event.set()
         return job
 
-    def enqueue(self, job_id: str, prompt_mode: str = "text", dpi: Optional[int] = None) -> None:
+    def enqueue(
+        self,
+        job_id: str,
+        prompt_mode: str = "text",
+        dpi: Optional[int] = None,
+        layout_mode: Optional[str] = None,
+    ) -> None:
         """Enqueue an existing job for processing."""
         with self._lock:
             job = self.jobs.get(job_id)
@@ -278,6 +287,7 @@ class WebOrchestrator:
                 ) from exc
             job.prompt_mode = prompt_mode
             job.dpi = dpi
+            job.layout_mode = layout_mode
             job.run_id = run_id
             job.pages_data.clear()
             job.current_page = 0
@@ -397,6 +407,7 @@ class WebOrchestrator:
                 self._current_job_id = job.job_id
                 run_dpi = job.dpi
                 run_prompt_mode = job.prompt_mode
+                run_layout_mode = getattr(job, "layout_mode", None)
                 run_cancel_event = (
                     item_cancel_event
                     if item_cancel_event is not None
@@ -428,6 +439,13 @@ class WebOrchestrator:
                     text = page_res.markdown or ""
                     latency = getattr(page_res, "latency", 0.0)
                     truncated = getattr(page_res, "truncated", False)
+                    page_error = getattr(page_res, "error", None)
+                    raw_status = getattr(page_res, "status", None)
+                    page_status = (
+                        raw_status.value
+                        if hasattr(raw_status, "value")
+                        else (str(raw_status) if raw_status is not None else None)
+                    )
 
                     job.current_page = page_num
                     job.pages_data[page_num] = {
@@ -435,6 +453,8 @@ class WebOrchestrator:
                         "latency": latency,
                         "tokens": tokens,
                         "truncated": truncated,
+                        "error": page_error,
+                        "status": page_status,
                     }
                 self.broadcast(
                     "page_progress",
@@ -463,9 +483,14 @@ class WebOrchestrator:
                             dpi=effective_dpi,
                             max_image_dimension=getattr(doc_settings, "max_image_dimension", 2048),
                             prompt_mode=run_prompt_mode,
+                            layout_mode=run_layout_mode,
                         )
                     else:
-                        cfg = JobConfig(dpi=effective_dpi, prompt_mode=run_prompt_mode)
+                        cfg = JobConfig(
+                            dpi=effective_dpi,
+                            prompt_mode=run_prompt_mode,
+                            layout_mode=run_layout_mode,
+                        )
 
                     logger.info(
                         "Executing job %s with prompt_mode '%s' (effective prompt: %r)",
@@ -581,11 +606,29 @@ class WebOrchestrator:
                             for p_num, p in sorted(job.pages_data.items())
                             if p.get("truncated", False)
                         ]
-                        note = (
-                            f"Output truncated on page(s) {', '.join(map(str, truncated_pages))} (hit token limit)"
-                            if truncated_pages
-                            else "Output truncated (hit token limit)"
-                        )
+                        if truncated_pages:
+                            note = (
+                                f"Output truncated on page(s) {', '.join(map(str, truncated_pages))} (hit token limit)"
+                            )
+                        elif getattr(result, "error", None):
+                            note = result.error
+                        else:
+                            partial_err_pages = [
+                                p for p in getattr(result, "pages", [])
+                                if getattr(p, "error", None)
+                            ]
+                            if partial_err_pages:
+                                visible_errs = partial_err_pages[:3]
+                                details = "; ".join(
+                                    f"page {p.page_num}: {p.error}" for p in visible_errs
+                                )
+                                rem = len(partial_err_pages) - len(visible_errs)
+                                if rem > 0:
+                                    page_word = "page" if rem == 1 else "pages"
+                                    details += f"; and {rem} other {page_word} had partial errors"
+                                note = f"Partial extraction completed with errors on {details}"
+                            else:
+                                note = "Partial extraction completed with errors"
                         job.error = note
                         self.broadcast(
                             "completed",
@@ -594,7 +637,7 @@ class WebOrchestrator:
                                 "pages": job.page_count,
                                 "total_pages": job.page_count,
                                 "status": "partial",
-                                "truncated": True,
+                                "truncated": bool(truncated_pages),
                                 "truncated_pages": truncated_pages,
                                 "status_note": note,
                             },

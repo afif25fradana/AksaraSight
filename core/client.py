@@ -6,6 +6,7 @@ Provides resilient HTTP communication with local LLM serving engines
 
 import logging
 import random
+import threading
 import time
 from typing import Any, Dict, Optional, Tuple
 import requests
@@ -138,6 +139,11 @@ class VisionClient:
         timeout: Optional[float] = None,
         max_retries: Optional[int] = None,
         repeat_penalty: Optional[float] = None,
+        dry_multiplier: Optional[float] = None,
+        dry_base: Optional[float] = None,
+        dry_allowed_length: Optional[int] = None,
+        dry_penalty_last_n: Optional[int] = None,
+        cancel_token: Optional[threading.Event] = None,
     ) -> Tuple[str, Dict[str, Any], float, bool]:
         """Send a single page image and prompt to the local vision backend.
 
@@ -188,8 +194,16 @@ class VisionClient:
             "temperature": temperature,
             "stream": False,
         }
-        if repeat_penalty is not None:
-            payload["repeat_penalty"] = repeat_penalty
+        if self.settings.backend == "llama-cpp":
+            for key, value in (
+                ("repeat_penalty", repeat_penalty),
+                ("dry_multiplier", dry_multiplier),
+                ("dry_base", dry_base),
+                ("dry_allowed_length", dry_allowed_length),
+                ("dry_penalty_last_n", dry_penalty_last_n),
+            ):
+                if value is not None:
+                    payload[key] = value
 
         headers = {"Content-Type": "application/json"}
 
@@ -220,11 +234,11 @@ class VisionClient:
             if response.status_code == 200:
                 return self._parse_response(response, latency)
 
-            # Client error: HTTP 400 Bad Request (fail-fast, do not retry)
-            if response.status_code == 400:
+            # Non-retryable 4xx client errors (429 is handled below as retryable)
+            if 400 <= response.status_code < 500 and response.status_code not in RETRYABLE_STATUS_CODES:
                 snippet = response.text[:200]
                 raise BadRequestError(
-                    f"Local backend rejected request (HTTP 400): {snippet}"
+                    f"Local backend rejected request (HTTP {response.status_code}): {snippet}"
                 )
 
             # Retryable server errors
@@ -233,8 +247,12 @@ class VisionClient:
                     # Full-jitter exponential backoff: sleep in [0, backoff_factor * 2^attempt]
                     max_sleep = self.backoff_factor * (2 ** attempt)
                     sleep_time = random.uniform(0, max_sleep)
-                    time.sleep(sleep_time)
-                    continue
+                    if cancel_token is not None:
+                        if not cancel_token.wait(sleep_time):
+                            continue
+                    else:
+                        time.sleep(sleep_time)
+                        continue
 
             # Non-retryable error or retry exhaustion
             snippet = response.text[:200]

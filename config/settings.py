@@ -100,6 +100,7 @@ class Settings:
     max_pages: Optional[int] = None
     max_image_dimension: int = 2048
     max_tokens: int = 4096
+    layout_mode: str = "auto"
 
     def __post_init__(self) -> None:
         """Validate and normalize configuration attributes across all construction paths."""
@@ -230,6 +231,18 @@ class Settings:
             raise ValueError(f"MAX_TOKENS must be a positive integer, got: '{self.max_tokens}'") from exc
         object.__setattr__(self, "max_tokens", val_max_tokens)
 
+        from core.models import VALID_LAYOUT_MODES
+
+        if not isinstance(self.layout_mode, str):
+            raise ValueError(f"LAYOUT_MODE must be a string, got: '{self.layout_mode}'")
+        clean_layout_mode = self.layout_mode.strip().lower()
+        if clean_layout_mode not in VALID_LAYOUT_MODES:
+            valid_layout_modes = ", ".join(VALID_LAYOUT_MODES)
+            raise ValueError(
+                f"Invalid LAYOUT_MODE: '{self.layout_mode}'. Must be one of: {valid_layout_modes}"
+            )
+        object.__setattr__(self, "layout_mode", clean_layout_mode)
+
     @property
     def is_loopback(self) -> bool:
         """Determine whether the configured endpoint targets a local loopback address."""
@@ -305,6 +318,7 @@ class Settings:
 
         raw_max_dim = _get_env_with_fallback("OCR_MAX_IMAGE_DIMENSION", "MAX_IMAGE_DIMENSION", "2048")
         raw_max_tokens = _get_env_with_fallback("OCR_MAX_TOKENS", "MAX_TOKENS", "4096")
+        layout_mode = _get_env_with_fallback("OCR_LAYOUT_MODE", "LAYOUT_MODE", "auto")
 
         return cls(
             backend=backend,
@@ -321,6 +335,7 @@ class Settings:
             max_pages=max_pages,  # type: ignore[arg-type]  # string from env validated and cast to int in __post_init__
             max_image_dimension=raw_max_dim,  # type: ignore[arg-type]  # string from env validated and cast to int in __post_init__
             max_tokens=raw_max_tokens,  # type: ignore[arg-type]  # string from env validated and cast to int in __post_init__
+            layout_mode=layout_mode,
         )
 
     def save_to_env(self, env_path: Optional[str | Path] = None) -> Path:
@@ -353,6 +368,7 @@ class Settings:
             "OCR_LLAMA_SERVER_PATH": self.llama_server_path or "",
             "OCR_MODEL_REPO": self.model_repo,
             "OCR_AUTO_START_SERVER": "true" if self.auto_start_server else "false",
+            "OCR_LAYOUT_MODE": self.layout_mode,
         }
 
         # Also track legacy/unprefixed alias mappings

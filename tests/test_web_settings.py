@@ -67,9 +67,11 @@ def test_doctor_endpoint_execution_and_schema(tmp_path: Path) -> None:
     assert "status" in post_data
     assert "exit_code" in post_data
     assert "total_checks" in post_data
+    assert post_data["total_checks"] == 6
     assert "failed_checks" in post_data
     assert "checks" in post_data
     assert isinstance(post_data["checks"], list)
+    assert any(c.get("title") == "Layout Engine" for c in post_data["checks"])
     if post_data["checks"]:
         first_check = post_data["checks"][0]
         assert "category" in first_check
@@ -515,3 +517,44 @@ def test_diagnostics_run_closes_engine() -> None:
     assert report is not None
     mock_engine.verify_backend.assert_called_once_with(force=True)
     mock_engine.close.assert_called_once()
+
+
+def test_settings_endpoint_layout_mode_validation_and_persistence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify layout_mode is exposed in GET /api/settings, validated in PATCH, and persisted."""
+    pre_env = dict(os.environ)
+    try:
+        env_file = tmp_path / ".env"
+        monkeypatch.chdir(tmp_path)
+        app = create_app(upload_dir=tmp_path, env_path=env_file)
+        client = AsgiClient(app)
+
+        status, _, resp = client.get("/api/settings")
+        assert status == 200
+        data = json.loads(resp.decode("utf-8"))
+        assert data["layout_mode"] == "auto"
+
+        for mode in ("two_stage", "single_stage", "auto"):
+            status, _, resp = client.patch(
+                "/api/settings",
+                headers={"content-type": "application/json"},
+                body=json.dumps({"layout_mode": mode}).encode("utf-8"),
+            )
+            assert status == 200
+            res = json.loads(resp.decode("utf-8"))
+            assert res["settings"]["layout_mode"] == mode
+            assert app.state.settings.layout_mode == mode
+
+        for bad_val in ("invalid", "", 123):
+            status, _, _ = client.patch(
+                "/api/settings",
+                headers={"content-type": "application/json"},
+                body=json.dumps({"layout_mode": bad_val}).encode("utf-8"),
+            )
+            assert status == 400
+    finally:
+        os.environ.clear()
+        os.environ.update(pre_env)
+

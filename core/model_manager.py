@@ -35,6 +35,19 @@ PINNED_MODEL_FILES = {
 TOTAL_MODEL_BYTES = 1817539616
 REQUIRED_EXTRA_DISK_BYTES = 500_000_000
 
+# Isolated Pinned Layout Model Specification (PP-DocLayoutV3 ONNX)
+PINNED_LAYOUT_REPO = "PaddlePaddle/PP-DocLayoutV3_onnx"
+PINNED_LAYOUT_REVISION = "46bbdf188bb0a772c08aed74882ce7e51a8f1ea6"
+PINNED_LAYOUT_MODEL: Dict[str, Any] = {
+    "filename": "inference.onnx",
+    "size_bytes": 130502049,
+    "sha256": "45bf71750b00739a41fc209f132eb104a4d6b5bb29483c9078164d8b87cf28ba",
+}
+
+
+class LayoutModelCorruptError(RuntimeError):
+    """Raised when the cached layout ONNX model fails size, hash, or load checks."""
+
 
 def _migrate_legacy_models(
     legacy_dir: Path,
@@ -167,6 +180,21 @@ def get_models_dir() -> Path:
     )
 
 
+def get_layout_models_dir() -> Path:
+    """Return the target local directory for the pinned PP-DocLayoutV3 ONNX model."""
+    if sys.platform != "win32":
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        base_dir = Path(xdg_data) if xdg_data and xdg_data.strip() else Path.home() / ".local" / "share"
+        return base_dir / "aksarasight" / "models" / "pp-doclayout-v3"
+
+    return (
+        Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".local" / "share")))
+        / "AksaraSight"
+        / "models"
+        / "pp-doclayout-v3"
+    )
+
+
 def _compute_sha256(path: Path) -> str:
     """Compute SHA-256 hash of a file on disk."""
     hasher = hashlib.sha256()
@@ -250,6 +278,54 @@ def get_local_model_paths(
     return None
 
 
+def get_local_layout_model_path(
+    models_dir: Optional[Path] = None,
+    verify_hash: bool = True,
+) -> Optional[Path]:
+    """Resolve local path for the pinned layout ONNX model if present and valid.
+
+    Returns None when absent; raises LayoutModelCorruptError if present with a
+    size or SHA-256 mismatch (never unlinks files during validation).
+    """
+    filename = str(PINNED_LAYOUT_MODEL["filename"])
+    expected_size = int(PINNED_LAYOUT_MODEL["size_bytes"])
+    expected_sha256 = str(PINNED_LAYOUT_MODEL["sha256"]).lower()
+
+    if models_dir is not None:
+        candidates = [Path(models_dir) / filename]
+    else:
+        hf_home = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+        repo_folder = f"models--{PINNED_LAYOUT_REPO.replace('/', '--')}"
+        snapshot_dir = hf_home / "hub" / repo_folder / "snapshots" / PINNED_LAYOUT_REVISION
+        candidates = [get_layout_models_dir() / filename, snapshot_dir / filename]
+
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        if not candidate.is_file():
+            raise LayoutModelCorruptError(f"Layout model path is not a file: '{candidate}'")
+        try:
+            actual_size = candidate.stat().st_size
+            if actual_size != expected_size:
+                raise LayoutModelCorruptError(
+                    f"Layout model size mismatch for '{candidate}': expected {expected_size} bytes, got {actual_size}"
+                )
+            if verify_hash:
+                actual_sha256 = _compute_sha256(candidate).lower()
+                if actual_sha256 != expected_sha256:
+                    raise LayoutModelCorruptError(
+                        f"Layout model SHA-256 mismatch for '{candidate}': "
+                        f"expected {expected_sha256}, got {actual_sha256}"
+                    )
+            return candidate
+        except OSError as exc:
+            raise LayoutModelCorruptError(
+                f"Failed to verify layout model '{candidate}': {exc}"
+            ) from exc
+
+    return None
+
+
 _ACTIVE_DOWNLOAD_LOCK = threading.Lock()
 
 
@@ -309,6 +385,23 @@ class ModelDownloader:
         except Exception as cb_exc:
             logger.debug("Error in download progress callback: %s", cb_exc)
 
+    def _get_lock(self) -> threading.Lock:
+        return _ACTIVE_DOWNLOAD_LOCK
+
+    def _get_download_plan(
+        self,
+    ) -> Tuple[str, str, list[Tuple[str, Dict[str, Any]]], int, bool]:
+        return (
+            PINNED_MODEL_REPO,
+            PINNED_MODEL_REVISION,
+            [
+                ("model", PINNED_MODEL_FILES["model"]),
+                ("mmproj", PINNED_MODEL_FILES["mmproj"]),
+            ],
+            TOTAL_MODEL_BYTES,
+            True,
+        )
+
     def download(self) -> bool:
         """Execute resumable download with SHA-256 verification.
 
@@ -321,24 +414,28 @@ class ModelDownloader:
             ValueError: If downloaded file fails cryptographic hash check.
             requests.RequestException: On network error.
         """
-        if not _ACTIVE_DOWNLOAD_LOCK.acquire(blocking=False):
+        lock = self._get_lock()
+        if not lock.acquire(blocking=False):
             raise RuntimeError("Download already in progress")
 
         try:
             return self._execute_download()
         finally:
-            _ACTIVE_DOWNLOAD_LOCK.release()
+            lock.release()
 
     def _execute_download(self) -> bool:
         try:
+            repo, revision, files_to_download, total_bytes, should_prune_legacy = (
+                self._get_download_plan()
+            )
             self.dest_dir.mkdir(parents=True, exist_ok=True)
 
-            # Safely prune legacy model directory to free disk space
-            prune_legacy_models(self.dest_dir.parent)
+            if should_prune_legacy:
+                prune_legacy_models(self.dest_dir.parent)
 
             # Check available disk space
             usage = shutil.disk_usage(self.dest_dir)
-            required_space = TOTAL_MODEL_BYTES + REQUIRED_EXTRA_DISK_BYTES
+            required_space = total_bytes + REQUIRED_EXTRA_DISK_BYTES
             if usage.free < required_space:
                 err = f"Insufficient disk space: {usage.free} bytes available, {required_space} bytes required"
                 with self._state_lock:
@@ -352,17 +449,12 @@ class ModelDownloader:
                 self.is_downloading = True
                 self.error_message = None
                 self.bytes_downloaded = 0
-                self.total_bytes = TOTAL_MODEL_BYTES
+                self.total_bytes = total_bytes
             self._notify_progress()
-
-            files_to_download = [
-                ("model", PINNED_MODEL_FILES["model"]),
-                ("mmproj", PINNED_MODEL_FILES["mmproj"]),
-            ]
 
             http_client = self.session
 
-            for role, spec in files_to_download:
+            for _role, spec in files_to_download:
                 if self.cancel_event.is_set():
                     with self._state_lock:
                         self.is_downloading = False
@@ -431,7 +523,7 @@ class ModelDownloader:
                     self.bytes_downloaded += existing_bytes
                 self._notify_progress()
 
-                url = f"https://huggingface.co/{PINNED_MODEL_REPO}/resolve/{PINNED_MODEL_REVISION}/{filename}"
+                url = f"https://huggingface.co/{repo}/resolve/{revision}/{filename}"
                 headers = {"User-Agent": "AksaraSight-Local-Desktop"}
                 if existing_bytes > 0:
                     headers["Range"] = f"bytes={existing_bytes}-"
@@ -539,3 +631,50 @@ def get_model_downloader() -> ModelDownloader:
         if _global_downloader is None:
             _global_downloader = ModelDownloader()
         return _global_downloader
+
+
+_ACTIVE_LAYOUT_DOWNLOAD_LOCK = threading.Lock()
+
+
+class LayoutModelDownloader(ModelDownloader):
+    """Resumable downloader for the pinned PP-DocLayoutV3 ONNX layout model."""
+
+    def __init__(
+        self,
+        dest_dir: Optional[Path] = None,
+        session: Optional[requests.Session] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> None:
+        super().__init__(
+            dest_dir=dest_dir or get_layout_models_dir(),
+            session=session,
+            progress_callback=progress_callback,
+        )
+        self.total_bytes = int(PINNED_LAYOUT_MODEL["size_bytes"])
+
+    def _get_lock(self) -> threading.Lock:
+        return _ACTIVE_LAYOUT_DOWNLOAD_LOCK
+
+    def _get_download_plan(
+        self,
+    ) -> Tuple[str, str, list[Tuple[str, Dict[str, Any]]], int, bool]:
+        return (
+            PINNED_LAYOUT_REPO,
+            PINNED_LAYOUT_REVISION,
+            [("layout", PINNED_LAYOUT_MODEL)],
+            int(PINNED_LAYOUT_MODEL["size_bytes"]),
+            False,
+        )
+
+
+_global_layout_downloader: Optional[LayoutModelDownloader] = None
+_layout_downloader_lock = threading.Lock()
+
+
+def get_layout_model_downloader() -> LayoutModelDownloader:
+    """Return the shared LayoutModelDownloader singleton instance."""
+    global _global_layout_downloader
+    with _layout_downloader_lock:
+        if _global_layout_downloader is None:
+            _global_layout_downloader = LayoutModelDownloader()
+        return _global_layout_downloader

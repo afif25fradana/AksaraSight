@@ -301,19 +301,20 @@ def test_rate_limit_429_retries(mock_sleep: MagicMock) -> None:
     assert mock_session.post.call_count == 2
 
 
-def test_non_retryable_404_raises_server_error_without_retry() -> None:
-    resp_404 = MagicMock(spec=requests.Response)
-    resp_404.status_code = 404
-    resp_404.text = "Not Found"
+def test_non_retryable_4xx_raises_bad_request_error_without_retry() -> None:
+    for status_code, text in [(404, "Not Found"), (422, "Unprocessable Entity")]:
+        resp = MagicMock(spec=requests.Response)
+        resp.status_code = status_code
+        resp.text = text
 
-    mock_session = MagicMock(spec=requests.Session)
-    mock_session.post.return_value = resp_404
+        mock_session = MagicMock(spec=requests.Session)
+        mock_session.post.return_value = resp
 
-    client = VisionClient(session=mock_session)
-    with pytest.raises(ServerError, match="Local backend returned HTTP 404"):
-        client.complete("data:image/jpeg;base64,abc")
+        client = VisionClient(session=mock_session)
+        with pytest.raises(BadRequestError, match=f"Local backend rejected request .*HTTP {status_code}"):
+            client.complete("data:image/jpeg;base64,abc")
 
-    assert mock_session.post.call_count == 1
+        assert mock_session.post.call_count == 1
 
 
 # Defensive Response Parsing Tests
@@ -665,6 +666,110 @@ def test_client_error_paths_never_leak_base64_payload(caplog: pytest.LogCaptureF
     assert "CANARY_SECRET_PAYLOAD_ABC123_DO_NOT_LEAK" not in str(exc_info_timeout.value)
     assert "CANARY_SECRET_PAYLOAD_ABC123_DO_NOT_LEAK" not in repr(exc_info_timeout.value)
     assert "CANARY_SECRET_PAYLOAD_ABC123_DO_NOT_LEAK" not in caplog.text
+
+
+def test_complete_llama_cpp_dry_and_repeat_sampling_fields() -> None:
+    """Verify llama-cpp backend forwards optional DRY and repeat_penalty fields only when provided."""
+    mock_response = MagicMock(spec=requests.Response)
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]
+    }
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.post.return_value = mock_response
+
+    client = VisionClient(settings=Settings(backend="llama-cpp"), session=mock_session)
+    client.complete("data:image/jpeg;base64,abc")
+    default_body = mock_session.post.call_args[1]["json"]
+    for key in ("repeat_penalty", "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n"):
+        assert key not in default_body
+
+    client.complete(
+        "data:image/jpeg;base64,abc",
+        repeat_penalty=1.1,
+        dry_multiplier=0.8,
+        dry_base=1.75,
+        dry_allowed_length=2,
+        dry_penalty_last_n=128,
+    )
+    sent_body = mock_session.post.call_args[1]["json"]
+    assert sent_body["repeat_penalty"] == 1.1
+    assert sent_body["dry_multiplier"] == 0.8
+    assert sent_body["dry_base"] == 1.75
+    assert sent_body["dry_allowed_length"] == 2
+    assert sent_body["dry_penalty_last_n"] == 128
+
+
+@pytest.mark.parametrize("backend", ["ollama", "vllm"])
+def test_complete_non_llama_cpp_omits_llama_sampling_fields(backend: str) -> None:
+    """Verify llama.cpp-only sampling fields are never sent to ollama or vllm backends."""
+    mock_response = MagicMock(spec=requests.Response)
+    mock_response.status_code = 200
+    mock_response.json.return_value = {
+        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]
+    }
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.post.return_value = mock_response
+
+    client = VisionClient(settings=Settings(backend=backend), session=mock_session)
+    client.complete(
+        "data:image/jpeg;base64,abc",
+        repeat_penalty=1.1,
+        dry_multiplier=0.8,
+        dry_base=1.75,
+        dry_allowed_length=2,
+        dry_penalty_last_n=128,
+    )
+    sent_body = mock_session.post.call_args[1]["json"]
+    for key in ("repeat_penalty", "dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n"):
+        assert key not in sent_body
+
+
+def test_complete_cancel_token_breaks_retry_backoff_early() -> None:
+    """Verify cancel_token.wait() aborts retry backoff without issuing extra attempts or AssertionError."""
+    import threading
+    import time as time_mod
+
+    resp_503 = MagicMock(spec=requests.Response)
+    resp_503.status_code = 503
+    resp_503.text = "Service Unavailable"
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.post.return_value = resp_503
+
+    cancel_token = threading.Event()
+    cancel_token.set()
+
+    client = VisionClient(settings=Settings(max_retries=3), session=mock_session, backoff_factor=10.0)
+    start = time_mod.perf_counter()
+    with pytest.raises(ClientError, match="HTTP 503"):
+        client.complete("data:image/jpeg;base64,abc", cancel_token=cancel_token)
+    elapsed = time_mod.perf_counter() - start
+
+    assert mock_session.post.call_count == 1
+    assert elapsed < 0.5
+
+
+def test_complete_cancel_token_unset_allows_retries() -> None:
+    """Verify unset cancel_token uses wait() and completes retries when server recovers."""
+    import threading
+
+    resp_503 = MagicMock(spec=requests.Response)
+    resp_503.status_code = 503
+    resp_503.text = "Service Unavailable"
+    resp_200 = MagicMock(spec=requests.Response)
+    resp_200.status_code = 200
+    resp_200.json.return_value = {"choices": [{"message": {"content": "Recovered"}}]}
+
+    mock_session = MagicMock(spec=requests.Session)
+    mock_session.post.side_effect = [resp_503, resp_200]
+
+    cancel_token = threading.Event()
+    client = VisionClient(settings=Settings(max_retries=2), session=mock_session, backoff_factor=0.01)
+    text, _, _, _ = client.complete("data:image/jpeg;base64,abc", cancel_token=cancel_token)
+
+    assert text == "Recovered"
+    assert mock_session.post.call_count == 2
 
 
 

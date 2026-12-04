@@ -17,6 +17,7 @@ from core.hardware import (
     get_cached_hardware_profile,
     start_hardware_prewarm,
 )
+from core.model_manager import get_layout_model_downloader
 from core.models import JobConfig, JobStatus, OutputFormat
 from core.runtime_manager import (
     get_installed_runtime_path,
@@ -117,6 +118,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rasterization DPI for PDF documents (default: 100).",
     )
     parser.add_argument(
+        "--layout-mode",
+        choices=["auto", "two_stage", "single_stage"],
+        default=None,
+        help="Layout detection mode: 'auto' (default), 'two_stage', or 'single_stage'.",
+    )
+    parser.add_argument(
+        "--download-layout",
+        action="store_true",
+        help="Download and verify the pinned PP-DocLayoutV3 ONNX layout model and exit.",
+    )
+    parser.add_argument(
         "-q",
         "--quiet",
         action="store_true",
@@ -186,6 +198,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.doctor:
         return run_doctor(args)
 
+    # Handle --download-layout standalone setup action
+    if args.download_layout:
+        downloader = get_layout_model_downloader()
+        try:
+            ok = downloader.download()
+        except Exception as exc:
+            sys.stderr.write(f"Error downloading layout model: {exc}\n")
+            return 1
+        if not ok:
+            sys.stderr.write("Layout model download cancelled.\n")
+            return 1
+        sys.stdout.write(f"Layout model downloaded and verified in: {downloader.dest_dir}\n")
+        return 0
+
     # Ensure input argument was supplied
     if not args.input:
         parser.print_usage(sys.stderr)
@@ -235,6 +261,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_pages=args.max_pages if args.max_pages is not None else settings.max_pages,
         dpi=args.dpi or settings.dpi,
         max_image_dimension=settings.max_image_dimension,
+        layout_mode=args.layout_mode,
     )
 
     if input_path.is_dir():

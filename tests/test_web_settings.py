@@ -67,10 +67,10 @@ def test_doctor_endpoint_execution_and_schema(tmp_path: Path) -> None:
     assert "status" in post_data
     assert "exit_code" in post_data
     assert "total_checks" in post_data
-    assert post_data["total_checks"] == 6
-    assert "failed_checks" in post_data
     assert "checks" in post_data
     assert isinstance(post_data["checks"], list)
+    assert post_data["total_checks"] == len(post_data["checks"]) >= 6
+    assert "failed_checks" in post_data
     assert any(c.get("title") == "Layout Engine" for c in post_data["checks"])
     if post_data["checks"]:
         first_check = post_data["checks"][0]

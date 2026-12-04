@@ -1,6 +1,6 @@
 # AksaraSight: Technical Documentation & Architecture
 
-This document provides technical specifications, architecture notes, configuration details, and developer workflows for engineers, system administrators, and contributors.
+Technical specifications, architecture notes, configuration options, and developer workflows for AksaraSight.
 
 ---
 
@@ -21,7 +21,7 @@ This document provides technical specifications, architecture notes, configurati
 
 ## Architecture & Codebase Layout
 
-AksaraSight strictly isolates presentation layers from domain logic. The CLI and Web UI are thin consumers; all OCR execution, base64 payload encoding, image downscaling, and HTTP client interactions are centralized in `core/`.
+AksaraSight separates the UI from the OCR engine. The CLI and Web UI are thin consumers; all OCR execution, base64 payload encoding, image downscaling, and HTTP client calls live in `core/`.
 
 ```
 AksaraSight/
@@ -51,23 +51,25 @@ AksaraSight/
 ├── frontend/              # Local Web UI Single Page Application source (React 19, TS, Vite)
 ├── config/                # Configuration management
 │   └── settings.py        # Immutable, self-validating Settings dataclass & .env persistence
+├── assets/                # Application icons (`icon.ico`, `icon.png`)
 ├── docs/                  # Project documentation assets
 │   └── images/            # Documentation screenshots and UI assets
-├── scripts/               # Benchmarking, smoke tests, and build verification harnesses
-└── tests/                 # Automated test suite (unit, functional, and integration tests)
+├── scripts/               # Packaging (`build_portable.py`), benchmarking, and build verification harnesses
+├── tests/                 # Automated test suite (unit, functional, and integration tests)
+└── build_portable.spec    # PyInstaller specification for standalone Windows/Linux builds
 ```
 
-### Architectural Guarantees & Concurrency
+### Pipeline & Concurrency Behavior
 - **Two-Stage Layout Pipeline**: When `layout_mode` resolves to two-stage (`two_stage`, or `auto` with `PP-DocLayoutV3` downloaded), `core/layout.py` runs Stage 1 in-process on CPU via `onnxruntime` (`CPUExecutionProvider`) to detect reading-order regions, and `core/engine.py` routes each cropped region to Stage 2 VLM OCR. If the layout model is missing or fails to initialize in `auto` mode, `OCREngine` falls back to `single_stage` whole-page OCR and records `layout_fallback_reason`.
-- **Thread Safety**: `pypdfium2` PDF bindings are not thread-safe; all PDF operations are strictly serialized via `_PDFIUM_LOCK` in `core/pipeline.py`.
+- **Thread Safety**: `pypdfium2` PDF bindings are not thread-safe; all PDF operations are serialized via `_PDFIUM_LOCK` in `core/pipeline.py`.
 - **Worker Isolation**: Document OCR jobs run on background threads managed by `web/orchestrator.py`, streaming real-time progress over SSE without blocking FastAPI request handling.
-- **Fail-Safe Offline Behavior**: If the local backend is unreachable or drops connection mid-document, processing stops immediately with a `ServerOfflineError` rather than routing files externally.
+- **Offline Failure Behavior**: If the local backend is unreachable or drops connection mid-document, processing stops immediately with a `ServerOfflineError` rather than routing files externally.
 
 ---
 
 ## CLI Reference & Automation
 
-The CLI provides full scriptability, streaming stdout pipes, batch directory discovery, and diagnostic utilities.
+The CLI supports stdout piping, batch directory processing, and system diagnostics.
 
 ### Invocation Syntax
 ```powershell
@@ -92,7 +94,7 @@ python -m cli.main [input] [options]
 | `--endpoint` | OpenAI-compatible API base URL. | `http://localhost:8080/v1` |
 | `--allow-remote` | Explicitly permit non-loopback endpoints (see Security). | `False` |
 | `--max-pages` | Maximum pages to process per document. | `None` (unlimited) |
-| `--dpi` | PDF rasterization DPI (higher = clearer text, higher latency). | `100` |
+| `--dpi` | PDF rasterization DPI (higher = clearer text, higher latency). | `None` (uses `OCR_DPI`, default `100`) |
 | `-q, --quiet` | Suppress log messages; emit strictly transcription output. | `False` |
 | `-v, --version` | Show program's version number and exit. | `N/A` |
 
@@ -119,8 +121,6 @@ python -m cli.main .\scans\ -o .\docx_output\ -f docx --recursive
 python -m cli.main invoice.pdf -o .\output\ --dpi 150 --max-pages 5
 ```
 
----
-
 ### Web UI Server Options (`python -m web`)
 
 The Web UI workspace entrypoint accepts the following flags:
@@ -131,13 +131,13 @@ The Web UI workspace entrypoint accepts the following flags:
 | `--port` | Port number for the Web UI server. | `8000` |
 | `--dev` | Allow Vite frontend dev server origins (port 5173). | `False` |
 | `--reload` | Auto-reload Uvicorn server on code changes. | `False` |
-| `--no-browser` | Prevent auto-launching desktop app window or default browser on startup. | `False` |
+| `--no-browser` | Prevent auto-launching the Chromium `--app` window in packaged (`frozen`) binaries (`AksaraSight.exe` / `./AksaraSight`) and disable `SSEShutdownSupervisor` auto-shutdown on SSE disconnect. | `False` |
 
 ---
 
 ## Web API Reference & SSE Contract
 
-AksaraSight provides a lightweight local REST API and Server-Sent Events (SSE) stream powered by FastAPI (`web/app.py` and `web/orchestrator.py`). All endpoints strictly enforce loopback origin headers.
+AksaraSight exposes a local REST API and Server-Sent Events (SSE) stream via FastAPI (`web/app.py` and `web/orchestrator.py`). All endpoints enforce loopback origin headers.
 
 ### Diagnostics & Server Supervision
 - `GET /health`: Health check returning server status, backend mode, and endpoint diagnostics.
@@ -255,7 +255,7 @@ Settings are loaded from environment variables or a `.env` file via `config/sett
 | `OCR_MAX_IMAGE_DIMENSION` | `2048` | Longest-edge dimension cap (512–8192 px) to protect VRAM. |
 | `OCR_MAX_TOKENS` | `4096` | Maximum completion tokens allocated per OCR page (128–16384). |
 | `OCR_LAYOUT_MODE` | `auto` | Layout pipeline mode: `auto` (two-stage when `PP-DocLayoutV3` is available, else single-stage), `two_stage`, or `single_stage`. |
-| `OCR_OUTPUT_DIR` | None | Default directory for exported OCR artifacts (.md, .json, .docx). |
+| `OCR_OUTPUT_DIR` | `~/Documents/AksaraSight/output` (fallback `~/AksaraSight/output`) | Web UI export directory read directly by `web/app.py:get_output_dir()` (not managed on `Settings` in `config/settings.py`); CLI uses `-o/--output` or stdout. |
 | `AKSARA_ENV_FILE` | None | Optional custom path to load environment variables from. |
 | `HF_HOME` | None | Hugging Face cache root to discover existing local model weights. |
 
@@ -288,8 +288,8 @@ llama-server -m path/to/PaddleOCR-VL-1.6-GGUF.gguf --mmproj path/to/PaddleOCR-VL
 ## Security, Network Policy & Process Lifecycles
 
 - **Loopback Restriction by Default**: AksaraSight restricts network requests to loopback interfaces (`127.0.0.1`, `localhost`, `::1`). External endpoints require explicit `--allow-remote` or `OCR_ALLOW_REMOTE=true`.
-- **Explicit IPv4 Loopback Binding (`--host 127.0.0.1`)**: When spawning managed `llama-server` instances, `ServerManager` explicitly passes `--host 127.0.0.1` (`core/server_manager.py`), ensuring the inference server binds strictly to the local host interface rather than wildcard `0.0.0.0`.
-- **Proxy Bypass Prevention (`trust_env = False`)**: HTTP client sessions in `VisionClient` (`core/client.py`) and `ServerManager` (`core/server_manager.py`) explicitly set `trust_env = False` to prevent ambient system proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`) from intercepting or redirecting loopback traffic.
+- **Explicit IPv4 Loopback Binding (`--host 127.0.0.1`)**: When spawning managed `llama-server` instances, `ServerManager` passes `--host 127.0.0.1` (`core/server_manager.py`) so the inference server binds only to the local host interface rather than wildcard `0.0.0.0`.
+- **Proxy Bypass Prevention (`trust_env = False`)**: HTTP client sessions in `VisionClient` (`core/client.py`) and `ServerManager` (`core/server_manager.py`) set `trust_env = False` to prevent ambient system proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`) from intercepting or redirecting loopback traffic.
 - **Win32 Job Object Supervision**: On Windows, the managed `llama-server` process runs inside a Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000)`. If the Web UI or CLI process is terminated, the OS kernel terminates child server processes automatically.
 - **Cryptographic Verification**: Managed runtime binaries and CUDA support DLLs downloaded from GitHub release assets are verified against pinned SHA-256 digests prior to archive extraction.
 - **Zip-Slip Protection**: Directory extraction asserts canonical path boundaries, rejecting archives containing directory traversal attacks (`../`).
@@ -336,7 +336,7 @@ llama-server -m path/to/PaddleOCR-VL-1.6-GGUF.gguf --mmproj path/to/PaddleOCR-VL
     "layout_fallback_reason": null,
     "regions": [
       {
-        "index": 0,
+        "index": 1,
         "label": "text",
         "category": "text",
         "bbox": [48, 72, 910, 210],
@@ -348,8 +348,7 @@ llama-server -m path/to/PaddleOCR-VL-1.6-GGUF.gguf --mmproj path/to/PaddleOCR-VL
         "truncated": false,
         "error": null
       }
-    ],
-    "regions_truncated": 0
+    ]
   }
   ```
   (`regions_truncated` is included only when greater than `0`.)
@@ -359,15 +358,15 @@ llama-server -m path/to/PaddleOCR-VL-1.6-GGUF.gguf --mmproj path/to/PaddleOCR-VL
 ## Performance, Latency & Known Model Quirks
 
 - **DPI vs. Latency Trade-Off**:
-  - `100 DPI` (Default, ~1.7 MP): ~2.7s per page on an NVIDIA RTX 3050 Laptop GPU (60W). Provides reliable recognition on clear, standard printed text.
+  - `100 DPI` (Default, ~1.7 MP): ~2.7s per page on an NVIDIA RTX 3050 Laptop GPU (60W). Works well on clear, standard printed text.
   - `150 DPI` (~3.8 MP): ~5.6s per page. Recommended for dense small-print receipts or low-resolution scans.
   - `72 DPI`: ~1.5s per page. Faster throughput, but may introduce OCR distortion on fine print.
 - **Specialized Prompt Modes & Table Parsing**:
   PaddleOCR-VL-1.6 (0.9B VLM, Apache 2.0) routes document transcription through native prompt presets:
   - `text` (`OCR:`): Standard transcription for documents, correspondence, reports, and receipts into clean Markdown and DOCX.
   - `table` (`Table Recognition:`): Transcribes complex, multi-row, and nested tables using OTSL (Open Table Structure Language). AksaraSight's parser converts OTSL directly into semantic HTML and Markdown pipe tables with cell spanning support.
-  - `formula` (`Formula Recognition:`): Transcribes mathematical equations and expressions, rendered offline via KaTeX while scoping `repeat_penalty=1.1` to prevent LaTeX repetition loops.
-- **Page-Boundary Cancellation**: Active HTTP vision requests cannot be safely terminated mid-transfer without destroying the underlying HTTP connection pool. Cancelling multi-page jobs completes the current in-flight page before gracefully halting.
+  - `formula` (`Formula Recognition:`): Transcribes mathematical equations and expressions, rendered offline via KaTeX with `repeat_penalty=1.1` to prevent LaTeX repetition loops.
+- **Page-Boundary Cancellation**: Active HTTP vision requests cannot be safely terminated mid-transfer without destroying the underlying HTTP connection pool. Cancelling multi-page jobs completes the current in-flight page before stopping.
 
 ---
 
@@ -376,22 +375,22 @@ llama-server -m path/to/PaddleOCR-VL-1.6-GGUF.gguf --mmproj path/to/PaddleOCR-VL
 ### Application File Logging
 When running as a packaged desktop application, runtime logs are written directly to disk:
 - **Destination**: `%LOCALAPPDATA%\AksaraSight\logs\app.log` on Windows; `$XDG_STATE_HOME/aksarasight/logs/app.log` (defaulting to `~/.local/state/aksarasight/logs/app.log`) on Linux.
-- **Log Level Routing**: The root logger is initialized at `INFO` to record operational lifecycle events. To capture diagnostic troubleshooting details without polluting logs with high-volume third-party library noise (such as `urllib3` or `PIL`), `DEBUG` logging is enabled for internal application namespaces (`web` and `core`). Unhandled crashes are intercepted via `sys.excepthook` and recorded with full tracebacks.
+- **Log Level Routing**: The root logger is initialized at `INFO` to record operational lifecycle events. To capture troubleshooting details without polluting logs with high-volume third-party library noise (such as `urllib3` or `PIL`), `DEBUG` logging is enabled for internal application namespaces (`web` and `core`). Unhandled crashes are intercepted via `sys.excepthook` and recorded with full tracebacks.
 - **Log Rotation Policy**: Log file growth is bounded using a `RotatingFileHandler` configured with a 5 MB maximum file size (`maxBytes=5242880`) and up to 3 backup archives (`backupCount=3`, preserving `app.log.1`, `app.log.2`, and `app.log.3`).
 - **Multi-Instance Concurrency on Windows**: Windows enforces mandatory file locks on open file handles. When two application instances run concurrently and share the same log file, log rotation cannot rename active log files (`PermissionError`). Python's logging handler catches this condition internally, deferring rotation until the secondary process releases its handle. Standard single-instance execution rotates logs cleanly without interruption.
 
 ### Hardware Pre-Flight & Cold-Start Diagnostics
 PaddleOCR-VL-1.6 inference under the default 8,192 token context window (`-c 8192 --parallel 1`) requires approximately 3.0 GB of GPU VRAM. AksaraSight implements early hardware pre-flight checks to alert users before inference begins:
 - **Asynchronous Hardware Pre-Warming**: Both the CLI (`cli/main.py`) and Web UI (`web/app.py`) invoke `start_hardware_prewarm()` on cold start. This initializes hardware detection (querying `nvidia-smi` and Vulkan physical devices) on a background daemon thread, populating an in-memory cache without delaying application startup or blocking UI rendering.
-- **Low-VRAM Pre-Flight Warning**: When an NVIDIA GPU is detected with less than 3,000 MB of dedicated VRAM, an advisory warning is logged alerting the user that the server may experience CUDA out-of-memory errors or require partial CPU offloading. By checking cached profiles during server startup without acquiring blocking locks, the warning evaluates immediately without delaying server launch or freezing UI responsiveness.
-- **Diagnostic Recommendations (`--doctor`, `--detect-hardware`)**: Comprehensive system health diagnostics recommend >= 3,000 MB dedicated VRAM to guarantee headroom for OS display compositing. Values below 3,000 MB log a non-blocking advisory note while permitting normal server startup.
+- **Low-VRAM Pre-Flight Warning**: When an NVIDIA GPU is detected with less than 3,000 MB of dedicated VRAM, an advisory warning is logged alerting the user that the server may experience CUDA out-of-memory errors or require partial CPU offloading. Checking cached profiles during server startup avoids blocking locks, so the warning evaluates immediately without delaying launch or freezing UI responsiveness.
+- **Diagnostic Recommendations (`--doctor`, `--detect-hardware`)**: System health diagnostics recommend >= 3,000 MB dedicated VRAM to leave headroom for OS display compositing. Values below 3,000 MB log a non-blocking advisory note while permitting normal server startup.
 
 ---
 
 ## Testing, Build Verification & Portable Packaging
 
 ### Running the Test Suite
-The test suite is configured via `pytest.ini` (`testpaths = tests`). All tests are headless unit, functional, and integration tests covering document ingestion, formatting, hardware detection, model client, Web API routes, and runtime supervision. Runs identically on both Linux and Windows.
+The test suite is configured via `pytest.ini` (`testpaths = tests`). All tests are headless unit, functional, and integration tests covering document ingestion, formatting, hardware detection, model client, Web API routes, and runtime supervision. The suite runs on both Linux and Windows.
 
 Run tests from the repository root:
 

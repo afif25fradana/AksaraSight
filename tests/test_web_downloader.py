@@ -1164,3 +1164,133 @@ def test_model_download_resets_is_downloading_on_worker_error_and_thread_start_f
     assert mock_dl.is_downloading is False
 
 
+def test_concurrent_model_and_layout_download_serialize_under_state_lock(tmp_path: Path) -> None:
+    """Concurrent POST /api/model/download and /api/layout-model/download serialize to 202 + 409."""
+    from concurrent.futures import ThreadPoolExecutor
+    from core.model_manager import ModelDownloader
+
+    # 1. Real ModelDownloader.try_start_download atomicity
+    real_dl = ModelDownloader(dest_dir=tmp_path / "real")
+    barrier_unit = threading.Barrier(2)
+
+    def _claim() -> bool:
+        barrier_unit.wait(timeout=2.0)
+        return real_dl.try_start_download()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = list(pool.map(lambda _: _claim(), range(2)))
+    assert sorted(claims) == [False, True]
+    real_dl.reset_download_state()
+    assert real_dl.is_downloading is False
+
+    # 2. HTTP concurrency on /api/model/download and /api/layout-model/download
+    release_dl = threading.Event()
+
+    class BlockingDownloader(MockModelDownloader):
+        def download(self) -> bool:
+            self.download_started.set()
+            release_dl.wait(timeout=3.0)
+            return True
+
+    mock_dl = BlockingDownloader()
+    mock_layout_dl = BlockingDownloader()
+    mock_sm = MockServerManager(status=ServerStatus.OFFLINE)
+    app = create_app(
+        upload_dir=tmp_path,
+        model_downloader=mock_dl,
+        layout_model_downloader=mock_layout_dl,
+        server_manager=mock_sm,
+    )
+    client = AsgiClient(app)
+
+    try:
+        for endpoint in ("/api/model/download", "/api/layout-model/download"):
+            barrier_http = threading.Barrier(2)
+
+            def _post(ep: str = endpoint) -> int:
+                barrier_http.wait(timeout=2.0)
+                code, _, _ = client.post(
+                    ep,
+                    headers={"content-type": "application/json"},
+                    body=b"{}",
+                )
+                return code
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                codes = list(pool.map(lambda _: _post(), range(2)))
+            assert sorted(codes) == [202, 409]
+    finally:
+        release_dl.set()
+
+    for _ in range(50):
+        if not mock_dl.is_downloading and not mock_layout_dl.is_downloading:
+            break
+        time.sleep(0.02)
+
+
+def test_cancel_before_execute_download_starts_is_not_wiped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Immediate POST /api/model/download/cancel before _execute_download() runs must not be wiped."""
+    from core.model_manager import ModelDownloader
+
+    dl = ModelDownloader(dest_dir=tmp_path / "models")
+    # Simulate atomic claim done by POST /api/model/download
+    assert dl.try_start_download() is True
+
+    app = create_app(
+        upload_dir=tmp_path,
+        model_downloader=dl,
+        server_manager=MockServerManager(status=ServerStatus.OFFLINE),
+    )
+    client = AsgiClient(app)
+
+    # Cancel arrives before worker thread enters _execute_download()
+    status_code, _, body = client.post("/api/model/download/cancel")
+    assert status_code == 200
+    assert json.loads(body.decode("utf-8"))["cancelled"] is True
+    assert dl.cancel_event.is_set() is True
+
+    class _FakeUsage:
+        free = 100 * 1024**3
+
+    monkeypatch.setattr("core.model_manager.shutil.disk_usage", lambda _p: _FakeUsage())
+    monkeypatch.setattr("core.model_manager.prune_legacy_models", lambda _p: None)
+
+    # _execute_download() must preserve cancel_event and return False immediately
+    result = dl.download()
+    assert result is False
+    assert dl.is_downloading is False
+
+
+def test_direct_model_downloader_download_clears_prior_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Direct ModelDownloader.download() clears a stale prior cancel_event when not already downloading."""
+    from core.model_manager import ModelDownloader
+
+    dl = ModelDownloader(dest_dir=tmp_path / "models")
+    dl.cancel()
+    assert dl.cancel_event.is_set() is True
+
+    class _FakeUsage:
+        free = 100 * 1024**3
+
+    class _ReachedDownloadSentinel(RuntimeError):
+        pass
+
+    def _fail_on_network(*args: Any, **kwargs: Any) -> Any:
+        raise _ReachedDownloadSentinel("Reached download loop with cancel_event cleared")
+
+    monkeypatch.setattr("core.model_manager.shutil.disk_usage", lambda _p: _FakeUsage())
+    monkeypatch.setattr("core.model_manager.prune_legacy_models", lambda _p: None)
+    monkeypatch.setattr(dl.session, "get", _fail_on_network)
+
+    with pytest.raises(_ReachedDownloadSentinel):
+        dl.download()
+    assert dl.cancel_event.is_set() is False
+
+
+

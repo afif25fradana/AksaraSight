@@ -1,7 +1,7 @@
 """FastAPI web application factory for AksaraSight."""
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 import dataclasses
 from datetime import datetime
 import json
@@ -1471,13 +1471,37 @@ def create_app(
             },
         }
 
+    def _try_claim_download(dl: Any) -> bool:
+        if hasattr(dl, "try_start_download"):
+            return bool(dl.try_start_download())
+        state_lock = getattr(dl, "_state_lock", None) or nullcontext()
+        with state_lock:
+            if getattr(dl, "is_downloading", False):
+                return False
+            if hasattr(dl, "is_downloading"):
+                dl.is_downloading = True
+            cancel_ev = getattr(dl, "cancel_event", None)
+            if cancel_ev is not None:
+                cancel_ev.clear()
+            if hasattr(dl, "error_message"):
+                dl.error_message = None
+            return True
+
+    def _release_download(dl: Any) -> None:
+        if hasattr(dl, "reset_download_state"):
+            dl.reset_download_state()
+        elif hasattr(dl, "is_downloading"):
+            state_lock = getattr(dl, "_state_lock", None) or nullcontext()
+            with state_lock:
+                dl.is_downloading = False
+
     @app.post("/api/layout-model/download", status_code=status.HTTP_202_ACCEPTED)
     async def post_layout_model_download(request: Request) -> Dict[str, Any]:
         """Initiate background download of the pinned PP-DocLayoutV3 ONNX model."""
         await _reject_client_download_inputs(request)
 
         layout_downloader = getattr(app.state, "layout_model_downloader", None) or get_layout_model_downloader()
-        if getattr(layout_downloader, "is_downloading", False):
+        if not _try_claim_download(layout_downloader):
             raise HTTPException(
                 status_code=409,
                 detail="Layout model download is already in progress",
@@ -1498,8 +1522,6 @@ def create_app(
             }
             app.state.last_layout_model_download_status = payload
             app_orchestrator.broadcast("layout_model_download_progress", payload)
-
-        layout_downloader.progress_callback = on_layout_progress
 
         def _bg_layout_download() -> None:
             try:
@@ -1551,21 +1573,18 @@ def create_app(
                     app.state.last_layout_model_download_status = err_payload
                     app_orchestrator.broadcast("layout_model_download_progress", err_payload)
             finally:
-                if hasattr(layout_downloader, "is_downloading"):
-                    layout_downloader.is_downloading = False
+                _release_download(layout_downloader)
 
-        thread = threading.Thread(
-            target=_bg_layout_download,
-            daemon=True,
-            name="AksaraSight-LayoutModelDownloadWorker",
-        )
-        if hasattr(layout_downloader, "is_downloading"):
-            layout_downloader.is_downloading = True
         try:
+            layout_downloader.progress_callback = on_layout_progress
+            thread = threading.Thread(
+                target=_bg_layout_download,
+                daemon=True,
+                name="AksaraSight-LayoutModelDownloadWorker",
+            )
             thread.start()
         except BaseException:
-            if hasattr(layout_downloader, "is_downloading"):
-                layout_downloader.is_downloading = False
+            _release_download(layout_downloader)
             raise
         return {"started": True, "message": "Layout model download initiated"}
 
@@ -1584,7 +1603,7 @@ def create_app(
                 )
 
         downloader = getattr(app.state, "model_downloader", None) or get_model_downloader()
-        if getattr(downloader, "is_downloading", False):
+        if not _try_claim_download(downloader):
             raise HTTPException(
                 status_code=409,
                 detail="Model download is already in progress",
@@ -1627,8 +1646,6 @@ def create_app(
             }
             app.state.last_model_download_status = progress_payload
             app_orchestrator.broadcast("model_download_progress", progress_payload)
-
-        downloader.progress_callback = on_download_progress
 
         def _bg_download() -> None:
             try:
@@ -1681,21 +1698,18 @@ def create_app(
                     app.state.last_model_download_status = err_payload
                     app_orchestrator.broadcast("model_download_progress", err_payload)
             finally:
-                if hasattr(downloader, "is_downloading"):
-                    downloader.is_downloading = False
+                _release_download(downloader)
 
-        thread = threading.Thread(
-            target=_bg_download,
-            daemon=True,
-            name="AksaraSight-ModelDownloadWorker",
-        )
-        if hasattr(downloader, "is_downloading"):
-            downloader.is_downloading = True
         try:
+            downloader.progress_callback = on_download_progress
+            thread = threading.Thread(
+                target=_bg_download,
+                daemon=True,
+                name="AksaraSight-ModelDownloadWorker",
+            )
             thread.start()
         except BaseException:
-            if hasattr(downloader, "is_downloading"):
-                downloader.is_downloading = False
+            _release_download(downloader)
             raise
 
         return {"started": True, "message": "Model download initiated"}
@@ -1704,7 +1718,10 @@ def create_app(
     async def post_model_download_cancel() -> Dict[str, Any]:
         """Signal cooperative cancellation of active model download."""
         downloader = getattr(app.state, "model_downloader", None) or get_model_downloader()
-        if not getattr(downloader, "is_downloading", False):
+        state_lock = getattr(downloader, "_state_lock", None) or nullcontext()
+        with state_lock:
+            is_downloading = getattr(downloader, "is_downloading", False)
+        if not is_downloading:
             return {"cancelled": False, "message": "No active download to cancel"}
 
         if hasattr(downloader, "cancel"):

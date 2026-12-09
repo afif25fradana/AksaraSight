@@ -329,6 +329,8 @@ class MockModelDownloader:
         self.percent = percent
         self.download_started = threading.Event()
         self.cancel_called = threading.Event()
+        self.cancel_event = threading.Event()
+        self._state_lock = threading.Lock()
         self.progress_callback: Optional[Callable[..., None]] = None
 
     def get_status(self) -> Dict[str, Any]:
@@ -364,7 +366,9 @@ class MockModelDownloader:
 
     def cancel(self) -> None:
         self.cancel_called.set()
-        self.is_downloading = False
+        self.cancel_event.set()
+        with self._state_lock:
+            self.is_downloading = False
 
 
 @contextlib.contextmanager

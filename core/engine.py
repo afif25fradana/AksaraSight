@@ -289,6 +289,10 @@ class OCREngine:
             try:
                 layout_path = get_local_layout_model_path(verify_hash=True)
             except LayoutModelCorruptError as exc:
+                with self._layout_detector_lock:
+                    if self._layout_detector is not None and hasattr(self._layout_detector, "close"):
+                        self._layout_detector.close()
+                    self._layout_detector = None
                 result.aborted = True
                 result.error = str(exc)
                 result.total_duration = time.perf_counter() - start_time
@@ -296,6 +300,10 @@ class OCREngine:
                 return result
 
             if layout_path is None:
+                with self._layout_detector_lock:
+                    if self._layout_detector is not None and hasattr(self._layout_detector, "close"):
+                        self._layout_detector.close()
+                    self._layout_detector = None
                 reason = "Layout model not cached; fell back to single-stage OCR"
                 if effective_layout_mode == "two_stage":
                     result.aborted = True
@@ -306,21 +314,43 @@ class OCREngine:
                 logger.warning("%s", reason)
                 result.layout_fallback_reason = reason
             else:
+                created_new_detector = False
                 with self._layout_detector_lock:
-                    if self._layout_detector is None:
-                        self._layout_detector = LayoutDetector(model_path=layout_path)
-                    detector = self._layout_detector
+                    cached = self._layout_detector
+                    if cached is not None:
+                        cached_path = getattr(cached, "model_path", None)
+                        if isinstance(cached_path, (Path, str)) and Path(cached_path) != Path(layout_path):
+                            if hasattr(cached, "close"):
+                                cached.close()
+                            self._layout_detector = None
+                            cached = None
+                    detector = cached
+                if detector is None:
+                    detector = LayoutDetector(model_path=layout_path)
+                    created_new_detector = True
                 try:
                     if hasattr(detector, "_ensure_session"):
                         detector._ensure_session()
+                    if created_new_detector:
+                        with self._layout_detector_lock:
+                            if self._layout_detector is None:
+                                self._layout_detector = detector
+                            else:
+                                if hasattr(detector, "close"):
+                                    detector.close()
+                                detector = self._layout_detector
                     use_two_stage = True
                 except LayoutModelCorruptError as exc:
+                    if created_new_detector and hasattr(detector, "close"):
+                        detector.close()
                     result.aborted = True
                     result.error = str(exc)
                     result.total_duration = time.perf_counter() - start_time
                     result.resolve_status()
                     return result
                 except LayoutUnavailableError as exc:
+                    if created_new_detector and hasattr(detector, "close"):
+                        detector.close()
                     if effective_layout_mode == "two_stage":
                         result.aborted = True
                         result.error = str(exc)

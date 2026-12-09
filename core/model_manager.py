@@ -362,6 +362,21 @@ class ModelDownloader:
         """Signal the active download to stop without deleting partial progress."""
         self.cancel_event.set()
 
+    def try_start_download(self) -> bool:
+        """Atomically claim the download slot if no download is currently active."""
+        with self._state_lock:
+            if self.is_downloading:
+                return False
+            self.is_downloading = True
+            self.cancel_event.clear()
+            self.error_message = None
+            return True
+
+    def reset_download_state(self) -> None:
+        """Release the active download flag under the state lock."""
+        with self._state_lock:
+            self.is_downloading = False
+
     def get_status(self) -> Dict[str, Any]:
         """Return the current download status."""
         with self._state_lock:
@@ -445,7 +460,9 @@ class ModelDownloader:
                 raise OSError(err)
 
             with self._state_lock:
-                self.cancel_event.clear()
+                # Preserve cancel_event if a web endpoint already claimed is_downloading before worker entry
+                if not self.is_downloading:
+                    self.cancel_event.clear()
                 self.is_downloading = True
                 self.error_message = None
                 self.bytes_downloaded = 0

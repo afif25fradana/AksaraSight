@@ -511,3 +511,52 @@ def test_crop_region_is_blank_select_and_stitch() -> None:
     ]
     stitched = stitch_regions(regions)
     assert stitched == "# Title\n\n<table><tr><td>A</td></tr></table>\n\n[Region 4 (display_formula) failed: Timeout]"
+
+
+def test_layout_detector_session_run_error_raises_layout_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """session.run() failures (RuntimeError, ValueError, ORT pybind11 errors) raise LayoutUnavailableError."""
+    from core.layout import LayoutDetector, LayoutUnavailableError
+
+    model_file = tmp_path / "inference.onnx"
+    model_file.write_bytes(b"fake-onnx")
+
+    mock_session = MagicMock()
+    _install_fake_ort(monkeypatch, session_factory=MagicMock(return_value=mock_session))
+
+    # 1. RuntimeError from session.run() -> LayoutUnavailableError
+    mock_session.run.side_effect = RuntimeError("ORT execution failure")
+    detector = LayoutDetector(model_path=model_file)
+    with pytest.raises(LayoutUnavailableError, match="Layout inference failed: ORT execution failure"):
+        detector.detect(Image.new("RGB", (200, 200), "white"))
+
+    # 2. Fake onnxruntime.capi.onnxruntime_pybind11_state Fail / InvalidArgument
+    class FakeFail(Exception):
+        pass
+
+    class FakeInvalidArgument(Exception):
+        pass
+
+    fake_capi = types.ModuleType("onnxruntime.capi")
+    fake_pybind = types.ModuleType("onnxruntime.capi.onnxruntime_pybind11_state")
+    fake_pybind.Fail = FakeFail  # type: ignore[attr-defined]
+    fake_pybind.InvalidArgument = FakeInvalidArgument  # type: ignore[attr-defined]
+    fake_capi.onnxruntime_pybind11_state = fake_pybind  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime.capi", fake_capi)
+    monkeypatch.setitem(sys.modules, "onnxruntime.capi.onnxruntime_pybind11_state", fake_pybind)
+    sys.modules["onnxruntime"].capi = fake_capi  # type: ignore[attr-defined]
+
+    mock_session.run.side_effect = FakeFail("CUDA OOM in ORT")
+    with pytest.raises(LayoutUnavailableError, match="Layout inference failed: CUDA OOM in ORT"):
+        detector.detect(Image.new("RGB", (200, 200), "white"))
+
+    mock_session.run.side_effect = FakeInvalidArgument("Bad tensor shape")
+    with pytest.raises(LayoutUnavailableError, match="Layout inference failed: Bad tensor shape"):
+        detector.detect(Image.new("RGB", (200, 200), "white"))
+
+    # 3. Direct LayoutUnavailableError passes through without double-wrapping
+    mock_session.run.side_effect = LayoutUnavailableError("Direct unavailable")
+    with pytest.raises(LayoutUnavailableError, match=r"^Direct unavailable$"):
+        detector.detect(Image.new("RGB", (200, 200), "white"))
+

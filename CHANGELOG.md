@@ -4,7 +4,7 @@ A chronological overview of the development, architecture, security hardening, a
 
 ---
 
-## [Unreleased] (targeting v1.4.0)
+## [1.4.0] - 2026-12-09
 
 *Focus: Production engine migration to PaddleOCR-VL-1.6, WinUI 3 desktop workbench redesign, borderless Chromium app-mode launcher, in-process NVML GPU telemetry, vector branding, Linux platform support, and concurrency & reliability hardening.*
 
@@ -58,6 +58,9 @@ A chronological overview of the development, architecture, security hardening, a
 - **Read-Only Executable Parent `.env` Detection**: Fixed frozen Linux settings resolution by checking `exe_env.parent.exists() and not os.access(exe_env.parent, os.W_OK)`, preventing XDG fallback when executable directory is not present on disk in mock test environments.
 - **Mock-Safe Desktop Shell Return Code Evaluation**: Evaluated `xdg-open` return code safely without breaking under bare `unittest.mock.patch` objects lacking integer return codes.
 - **OTSL & DOCX Multi-Table Fidelity**: Hardened OTSL table parsing and DOCX multi-table export fidelity (`core/formatter.py`, `core/docx_export.py`) and aligned `PP-DocLayoutV3` recall threshold, sliver floor, and overlap filtering (`core/layout.py`).
+- **Layout Detector Caching & Path Invalidation**: Deferred caching of the layout detector instance until ONNX session initialization succeeds and invalidated cached instances when the model path changes.
+- **Layout Inference Error Mapping**: Mapped ONNX Runtime `session.run()` failures to `LayoutUnavailableError`, preserving `single_stage` fallback in `auto` mode and fail-closed behavior in `two_stage` mode.
+- **Download State & Cancellation Lock Synchronization**: Synchronized download state initialization and cancellation flag reset under `_state_lock` before returning HTTP `202` on download requests.
 
 ---
 

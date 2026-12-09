@@ -115,4 +115,4 @@ For CLI reference options, environment variable configuration, custom server com
 ## License
 
 MIT License. See [LICENSE](LICENSE) for details.  
-PaddleOCR-VL-1.6 model weights are subject to the upstream Apache 2.0 License.
+PaddleOCR-VL-1.6 model weights and `PP-DocLayoutV3_onnx` layout model weights are subject to the upstream Apache 2.0 License.

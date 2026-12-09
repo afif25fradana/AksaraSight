@@ -18,6 +18,39 @@ _MIN_BOX_EDGE_PX = 6
 _NMS_IOU_SAME = 0.6
 _NMS_IOU_DIFF = 0.98
 
+_ORT_STATE_ERROR_NAMES: Tuple[str, ...] = (
+    "InvalidArgument",
+    "Fail",
+    "RuntimeException",
+    "EPFail",
+    "EngineError",
+    "InvalidGraph",
+    "InvalidProtobuf",
+    "NotImplemented",
+    "NotFound",
+    "NoSuchFile",
+    "NoModel",
+    "ModelLoaded",
+    "ModelLoadCanceled",
+    "ModelRequiresCompilation",
+    "DeviceReset",
+)
+
+
+def _get_ort_inference_exceptions() -> Tuple[type[BaseException], ...]:
+    """Resolve ORT pybind11 runtime exceptions plus standard runtime/value errors."""
+    exc_types: List[type[BaseException]] = [RuntimeError, ValueError]
+    try:
+        import onnxruntime.capi.onnxruntime_pybind11_state as ort_state  # type: ignore[import-untyped]
+    except Exception:
+        ort_state = None
+    if ort_state is not None:
+        for name in _ORT_STATE_ERROR_NAMES:
+            err_cls = getattr(ort_state, name, None)
+            if isinstance(err_cls, type) and issubclass(err_cls, BaseException):
+                exc_types.append(err_cls)
+    return tuple(exc_types)
+
 # Exact 25-class label map from PP-DocLayoutV3 inference.yml (indices 0..24)
 LAYOUT_LABELS: Tuple[str, ...] = (
     "abstract",
@@ -255,14 +288,19 @@ class LayoutDetector:
         )
 
         session = self._ensure_session()
-        outputs = session.run(
-            ["fetch_name_0", "fetch_name_1"],
-            {
-                "im_shape": im_shape,
-                "image": image_tensor,
-                "scale_factor": scale_factor,
-            },
-        )
+        try:
+            outputs = session.run(
+                ["fetch_name_0", "fetch_name_1"],
+                {
+                    "im_shape": im_shape,
+                    "image": image_tensor,
+                    "scale_factor": scale_factor,
+                },
+            )
+        except LayoutUnavailableError:
+            raise
+        except _get_ort_inference_exceptions() as exc:
+            raise LayoutUnavailableError(f"Layout inference failed: {exc}") from exc
 
         raw_boxes = np.asarray(outputs[0], dtype=np.float32)
         if len(outputs) > 1 and outputs[1] is not None:

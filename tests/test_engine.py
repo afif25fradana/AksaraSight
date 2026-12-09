@@ -1331,5 +1331,117 @@ def test_engine_single_stage_cancel_wakeup_in_client_error_discards_page(
     assert mock_client.complete.call_count == 2
 
 
+def test_engine_layout_ensure_session_failure_does_not_cache_new_detector(
+    tmp_path: Path,
+    mock_client: MagicMock,
+) -> None:
+    """When _ensure_session() fails on a newly constructed LayoutDetector, it is not cached on engine."""
+    from core.layout import LayoutUnavailableError
+
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    new_detector = MagicMock()
+    new_detector._ensure_session.side_effect = LayoutUnavailableError("EP init failed")
+
+    engine = OCREngine(settings=Settings(layout_mode="auto"), client=mock_client)
+    with (
+        patch("core.engine.get_local_layout_model_path", return_value=model_path),
+        patch("core.engine.LayoutDetector", return_value=new_detector),
+    ):
+        res = engine.process_document(img_path)
+
+    assert res.status == JobStatus.SUCCESS
+    assert "EP init failed" in (res.layout_fallback_reason or "")
+    assert engine._layout_detector is None
+
+
+def test_engine_layout_model_path_switch_closes_old_detector_and_caches_new(
+    tmp_path: Path,
+    mock_client: MagicMock,
+) -> None:
+    """Switching layout model path closes the old cached detector and caches the new one; None invalidates it."""
+    from core.layout import LayoutBox
+
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    path_a = tmp_path / "a" / "inference.onnx"
+    path_b = tmp_path / "b" / "inference.onnx"
+    path_a.parent.mkdir(parents=True, exist_ok=True)
+    path_b.parent.mkdir(parents=True, exist_ok=True)
+    path_a.write_bytes(b"onnx-a")
+    path_b.write_bytes(b"onnx-b")
+
+    detector_a = MagicMock()
+    detector_a.model_path = path_a
+    detector_a.detect.return_value = [
+        LayoutBox(0, "text", "text", (10, 10, 180, 80), 0.9, 0, "OCR:")
+    ]
+
+    detector_b = MagicMock()
+    detector_b.model_path = path_b
+    detector_b.detect.return_value = [
+        LayoutBox(0, "text", "text", (10, 10, 180, 80), 0.9, 0, "OCR:")
+    ]
+
+    engine = OCREngine(settings=Settings(layout_mode="auto"), client=mock_client)
+
+    with (
+        patch("core.engine.get_local_layout_model_path", return_value=path_a),
+        patch("core.engine.LayoutDetector", return_value=detector_a),
+    ):
+        res1 = engine.process_document(img_path)
+    assert res1.status == JobStatus.SUCCESS
+    assert engine._layout_detector is detector_a
+
+    with (
+        patch("core.engine.get_local_layout_model_path", return_value=path_b),
+        patch("core.engine.LayoutDetector", return_value=detector_b),
+    ):
+        res2 = engine.process_document(img_path)
+    assert res2.status == JobStatus.SUCCESS
+    detector_a.close.assert_called_once()
+    assert engine._layout_detector is detector_b
+
+    with patch("core.engine.get_local_layout_model_path", return_value=None):
+        res3 = engine.process_document(img_path)
+    assert res3.status == JobStatus.SUCCESS
+    detector_b.close.assert_called_once()
+    assert engine._layout_detector is None
+
+
+def test_engine_layout_detect_unavailable_falls_back_in_auto_and_aborts_in_two_stage(
+    tmp_path: Path,
+    mock_client: MagicMock,
+) -> None:
+    """detect() raising LayoutUnavailableError falls back in auto mode and aborts in two_stage mode."""
+    from core.layout import LayoutUnavailableError
+
+    img_path = _make_non_blank_png(tmp_path / "doc.png")
+    model_path = tmp_path / "inference.onnx"
+    model_path.write_bytes(b"onnx")
+
+    detector = MagicMock()
+    detector.model_path = model_path
+    detector.detect.side_effect = LayoutUnavailableError("Layout inference failed: ORT crash")
+
+    engine = OCREngine(settings=Settings(layout_mode="auto"), client=mock_client)
+    engine._layout_detector = detector
+
+    with patch("core.engine.get_local_layout_model_path", return_value=model_path):
+        res_auto = engine.process_document(img_path, config=JobConfig(layout_mode="auto"))
+        assert res_auto.status == JobStatus.SUCCESS
+        assert "Layout inference failed: ORT crash" in (res_auto.layout_fallback_reason or "")
+        assert mock_client.complete.call_count == 1
+
+        mock_client.complete.reset_mock()
+        res_strict = engine.process_document(img_path, config=JobConfig(layout_mode="two_stage"))
+        assert res_strict.status == JobStatus.FAILED
+        assert res_strict.aborted is True
+        assert "Layout inference failed: ORT crash" in (res_strict.error or "")
+        mock_client.complete.assert_not_called()
+
+
+
 
 

@@ -1,0 +1,59 @@
+[package]
+name = "aksarasight"
+version = "2.0.0"
+description = "Windows 11 x64 local archival & document OCR desktop application"
+authors = ["Afif Fradana"]
+edition = "2024"
+rust-version = "1.94.0"
+
+[lib]
+name = "aksarasight_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "aksarasight"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2.8.0", features = [] }
+
+[dependencies]
+tauri = { version = "2.13.0", features = [] }
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-opener = "2.7.3"
+
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "std"] }
+pdfium-render = { version = "0.9.7", default-features = false, features = ["pdfium_latest", "image_latest", "thread_safe"] }
+ndarray = "0.17.2"
+image = "0.25.10"
+fast_image_resize = "6.2.0"
+
+reqwest = { version = "0.13.5", features = ["json", "stream"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "fs", "io-util"] }
+tokio-util = { version = "0.7.20", default-features = false }
+futures-util = "0.3.34"
+
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+regex = "1.12.4"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = "0.3.23"
+directories = "6.0.0"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Threading",
+  "Win32_Storage_FileSystem",
+] }

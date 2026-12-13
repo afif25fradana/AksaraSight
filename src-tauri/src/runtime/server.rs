@@ -1,0 +1,510 @@
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use thiserror::Error;
+
+use crate::constants::logs_dir;
+use crate::runtime::downloader::{get_installed_runtime_path, get_local_vlm_model_paths};
+use crate::runtime::job_object::WinJobObject;
+use crate::settings::AppSettings;
+
+const LOG_RING_CAPACITY: usize = 200;
+const LOG_LINE_MAX_CHARS: usize = 1024;
+
+#[derive(Debug, Error)]
+pub enum ServerError {
+    #[error("Managed llama-server runtime is not installed for backend '{0}'")]
+    RuntimeMissing(String),
+    #[error("Model weights (PaddleOCR-VL-1.6-GGUF) are not downloaded")]
+    ModelMissing,
+    #[error("A managed llama-server process is already running")]
+    AlreadyRunning,
+    #[error("Port {0} is already in use on 127.0.0.1")]
+    PortInUse(u16),
+    #[error("Failed to spawn llama-server: {0}")]
+    SpawnFailed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ServerStatus {
+    Offline,
+    Starting,
+    Ready,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerStatusInfo {
+    pub status: ServerStatus,
+    pub message: String,
+    pub endpoint: String,
+    pub pid: Option<u32>,
+    pub recent_logs: Vec<String>,
+}
+
+pub fn diagnose_failure(recent_logs: &[String]) -> &'static str {
+    let start = recent_logs.len().saturating_sub(25);
+    let joined = recent_logs[start..].join("\n").to_ascii_lowercase();
+    if joined.contains("address already in use")
+        || joined.contains("10048")
+        || joined.contains("failed to bind socket")
+        || joined.contains("could not bind")
+    {
+        return "Port already in use by another process";
+    }
+    if joined.contains("failed to initialize cuda") || joined.contains("cuda driver version") {
+        return "CUDA/GPU acceleration initialization failed";
+    }
+    if joined.contains("out of memory") || joined.contains("cuda out of memory") {
+        return "Insufficient VRAM/system memory to load model";
+    }
+    "Process terminated unexpectedly (check server logs)"
+}
+
+pub async fn probe_server_health(
+    client: &reqwest::Client,
+    base_endpoint: &str,
+) -> (ServerStatus, String) {
+    let base = base_endpoint.trim().trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    let health_url = format!("{root}/health");
+
+    match client
+        .get(&health_url)
+        .timeout(Duration::from_millis(1500))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().as_u16() == 200 => {
+            (ServerStatus::Ready, "Server is healthy and ready".to_string())
+        }
+        Ok(resp) if resp.status().as_u16() == 503 => {
+            let msg = resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| "Loading model".to_string());
+            (ServerStatus::Starting, format!("Server starting: {msg}"))
+        }
+        Ok(resp) => (
+            ServerStatus::Error,
+            format!("Health endpoint returned HTTP {}", resp.status()),
+        ),
+        Err(err) if err.is_connect() => (
+            ServerStatus::Offline,
+            "Connection refused (server not running)".to_string(),
+        ),
+        Err(err) if err.is_timeout() => (ServerStatus::Offline, "Health check timed out".to_string()),
+        Err(err) => (
+            ServerStatus::Error,
+            format!("Health check failed: {err}"),
+        ),
+    }
+}
+
+struct ManagedInner {
+    child: Option<Child>,
+    job: Option<WinJobObject>,
+    status: ServerStatus,
+    message: String,
+    endpoint: String,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    stopping: bool,
+}
+
+pub struct ServerManager {
+    inner: Mutex<ManagedInner>,
+    health_client: reqwest::Client,
+}
+
+impl ServerManager {
+    pub fn new(initial_endpoint: String) -> Self {
+        let health_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        Self {
+            inner: Mutex::new(ManagedInner {
+                child: None,
+                job: None,
+                status: ServerStatus::Offline,
+                message: "Offline".to_string(),
+                endpoint: initial_endpoint,
+                logs: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY))),
+                stopping: false,
+            }),
+            health_client,
+        }
+    }
+
+    pub fn status_snapshot(&self) -> ServerStatusInfo {
+        let mut guard = self.inner.lock().expect("server lock");
+        let pid = guard.child.as_mut().and_then(|c| {
+            if c.try_wait().ok().flatten().is_none() {
+                Some(c.id())
+            } else {
+                None
+            }
+        });
+        let recent_logs = guard
+            .logs
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default();
+        ServerStatusInfo {
+            status: guard.status,
+            message: guard.message.clone(),
+            endpoint: guard.endpoint.clone(),
+            pid,
+            recent_logs,
+        }
+    }
+
+    pub fn start_with_paths(
+        &self,
+        settings: &AppSettings,
+        exe_path: PathBuf,
+        model_path: PathBuf,
+        mmproj_path: PathBuf,
+    ) -> Result<(), ServerError> {
+        {
+            let mut guard = self.inner.lock().expect("server lock");
+            if let Some(child) = guard.child.as_mut()
+                && child.try_wait().ok().flatten().is_none()
+            {
+                return Err(ServerError::AlreadyRunning);
+            }
+            guard.child = None;
+            guard.job = None;
+            guard.endpoint = settings.local_endpoint();
+            if let Ok(mut logs) = guard.logs.lock() {
+                logs.clear();
+            }
+        }
+
+        // Pre-flight exclusive TCP bind check on 127.0.0.1:<port>
+        if TcpListener::bind(("127.0.0.1", settings.port)).is_err() {
+            let mut guard = self.inner.lock().expect("server lock");
+            guard.status = ServerStatus::Error;
+            guard.message = format!("Port {} is already in use on 127.0.0.1", settings.port);
+            return Err(ServerError::PortInUse(settings.port));
+        }
+
+        let runtime_dir = exe_path
+            .parent()
+            .ok_or_else(|| ServerError::SpawnFailed("Invalid runtime binary path".into()))?;
+
+        let mut cmd = Command::new(&exe_path);
+        cmd.args([
+            "-m",
+            &model_path.to_string_lossy(),
+            "--mmproj",
+            &mmproj_path.to_string_lossy(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &settings.port.to_string(),
+            "-ngl",
+            "99",
+            "-c",
+            "8192",
+            "--parallel",
+            "1",
+        ])
+        .current_dir(runtime_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        for proxy_var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            cmd.env_remove(proxy_var);
+        }
+        cmd.env("NO_PROXY", "*");
+        cmd.env("no_proxy", "*");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ServerError::SpawnFailed(e.to_string()))?;
+
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::io::AsRawHandle;
+            let job = WinJobObject::create_kill_on_close()
+                .map_err(|e| ServerError::SpawnFailed(format!("Job object init failed: {e}")))?;
+            if let Err(e) = job.assign_raw_process(child.as_raw_handle()) {
+                let _ = child.kill();
+                return Err(ServerError::SpawnFailed(format!(
+                    "Failed to assign child to Win32 Job Object: {e}"
+                )));
+            }
+            Some(job)
+        };
+        #[cfg(not(windows))]
+        let job: Option<WinJobObject> = None;
+
+        let logs_ref = {
+            let guard = self.inner.lock().expect("server lock");
+            Arc::clone(&guard.logs)
+        };
+
+        let log_file_path = logs_dir().join("llama-server.log");
+        if let Some(parent) = log_file_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let log_file = Arc::new(Mutex::new(
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_file_path)
+                .ok(),
+        ));
+
+        if let Some(stdout) = child.stdout.take() {
+            spawn_log_reader(stdout, Arc::clone(&logs_ref), Arc::clone(&log_file));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            spawn_log_reader(stderr, logs_ref, log_file);
+        }
+
+        let mut guard = self.inner.lock().expect("server lock");
+        guard.child = Some(child);
+        guard.job = job;
+        guard.status = ServerStatus::Starting;
+        guard.message = "Starting llama-server...".to_string();
+        Ok(())
+    }
+
+    pub fn start(&self, settings: &AppSettings) -> Result<(), ServerError> {
+        let exe_path =
+            get_installed_runtime_path(crate::constants::PINNED_LLAMA_BUILD, settings.backend)
+                .ok_or_else(|| ServerError::RuntimeMissing(settings.backend.as_str().to_string()))?;
+        let (model_path, mmproj_path) =
+            get_local_vlm_model_paths(None, true).ok_or(ServerError::ModelMissing)?;
+        self.start_with_paths(settings, exe_path, model_path, mmproj_path)
+    }
+
+    pub async fn poll_status(&self) -> ServerStatusInfo {
+        let (endpoint, exited_code, recent_logs) = {
+            let mut guard = self.inner.lock().expect("server lock");
+            if guard.stopping {
+                return ServerStatusInfo {
+                    status: guard.status,
+                    message: guard.message.clone(),
+                    endpoint: guard.endpoint.clone(),
+                    pid: None,
+                    recent_logs: guard.logs.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default(),
+                };
+            }
+            let mut exited = None;
+            if let Some(child) = guard.child.as_mut()
+                && let Ok(Some(status)) = child.try_wait()
+            {
+                exited = Some(status.code().unwrap_or(-1));
+                guard.child = None;
+                guard.job = None;
+            }
+            let logs = guard
+                .logs
+                .lock()
+                .map(|q| q.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default();
+            if let Some(code) = exited {
+                if code != 0 {
+                    guard.status = ServerStatus::Error;
+                    guard.message = format!(
+                        "Process exited with code {code}: {}",
+                        diagnose_failure(&logs)
+                    );
+                } else {
+                    guard.status = ServerStatus::Offline;
+                    guard.message = "Server process exited cleanly".to_string();
+                }
+                return ServerStatusInfo {
+                    status: guard.status,
+                    message: guard.message.clone(),
+                    endpoint: guard.endpoint.clone(),
+                    pid: None,
+                    recent_logs: logs,
+                };
+            }
+            (guard.endpoint.clone(), exited, logs)
+        };
+        let _ = exited_code;
+        let _ = recent_logs;
+
+        let (probe_status, probe_msg) = probe_server_health(&self.health_client, &endpoint).await;
+        let mut guard = self.inner.lock().expect("server lock");
+        let has_child = guard.child.is_some();
+        match probe_status {
+            ServerStatus::Ready => {
+                if has_child {
+                    guard.status = ServerStatus::Ready;
+                    guard.message = probe_msg;
+                }
+            }
+            ServerStatus::Starting => {
+                if has_child {
+                    guard.status = ServerStatus::Starting;
+                    guard.message = probe_msg;
+                }
+            }
+            ServerStatus::Offline => {
+                if has_child {
+                    guard.status = ServerStatus::Starting;
+                    guard.message = "Starting server process...".to_string();
+                } else if guard.status != ServerStatus::Error {
+                    guard.status = ServerStatus::Offline;
+                    guard.message = "Server is stopped".to_string();
+                }
+            }
+            ServerStatus::Error => {
+                guard.status = ServerStatus::Error;
+                guard.message = probe_msg;
+            }
+        }
+        ServerStatusInfo {
+            status: guard.status,
+            message: guard.message.clone(),
+            endpoint: guard.endpoint.clone(),
+            pid: guard.child.as_ref().map(Child::id),
+            recent_logs: guard.logs.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default(),
+        }
+    }
+
+    pub fn stop(&self) {
+        let (mut child_opt, job_opt) = {
+            let mut guard = self.inner.lock().expect("server lock");
+            guard.stopping = true;
+            guard.status = ServerStatus::Offline;
+            guard.message = "Stopping server...".to_string();
+            (guard.child.take(), guard.job.take())
+        };
+
+        if let Some(ref mut child) = child_opt {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(job_opt);
+
+        let mut guard = self.inner.lock().expect("server lock");
+        guard.stopping = false;
+        guard.status = ServerStatus::Offline;
+        guard.message = "Server stopped".to_string();
+    }
+}
+
+impl Drop for ServerManager {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn spawn_log_reader<R: std::io::Read + Send + 'static>(
+    reader: R,
+    ring: Arc<Mutex<VecDeque<String>>>,
+    file: Arc<Mutex<Option<std::fs::File>>>,
+) {
+    std::thread::spawn(move || {
+        let buf = BufReader::new(reader);
+        for line in buf.lines().map_while(Result::ok) {
+            let cleaned = if line.chars().count() > LOG_LINE_MAX_CHARS {
+                let prefix: String = line.chars().take(LOG_LINE_MAX_CHARS).collect();
+                format!("{prefix} ... [truncated]")
+            } else {
+                line
+            };
+            if let Ok(mut q) = ring.lock() {
+                if q.len() >= LOG_RING_CAPACITY {
+                    q.pop_front();
+                }
+                q.push_back(cleaned.clone());
+            }
+            if let Ok(mut f_guard) = file.lock()
+                && let Some(ref mut f) = *f_guard
+            {
+                let _ = writeln!(f, "{cleaned}");
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn diagnoses_common_llama_server_failures() {
+        assert!(diagnose_failure(&["bind failed: 10048".into()]).contains("Port already in use"));
+        assert!(diagnose_failure(&["Failed to initialize CUDA".into()]).contains("CUDA"));
+        assert!(diagnose_failure(&["CUDA out of memory".into()]).contains("VRAM"));
+    }
+
+    #[tokio::test]
+    async fn probes_health_ready_and_loading_states() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            // Request 1 -> 503 Loading model
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s1.read(&mut buf).await;
+            let body1 = r#"{"error":{"message":"Loading model"}}"#;
+            let r1 = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body1.len(),
+                body1
+            );
+            s1.write_all(r1.as_bytes()).await.unwrap();
+
+            // Request 2 -> 200 ok
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            let body2 = r#"{"status":"ok"}"#;
+            let r2 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body2.len(),
+                body2
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let ep = format!("http://{addr}/v1");
+
+        let (st1, msg1) = probe_server_health(&client, &ep).await;
+        assert_eq!(st1, ServerStatus::Starting);
+        assert!(msg1.contains("Loading model"));
+
+        let (st2, _) = probe_server_health(&client, &ep).await;
+        assert_eq!(st2, ServerStatus::Ready);
+        task.await.unwrap();
+    }
+}

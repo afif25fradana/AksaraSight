@@ -1,0 +1,455 @@
+use serde::Serialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio_util::sync::CancellationToken;
+
+use crate::commands::AppState;
+use crate::constants::is_supported_extension;
+use crate::ocr::engine::{JobConfig, JobStatus, OcrResult};
+use crate::ocr::pdf_pipeline::{check_preflight, get_page_count};
+use crate::ocr::queue::{
+    DocumentItemDto, EnqueueError, PageExtractionDto, QueueDocStatus, StoredDocument,
+    page_result_to_dto,
+};
+use crate::ocr::vlm_client::VlmError;
+use crate::runtime::server::ServerStatus;
+use crate::settings::PromptMode;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PageExtractedEvent {
+    pub doc_id: String,
+    pub page_num: u32,
+    pub total_pages: u32,
+    pub page: PageExtractionDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExtractionFinishedEvent {
+    pub doc_id: String,
+    pub status: QueueDocStatus,
+    pub error: Option<String>,
+}
+
+fn format_file_size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    const KB: f64 = 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes as f64 >= KB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn emit_queue(app: &AppHandle, state: &AppState) {
+    let docs = state.registry.list();
+    let _ = app.emit("queue-updated", docs);
+}
+
+pub(crate) fn inspect_documents_batch(
+    paths: Vec<String>,
+    default_prompt: PromptMode,
+    default_dpi: u16,
+) -> (Vec<StoredDocument>, Vec<String>) {
+    let mut valid: Vec<StoredDocument> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for raw in paths {
+        let path = PathBuf::from(&raw);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !is_supported_extension(ext) {
+            errors.push(format!("Unsupported file extension: '{}'", path.display()));
+            continue;
+        }
+        if let Err(err) = check_preflight(&path) {
+            errors.push(err.to_string());
+            continue;
+        }
+        let page_count = match get_page_count(&path, None) {
+            Ok(n) => n,
+            Err(err) => {
+                errors.push(format!("{}: {err}", path.display()));
+                continue;
+            }
+        };
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| raw.clone());
+
+        valid.push(StoredDocument {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            path,
+            page_count,
+            size_label: format_file_size(size_bytes),
+            status: QueueDocStatus::NotExtracted,
+            status_note: None,
+            prompt_mode: default_prompt,
+            dpi: default_dpi,
+            pages_data: HashMap::new(),
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        });
+    }
+    (valid, errors)
+}
+
+#[tauri::command]
+pub async fn register_documents(
+    paths: Vec<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DocumentItemDto>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let (default_prompt, default_dpi) = {
+        let s = state
+            .settings
+            .lock()
+            .map_err(|_| "Settings lock poisoned".to_string())?;
+        (s.prompt_mode, s.dpi)
+    };
+
+    let inspected = tokio::task::spawn_blocking(move || {
+        inspect_documents_batch(paths, default_prompt, default_dpi)
+    })
+    .await
+    .map_err(|e| format!("Failed to inspect documents: {e}"))?;
+
+    let (valid_docs, errors) = inspected;
+    if valid_docs.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+
+    let mut inserted = Vec::with_capacity(valid_docs.len());
+    for doc in valid_docs {
+        inserted.push(state.registry.insert(doc));
+    }
+    emit_queue(&app, &state);
+    if !errors.is_empty() {
+        let _ = app.emit("documents-rejected", errors);
+    }
+    Ok(inserted)
+}
+
+#[tauri::command]
+pub async fn list_documents(state: State<'_, AppState>) -> Result<Vec<DocumentItemDto>, String> {
+    Ok(state.registry.list())
+}
+
+#[tauri::command]
+pub async fn remove_document(
+    doc_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let removed = state.registry.remove(&doc_id);
+    if removed {
+        emit_queue(&app, &state);
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+pub async fn clear_finished_documents(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let cleared = state.registry.clear_finished();
+    if cleared > 0 {
+        emit_queue(&app, &state);
+    }
+    Ok(cleared)
+}
+
+#[tauri::command]
+pub async fn enqueue_extraction(
+    doc_id: String,
+    prompt_mode: PromptMode,
+    dpi: u16,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if !matches!(dpi, 100 | 150 | 200) {
+        return Err(format!("Invalid DPI {dpi}; supported values are 100, 150, 200"));
+    }
+    if let Err(err) = state
+        .registry
+        .enqueue_with_options(&doc_id, prompt_mode, dpi)
+    {
+        return Err(match err {
+            EnqueueError::NotFound => format!("Document '{doc_id}' not found"),
+            EnqueueError::AlreadyProcessing => {
+                format!("Document '{doc_id}' is already being extracted")
+            }
+        });
+    }
+    emit_queue(&app, &state);
+    state.worker_notify.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_extraction(
+    doc_id: String,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let cancelled = state.registry.cancel(&doc_id);
+    if cancelled {
+        emit_queue(&app, &state);
+    }
+    Ok(cancelled)
+}
+
+pub(crate) fn parse_port_from_endpoint(endpoint: &str) -> Option<u16> {
+    let after_scheme = endpoint
+        .strip_prefix("http://")
+        .or_else(|| endpoint.strip_prefix("https://"))?;
+    let authority = after_scheme.split('/').next()?;
+    let (_, port_str) = authority.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    (port != 0).then_some(port)
+}
+
+pub fn spawn_extraction_worker(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+
+        loop {
+            if state.app_shutdown.is_cancelled() {
+                break;
+            }
+
+            let Some((doc_id, path, prompt_mode, dpi, doc_cancel)) =
+                state.registry.pop_next_pending()
+            else {
+                tokio::select! {
+                    _ = state.app_shutdown.cancelled() => break,
+                    _ = state.worker_notify.notified() => continue,
+                }
+            };
+
+            emit_queue(&app, &state);
+
+            let server_info = state.server.poll_status().await;
+            if server_info.status != ServerStatus::Ready {
+                let err_msg =
+                    "Local llama-server is offline. Start the engine before extracting."
+                        .to_string();
+                let _ = state.registry.fail_document(&doc_id, err_msg.clone());
+                emit_queue(&app, &state);
+                let _ = app.emit(
+                    "extraction-finished",
+                    ExtractionFinishedEvent {
+                        doc_id,
+                        status: QueueDocStatus::Failed,
+                        error: Some(err_msg),
+                    },
+                );
+                continue;
+            }
+
+            let mut settings = match state.settings.lock() {
+                Ok(g) => g.clone(),
+                Err(_) => {
+                    let err_msg = "Internal error: settings state lock poisoned".to_string();
+                    let failed = state.registry.fail_document(&doc_id, err_msg);
+                    emit_queue(&app, &state);
+                    if let Some((status, error)) = failed {
+                        let _ = app.emit(
+                            "extraction-finished",
+                            ExtractionFinishedEvent {
+                                doc_id,
+                                status,
+                                error,
+                            },
+                        );
+                    }
+                    continue;
+                }
+            };
+
+            let effective_endpoint = if server_info.endpoint.trim().is_empty() {
+                settings.local_endpoint()
+            } else {
+                server_info.endpoint.clone()
+            };
+            if let Some(active_port) = parse_port_from_endpoint(&effective_endpoint) {
+                settings.port = active_port;
+            }
+
+            // Verify multimodal support once per server session (keyed by active server PID)
+            let session_pid = server_info.pid;
+            let needs_probe = {
+                let verified = state.verified_server_pid.lock().await;
+                verified.is_none() || *verified != session_pid
+            };
+
+            let combined_cancel = CancellationToken::new();
+            let shut = state.app_shutdown.clone();
+            let dc = doc_cancel.clone();
+            let cc = combined_cancel.clone();
+            let cancel_bridge = tauri::async_runtime::spawn(async move {
+                tokio::select! {
+                    _ = shut.cancelled() => cc.cancel(),
+                    _ = dc.cancelled() => cc.cancel(),
+                }
+            });
+
+            if needs_probe {
+                match state
+                    .engine
+                    .verify_multimodal_support(&effective_endpoint, &combined_cancel)
+                    .await
+                {
+                    Ok(()) => {
+                        let mut verified = state.verified_server_pid.lock().await;
+                        *verified = session_pid;
+                    }
+                    Err(err) => {
+                        cancel_bridge.abort();
+                        if matches!(err, VlmError::Cancelled) || combined_cancel.is_cancelled() {
+                            let mut cancelled_res =
+                                OcrResult::new(path.to_string_lossy().to_string());
+                            cancelled_res.cancelled = true;
+                            cancelled_res.status = JobStatus::Cancelled;
+                            cancelled_res.error = Some("Job cancelled".to_string());
+                            let finished =
+                                state.registry.finish_document(&doc_id, cancelled_res);
+                            emit_queue(&app, &state);
+                            if let Some((final_status, final_error)) = finished {
+                                let _ = app.emit(
+                                    "extraction-finished",
+                                    ExtractionFinishedEvent {
+                                        doc_id,
+                                        status: final_status,
+                                        error: final_error,
+                                    },
+                                );
+                            }
+                        } else {
+                            let msg = err.to_string();
+                            let failed = state.registry.fail_document(&doc_id, msg);
+                            emit_queue(&app, &state);
+                            if let Some((status, error)) = failed {
+                                let _ = app.emit(
+                                    "extraction-finished",
+                                    ExtractionFinishedEvent {
+                                        doc_id,
+                                        status,
+                                        error,
+                                    },
+                                );
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let mut job_cfg = JobConfig::from_settings(&settings);
+            job_cfg.prompt_mode = prompt_mode;
+            job_cfg.dpi = dpi;
+
+            let app_ref = app.clone();
+            let registry_ref = Arc::clone(&state.registry);
+            let doc_id_ref = doc_id.clone();
+
+            let ocr_result = state
+                .engine
+                .process_document(
+                    Path::new(&path),
+                    &settings,
+                    &job_cfg,
+                    &combined_cancel,
+                    |page_num, total_pages, page_res| {
+                        let dto = registry_ref
+                            .record_page(&doc_id_ref, page_res.clone())
+                            .unwrap_or_else(|| page_result_to_dto(page_res));
+                        let _ = app_ref.emit(
+                            "page-extracted",
+                            PageExtractedEvent {
+                                doc_id: doc_id_ref.clone(),
+                                page_num,
+                                total_pages,
+                                page: dto,
+                            },
+                        );
+                    },
+                )
+                .await;
+
+            cancel_bridge.abort();
+
+            let finished = state.registry.finish_document(&doc_id, ocr_result);
+            emit_queue(&app, &state);
+            if let Some((final_status, final_error)) = finished {
+                let _ = app.emit(
+                    "extraction-finished",
+                    ExtractionFinishedEvent {
+                        doc_id,
+                        status: final_status,
+                        error: final_error,
+                    },
+                );
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{Rgb, RgbImage};
+    use tempfile::tempdir;
+
+    #[test]
+    fn inspect_documents_batch_separates_valid_and_rejected_files() {
+        let dir = tempdir().unwrap();
+        let valid_png = dir.path().join("valid.png");
+        RgbImage::from_pixel(16, 16, Rgb([200, 200, 200]))
+            .save(&valid_png)
+            .unwrap();
+        let bad_txt = dir.path().join("notes.txt");
+        std::fs::write(&bad_txt, b"hello").unwrap();
+        let missing_pdf = dir.path().join("missing.pdf");
+
+        let (valid, errors) = inspect_documents_batch(
+            vec![
+                valid_png.to_string_lossy().to_string(),
+                bad_txt.to_string_lossy().to_string(),
+                missing_pdf.to_string_lossy().to_string(),
+            ],
+            PromptMode::Text,
+            100,
+        );
+
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].name, "valid.png");
+        assert_eq!(errors.len(), 2);
+        assert!(errors[0].contains("Unsupported file extension"));
+    }
+
+    #[test]
+    fn parse_port_from_endpoint_extracts_valid_ports() {
+        assert_eq!(
+            parse_port_from_endpoint("http://127.0.0.1:8090/v1"),
+            Some(8090)
+        );
+        assert_eq!(
+            parse_port_from_endpoint("https://localhost:8443/v1"),
+            Some(8443)
+        );
+        assert_eq!(parse_port_from_endpoint("http://127.0.0.1:0/v1"), None);
+        assert_eq!(parse_port_from_endpoint("invalid"), None);
+    }
+}

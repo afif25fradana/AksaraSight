@@ -200,6 +200,14 @@ impl OcrEngine {
         }
     }
 
+    pub async fn verify_multimodal_support(
+        &self,
+        endpoint: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), VlmError> {
+        self.vlm.verify_multimodal_support(endpoint, cancel).await
+    }
+
     pub async fn process_document<F>(
         &self,
         source: &Path,
@@ -214,7 +222,11 @@ impl OcrEngine {
         let start_time = Instant::now();
         let mut result = OcrResult::new(source.to_string_lossy().to_string());
         let endpoint = settings.local_endpoint();
-        let timeout_secs = settings.timeout_secs;
+        let timeout_secs = if settings.timeout_secs.is_finite() {
+            settings.timeout_secs.clamp(1.0, 600.0)
+        } else {
+            60.0
+        };
         let max_retries = settings.max_retries;
         let max_tokens = settings.max_tokens;
 
@@ -515,6 +527,19 @@ impl OcrEngine {
                                     } else {
                                         JobStatus::Success
                                     };
+                                    let page_error = if p_status == JobStatus::Failed {
+                                        let first_err = region_results
+                                            .iter()
+                                            .find_map(|r| r.error.as_deref())
+                                            .unwrap_or("Unknown region inference error");
+                                        Some(format!(
+                                            "All {} region(s) failed on page {}: {first_err}",
+                                            matching.len(),
+                                            page.page_num
+                                        ))
+                                    } else {
+                                        None
+                                    };
                                     let sum_lat: f64 =
                                         layout_latency + region_results.iter().map(|r| r.latency).sum::<f64>();
                                     page_res = Some(PageResult {
@@ -522,7 +547,7 @@ impl OcrEngine {
                                         markdown: stitched,
                                         latency: sum_lat,
                                         status: p_status,
-                                        error: None,
+                                        error: page_error,
                                         truncated: any_trunc,
                                         tokens: Some(total_tokens),
                                     });
@@ -654,6 +679,9 @@ impl OcrEngine {
         }
         result.total_duration = start_time.elapsed().as_secs_f64();
         result.resolve_status();
+        if result.status == JobStatus::Failed && result.error.is_none() {
+            result.error = result.pages.iter().find_map(|p| p.error.clone());
+        }
         result
     }
 }
@@ -818,5 +846,84 @@ mod tests {
         srv.await.unwrap();
         assert_eq!(cap_res.status, JobStatus::Partial);
         assert!(cap_res.markdown().contains("omitted 5 additional region(s)"));
+    }
+
+    async fn spawn_mock_vlm_status(
+        count: usize,
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            for _ in 0..count {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+        (port, h)
+    }
+
+    #[tokio::test]
+    async fn all_region_page_failure_preserves_concrete_error_and_clamps_invalid_timeout() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("page.png");
+        RgbImage::from_pixel(200, 200, Rgb([220, 220, 220]))
+            .save(&img_path)
+            .unwrap();
+
+        let boxes: Vec<LayoutBox> = (0..2)
+            .map(|i| LayoutBox {
+                index: i,
+                label: "text".into(),
+                category: "text".into(),
+                bbox: [10, 10, 80, 80],
+                confidence: 0.9,
+                reading_order: i as i32,
+                prompt: "OCR:".into(),
+            })
+            .collect();
+        let (port, srv) =
+            spawn_mock_vlm_status(2, "500 Internal Server Error", "backend failure").await;
+        let settings = AppSettings {
+            port,
+            two_stage_layout: true,
+            timeout_secs: -5.0,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cfg = JobConfig::from_settings(&settings);
+        let cancel = CancellationToken::new();
+        let engine = OcrEngine::with_overrides(
+            VlmClient::new(0.01),
+            Some(Arc::new(MockLayout(boxes))),
+            None,
+            None,
+        );
+        let res = engine
+            .process_document(&img_path, &settings, &cfg, &cancel, |_, _, _| {})
+            .await;
+        srv.await.unwrap();
+
+        assert_eq!(res.status, JobStatus::Failed);
+        assert_eq!(res.pages.len(), 1);
+        assert_eq!(res.pages[0].status, JobStatus::Failed);
+        let page_err = res.pages[0].error.as_deref().unwrap_or("");
+        assert!(
+            page_err.contains("All 2 region(s) failed"),
+            "unexpected page error: {page_err}"
+        );
+        let doc_err = res.error.as_deref().unwrap_or("");
+        assert!(
+            doc_err.contains("All 2 region(s) failed"),
+            "unexpected doc error: {doc_err}"
+        );
     }
 }

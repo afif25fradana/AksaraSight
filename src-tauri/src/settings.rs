@@ -13,6 +13,14 @@ pub enum SettingsError {
     InvalidDpi(u16),
     #[error("Invalid server port {0}; must be between 1 and 65535")]
     InvalidPort(u16),
+    #[error("Invalid max_tokens {0}; must be between 64 and 32768")]
+    InvalidMaxTokens(u32),
+    #[error("Invalid max_image_dimension {0}; must be between 512 and 8192")]
+    InvalidMaxImageDimension(u32),
+    #[error("Invalid timeout_secs {0}; must be finite and between 1 and 600")]
+    InvalidTimeoutSecs(f64),
+    #[error("Invalid max_retries {0}; must be between 0 and 10")]
+    InvalidMaxRetries(u32),
     #[error("Settings I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Settings JSON error: {0}")]
@@ -103,6 +111,20 @@ impl AppSettings {
         if self.port == 0 {
             return Err(SettingsError::InvalidPort(self.port));
         }
+        if !(64..=32768).contains(&self.max_tokens) {
+            return Err(SettingsError::InvalidMaxTokens(self.max_tokens));
+        }
+        if !(512..=8192).contains(&self.max_image_dimension) {
+            return Err(SettingsError::InvalidMaxImageDimension(
+                self.max_image_dimension,
+            ));
+        }
+        if !self.timeout_secs.is_finite() || !(1.0..=600.0).contains(&self.timeout_secs) {
+            return Err(SettingsError::InvalidTimeoutSecs(self.timeout_secs));
+        }
+        if self.max_retries > 10 {
+            return Err(SettingsError::InvalidMaxRetries(self.max_retries));
+        }
         Ok(())
     }
 
@@ -122,7 +144,9 @@ impl AppSettings {
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), SettingsError> {
         self.validate()?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
@@ -164,6 +188,51 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(bad_port.validate(), Err(SettingsError::InvalidPort(0))));
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_numeric_settings() {
+        for max_tokens in [0, 63, 32769, 50000] {
+            let s = AppSettings {
+                max_tokens,
+                ..Default::default()
+            };
+            assert!(s.validate().is_err(), "max_tokens={max_tokens} should fail");
+        }
+        for max_image_dimension in [256, 511, 8193, 16384] {
+            let s = AppSettings {
+                max_image_dimension,
+                ..Default::default()
+            };
+            assert!(
+                s.validate().is_err(),
+                "max_image_dimension={max_image_dimension} should fail"
+            );
+        }
+        for timeout_secs in [-1.0, 0.0, 0.5, f64::NAN, f64::INFINITY, 600.5, 900.0] {
+            let s = AppSettings {
+                timeout_secs,
+                ..Default::default()
+            };
+            assert!(
+                s.validate().is_err(),
+                "timeout_secs={timeout_secs} should fail"
+            );
+        }
+        let bad_retries = AppSettings {
+            max_retries: 11,
+            ..Default::default()
+        };
+        assert!(bad_retries.validate().is_err());
+
+        let valid_bounds = AppSettings {
+            max_tokens: 64,
+            max_image_dimension: 8192,
+            timeout_secs: 600.0,
+            max_retries: 10,
+            ..Default::default()
+        };
+        assert!(valid_bounds.validate().is_ok());
     }
 
     #[test]

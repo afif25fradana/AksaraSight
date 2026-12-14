@@ -1,10 +1,13 @@
 use serde::Serialize;
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::settings::BackendKind;
 
 pub const MIN_CUDA_DRIVER_VERSION: (u32, u32) = (550, 54);
+pub const NVIDIA_SMI_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct HardwareHint {
@@ -64,6 +67,53 @@ fn find_nvidia_smi() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+pub(crate) fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Option<String> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    // Drain stdout concurrently on a bounded 64 KiB reader to prevent pipe-buffer deadlock.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.take(64 * 1024).read_to_end(&mut buf);
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20).min(deadline - now));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let bytes = reader.join().ok()?;
+    status
+        .filter(|s| s.success())
+        .map(|_| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 /// Lightweight default hardware check using `nvidia-smi.exe` only.
 pub fn detect_hardware_default() -> HardwareHint {
     let Some(nvsmi) = find_nvidia_smi() else {
@@ -81,14 +131,8 @@ pub fn detect_hardware_default() -> HardwareHint {
         "--query-gpu=name,memory.total,driver_version",
         "--format=csv,noheader,nounits",
     ]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
 
-    let Ok(out) = cmd.output() else {
+    let Some(stdout) = run_command_with_timeout(cmd, NVIDIA_SMI_TIMEOUT) else {
         return HardwareHint {
             gpu_name: None,
             vram_mb: None,
@@ -97,17 +141,7 @@ pub fn detect_hardware_default() -> HardwareHint {
             recommended_backend: BackendKind::Cpu,
         };
     };
-    if !out.status.success() {
-        return HardwareHint {
-            gpu_name: None,
-            vram_mb: None,
-            driver_version: None,
-            cuda_supported: false,
-            recommended_backend: BackendKind::Cpu,
-        };
-    }
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
     match parse_nvidia_smi_csv(&stdout) {
         Some((name, vram_mb, driver)) => {
             let cuda_ok = parse_driver_version(&driver)
@@ -155,5 +189,20 @@ mod tests {
         assert_eq!(parsed.0, "NVIDIA GeForce RTX 4070");
         assert_eq!(parsed.1, 12288);
         assert_eq!(parsed.2, "560.94");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_command_with_timeout_kills_slow_process_and_captures_fast_stdout() {
+        let fast = Command::new("hostname.exe");
+        let out = run_command_with_timeout(fast, NVIDIA_SMI_TIMEOUT);
+        assert!(out.is_some_and(|s| !s.trim().is_empty()));
+
+        let mut slow = Command::new("ping.exe");
+        slow.args(["-n", "6", "127.0.0.1"]);
+        let start = Instant::now();
+        let timed_out = run_command_with_timeout(slow, Duration::from_millis(150));
+        assert!(timed_out.is_none());
+        assert!(start.elapsed() < Duration::from_millis(1500));
     }
 }

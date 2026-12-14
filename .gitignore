@@ -18,3 +18,4 @@ src-tauri/resources/*.dll
 *.tmp
 .DS_Store
 Thumbs.db
+frontend/.vitest/

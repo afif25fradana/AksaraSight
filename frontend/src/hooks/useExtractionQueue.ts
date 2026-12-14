@@ -1,0 +1,266 @@
+import { useState, useEffect, useCallback, useMemo } from 'react';
+import type { DocumentItem, PromptMode } from '../types';
+import {
+  cancelExtraction,
+  clearFinishedDocuments,
+  enqueueExtraction,
+  exportDocument,
+  getPreviewUrl,
+  listDocuments,
+  registerDocuments,
+  removeDocument,
+} from '../ipc/commands';
+import {
+  onDocumentsRejected,
+  onExtractionFinished,
+  onPageExtracted,
+  onQueueUpdated,
+  subscribeDragDrop,
+} from '../ipc/events';
+import { pickDocumentsDialog, saveMarkdownDialog } from '../ipc/dialogs';
+import { useToastContext } from '../context/ToastContext';
+
+export function useExtractionQueue(selectedDpi: number) {
+  const [rawDocuments, setRawDocuments] = useState<DocumentItem[]>([]);
+  const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+  const [currentPageByDoc, setCurrentPageByDoc] = useState<Record<string, number>>({});
+  const [isDragOver, setIsDragOver] = useState(false);
+  const { toast } = useToastContext();
+
+  const applyQueueSnapshot = useCallback((docs: DocumentItem[]) => {
+    setRawDocuments(docs);
+    setSelectedDocId((prev) => {
+      if (prev && docs.some((d) => d.id === prev)) return prev;
+      return docs[0]?.id ?? null;
+    });
+  }, []);
+
+  const handleRegisterPaths = useCallback(
+    async (paths: string[]) => {
+      if (paths.length === 0) return;
+      try {
+        const added = await registerDocuments(paths);
+        if (added.length > 0) {
+          setSelectedDocId((prev) => prev ?? added[0].id);
+          toast.success(
+            added.length === 1
+              ? `Added ${added[0].name}`
+              : `Added ${added.length} documents`
+          );
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [toast]
+  );
+
+  useEffect(() => {
+    let disposed = false;
+    const cleanups: Array<() => void> = [];
+
+    const track = (promise: Promise<() => void>, label: string) => {
+      promise
+        .then((unlisten) => {
+          if (disposed) {
+            unlisten();
+          } else {
+            cleanups.push(unlisten);
+          }
+        })
+        .catch((err) => console.warn(`Failed to subscribe to ${label}:`, err));
+    };
+
+    listDocuments()
+      .then((docs) => {
+        if (!disposed) applyQueueSnapshot(docs);
+      })
+      .catch((err) => console.warn('Failed to list documents:', err));
+
+    track(
+      onQueueUpdated((docs) => {
+        if (disposed) return;
+        applyQueueSnapshot(docs);
+      }),
+      'queue-updated'
+    );
+    track(
+      onPageExtracted((ev) => {
+        if (disposed) return;
+        setRawDocuments((prev) =>
+          prev.map((doc) => {
+            if (doc.id !== ev.doc_id) return doc;
+            const nextPages = { ...doc.pagesData, [ev.page_num]: ev.page };
+            return {
+              ...doc,
+              processedPages: Object.keys(nextPages).length,
+              pagesData: nextPages,
+            };
+          })
+        );
+      }),
+      'page-extracted'
+    );
+    track(
+      onExtractionFinished((ev) => {
+        if (disposed) return;
+        if (ev.status === 'Failed' && ev.error) {
+          toast.error(ev.error);
+        } else if (ev.status === 'Done') {
+          if (ev.error) {
+            toast.warning(`Extraction completed with notice: ${ev.error}`);
+          } else {
+            toast.success('Document extraction completed');
+          }
+        } else if (ev.status === 'Truncated') {
+          toast.warning(ev.error || 'Document extraction completed with partial/truncated pages');
+        }
+      }),
+      'extraction-finished'
+    );
+    track(
+      onDocumentsRejected((errors) => {
+        if (disposed || errors.length === 0) return;
+        toast.warning(
+          errors.length === 1 ? errors[0] : `${errors.length} files skipped: ${errors[0]}`
+        );
+      }),
+      'documents-rejected'
+    );
+    track(
+      subscribeDragDrop({
+        onDragHoverChange: (hovering) => {
+          if (!disposed) setIsDragOver(hovering);
+        },
+        onFilesDropped: (paths) => {
+          if (!disposed) void handleRegisterPaths(paths);
+        },
+        onUnsupportedFilesDropped: (paths) => {
+          if (disposed || paths.length === 0) return;
+          const firstName = paths[0].split(/[\\/]/).pop() || paths[0];
+          toast.warning(
+            paths.length === 1
+              ? `Unsupported file skipped: ${firstName}`
+              : `${paths.length} unsupported files skipped (e.g. ${firstName})`
+          );
+        },
+      }),
+      'drag-drop'
+    );
+
+    return () => {
+      disposed = true;
+      cleanups.forEach((fn) => fn());
+    };
+  }, [applyQueueSnapshot, handleRegisterPaths, toast]);
+
+  const documents = useMemo(() => {
+    return rawDocuments.map((doc) => {
+      const page = Math.min(Math.max(1, currentPageByDoc[doc.id] ?? 1), Math.max(1, doc.pages));
+      return {
+        ...doc,
+        currentPage: page,
+        previewImageUrl: getPreviewUrl(doc.id, page, selectedDpi),
+      };
+    });
+  }, [rawDocuments, currentPageByDoc, selectedDpi]);
+
+  const selectedDocument = useMemo(
+    () => documents.find((d) => d.id === selectedDocId) ?? null,
+    [documents, selectedDocId]
+  );
+
+  const runningJobDocId = useMemo(
+    () => documents.find((d) => d.status === 'Processing')?.id ?? null,
+    [documents]
+  );
+
+  const handleOpenFilesDialog = useCallback(async () => {
+    try {
+      const paths = await pickDocumentsDialog();
+      await handleRegisterPaths(paths);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  }, [handleRegisterPaths, toast]);
+
+  const handlePageChange = useCallback(
+    (newPage: number) => {
+      if (!selectedDocId) return;
+      setCurrentPageByDoc((prev) => ({ ...prev, [selectedDocId]: newPage }));
+    },
+    [selectedDocId]
+  );
+
+  const handleRunDocumentExtraction = useCallback(
+    async (docId: string, promptMode: PromptMode, dpi: number) => {
+      try {
+        await enqueueExtraction(docId, promptMode, dpi);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [toast]
+  );
+
+  const handleCancelExtraction = useCallback(
+    async (docId: string) => {
+      try {
+        await cancelExtraction(docId);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [toast]
+  );
+
+  const handleRemoveDoc = useCallback(
+    async (docId: string) => {
+      try {
+        await removeDocument(docId);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [toast]
+  );
+
+  const handleClearFinished = useCallback(async () => {
+    try {
+      await clearFinishedDocuments();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  }, [toast]);
+
+  const handleExportMarkdown = useCallback(
+    async (doc: DocumentItem) => {
+      try {
+        const destPath = await saveMarkdownDialog(doc.name);
+        if (!destPath) return;
+        const writtenPath = await exportDocument(doc.id, 'md', destPath);
+        toast.success(`Exported Markdown to ${writtenPath}`);
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [toast]
+  );
+
+  return {
+    documents,
+    selectedDocId,
+    setSelectedDocId,
+    selectedDocument,
+    runningJobDocId,
+    isDragOver,
+    handleOpenFilesDialog,
+    handleRegisterPaths,
+    handlePageChange,
+    handleRunDocumentExtraction,
+    handleCancelExtraction,
+    handleRemoveDoc,
+    handleClearFinished,
+    handleExportMarkdown,
+  };
+}

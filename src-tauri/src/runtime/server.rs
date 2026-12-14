@@ -123,6 +123,7 @@ struct ManagedInner {
     endpoint: String,
     logs: Arc<Mutex<VecDeque<String>>>,
     stopping: bool,
+    generation: u64,
 }
 
 pub struct ServerManager {
@@ -145,6 +146,7 @@ impl ServerManager {
                 endpoint: initial_endpoint,
                 logs: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY))),
                 stopping: false,
+                generation: 0,
             }),
             health_client,
         }
@@ -189,6 +191,7 @@ impl ServerManager {
             }
             guard.child = None;
             guard.job = None;
+            guard.generation = guard.generation.wrapping_add(1);
             guard.endpoint = settings.local_endpoint();
             if let Ok(mut logs) = guard.logs.lock() {
                 logs.clear();
@@ -295,6 +298,7 @@ impl ServerManager {
         let mut guard = self.inner.lock().expect("server lock");
         guard.child = Some(child);
         guard.job = job;
+        guard.generation = guard.generation.wrapping_add(1);
         guard.status = ServerStatus::Starting;
         guard.message = "Starting llama-server...".to_string();
         Ok(())
@@ -310,7 +314,7 @@ impl ServerManager {
     }
 
     pub async fn poll_status(&self) -> ServerStatusInfo {
-        let (endpoint, exited_code, recent_logs) = {
+        let (endpoint, observed_gen) = {
             let mut guard = self.inner.lock().expect("server lock");
             if guard.stopping {
                 return ServerStatusInfo {
@@ -353,13 +357,20 @@ impl ServerManager {
                     recent_logs: logs,
                 };
             }
-            (guard.endpoint.clone(), exited, logs)
+            (guard.endpoint.clone(), guard.generation)
         };
-        let _ = exited_code;
-        let _ = recent_logs;
 
         let (probe_status, probe_msg) = probe_server_health(&self.health_client, &endpoint).await;
         let mut guard = self.inner.lock().expect("server lock");
+        if guard.stopping || guard.generation != observed_gen {
+            return ServerStatusInfo {
+                status: guard.status,
+                message: guard.message.clone(),
+                endpoint: guard.endpoint.clone(),
+                pid: guard.child.as_ref().map(Child::id),
+                recent_logs: guard.logs.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default(),
+            };
+        }
         let has_child = guard.child.is_some();
         match probe_status {
             ServerStatus::Ready => {
@@ -384,8 +395,10 @@ impl ServerManager {
                 }
             }
             ServerStatus::Error => {
-                guard.status = ServerStatus::Error;
-                guard.message = probe_msg;
+                if has_child {
+                    guard.status = ServerStatus::Error;
+                    guard.message = probe_msg;
+                }
             }
         }
         ServerStatusInfo {
@@ -401,6 +414,7 @@ impl ServerManager {
         let (mut child_opt, job_opt) = {
             let mut guard = self.inner.lock().expect("server lock");
             guard.stopping = true;
+            guard.generation = guard.generation.wrapping_add(1);
             guard.status = ServerStatus::Offline;
             guard.message = "Stopping server...".to_string();
             (guard.child.take(), guard.job.take())
@@ -506,5 +520,38 @@ mod tests {
         let (st2, _) = probe_server_health(&client, &ep).await;
         assert_eq!(st2, ServerStatus::Ready);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_during_inflight_health_probe_preserves_offline_status() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mgr = Arc::new(ServerManager::new(format!("http://{addr}/v1")));
+        let poll_task = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move { mgr.poll_status().await }
+        });
+
+        accepted_rx.await.unwrap();
+        mgr.stop();
+        let _ = release_tx.send(());
+
+        let poll_res = poll_task.await.unwrap();
+        srv.await.unwrap();
+        assert_eq!(poll_res.status, ServerStatus::Offline);
+        assert_eq!(mgr.status_snapshot().status, ServerStatus::Offline);
     }
 }

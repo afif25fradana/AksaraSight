@@ -5,8 +5,34 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{00B9}",
+    "COM\u{00B2}",
+    "COM\u{00B3}",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{00B9}",
+    "LPT\u{00B2}",
+    "LPT\u{00B3}",
 ];
 
 static OTSL_TAG_RE: LazyLock<Regex> =
@@ -35,7 +61,7 @@ static OPEN_TABLE_WRAPPER_RE: LazyLock<Regex> =
 static SPAN_TAIL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?P<spans>(?:<(?:lcel|ucel|xcel)>[ \t]*)+)$").unwrap());
 static FORBIDDEN_STEM_CHARS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"[<>:"/\\|?*]"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"[<>:"/\\|?*\x00-\x1F]"#).unwrap());
 
 /// Detects and trims degenerate repeating tail loops in OCR model output.
 pub fn trim_repetition_loop(text: &str, finish_reason_truncated: bool) -> (String, bool) {
@@ -519,7 +545,13 @@ pub fn sanitize_filename_stem(stem: &str) -> String {
     } else {
         cleaned
     };
-    if WINDOWS_RESERVED_NAMES.contains(&base.to_ascii_uppercase().as_str()) {
+    let first_segment = base
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if WINDOWS_RESERVED_NAMES.contains(&first_segment.as_str()) {
         format!("_{base}")
     } else {
         base.to_string()
@@ -527,7 +559,9 @@ pub fn sanitize_filename_stem(stem: &str) -> String {
 }
 
 pub fn write_markdown_atomic(path: &Path, content: &str) -> Result<(), std::io::Error> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension("md.tmp");
@@ -554,6 +588,21 @@ mod tests {
         assert_eq!(sanitize_filename_stem("CON"), "_CON");
         assert_eq!(sanitize_filename_stem("con"), "_con");
         assert_eq!(sanitize_filename_stem("LPT9"), "_LPT9");
+    }
+
+    #[test]
+    fn sanitize_filename_stem_handles_dotted_reserved_and_control_chars() {
+        assert_eq!(sanitize_filename_stem("CON.2026"), "_CON.2026");
+        assert_eq!(sanitize_filename_stem("nul.tar.gz"), "_nul.tar.gz");
+        assert_eq!(sanitize_filename_stem("aux .v1"), "_aux .v1");
+        assert_eq!(sanitize_filename_stem("COM\u{00B9}"), "_COM\u{00B9}");
+        assert_eq!(sanitize_filename_stem("com\u{00B2}.txt"), "_com\u{00B2}.txt");
+        assert_eq!(sanitize_filename_stem("LPT\u{00B3}"), "_LPT\u{00B3}");
+        assert_eq!(sanitize_filename_stem("CON2"), "CON2");
+        assert_eq!(sanitize_filename_stem("console"), "console");
+        assert_eq!(sanitize_filename_stem("report.v2"), "report.v2");
+        assert_eq!(sanitize_filename_stem("bad\x07name"), "bad_name");
+        assert_eq!(sanitize_filename_stem("..."), "ocr_result");
     }
 
     #[test]

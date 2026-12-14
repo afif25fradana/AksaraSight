@@ -1,1 +1,167 @@
 @import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+html {
+  background-color: var(--bg-base);
+  color-scheme: dark;
+}
+
+:root {
+  color-scheme: dark;
+  --bg-base: #202020;
+  --bg-surface: #272727;
+  --bg-elevated: #2b2b2b;
+  --bg-card: rgba(255, 255, 255, 0.05);
+  --bg-card-hover: rgba(255, 255, 255, 0.08);
+  --bg-subtle: rgba(255, 255, 255, 0.03);
+  --bg-active: rgba(255, 255, 255, 0.08);
+  --canvas-matte: #181818;
+  --canvas-bezel: #222222;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.12);
+  --text-1: #F3F3F3;
+  --text-2: #A6A6A6;
+  --text-3: #929292;
+  --accent: #60CDFF;
+  --accent-hover: #4CC2FF;
+  --accent-pressed: #0091E6;
+  --accent-dim: rgba(96, 205, 255, 0.15);
+  --text-on-accent: #000000;
+  --success: #78c697;
+  --danger: #e58383;
+  --warning: #e0a96d;
+  --paper-bg: #1e1e1e;
+  --paper-text: #F3F3F3;
+  --paper-border: rgba(255, 255, 255, 0.08);
+}
+
+@theme {
+  --ease-fluent: cubic-bezier(0, 0, 0, 1);
+  --ease-tactile: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-smooth: cubic-bezier(0.25, 1, 0.5, 1);
+
+  --animate-fade-in: fadeIn 200ms var(--ease-fluent);
+  --animate-slide-up: slideUp 200ms var(--ease-fluent);
+  --animate-pill-enter: pillEnter 167ms var(--ease-fluent);
+  --animate-dropdown: dropdown-pop 180ms var(--ease-tactile);
+  --animate-shimmer: shimmer 2s linear infinite;
+
+  @keyframes fadeIn {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes slideUp {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes pillEnter {
+    from {
+      opacity: 0;
+      transform: scaleY(0.4);
+    }
+    to {
+      opacity: 1;
+      transform: scaleY(1);
+    }
+  }
+
+  @keyframes dropdown-pop {
+    from {
+      opacity: 0;
+      transform: scale(0.94) translateY(-6px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
+    }
+  }
+
+  @keyframes shimmer {
+    from {
+      transform: translateX(-100%);
+    }
+    to {
+      transform: translateX(100%);
+    }
+  }
+}
+
+@theme inline {
+  --text-2xs: 0.6875rem;
+  --font-sans: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-serif: 'IBM Plex Serif', Georgia, serif;
+  --font-mono: 'Cascadia Code', 'Consolas', 'JetBrains Mono', 'IBM Plex Mono', monospace;
+  --color-base: var(--bg-base);
+  --color-surface: var(--bg-surface);
+  --color-elevated: var(--bg-elevated);
+  --color-border-ui: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-text-primary: var(--text-1);
+  --color-text-secondary: var(--text-2);
+  --color-text-muted: var(--text-3);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-pressed: var(--accent-pressed);
+  --color-success: var(--success);
+  --color-danger: var(--danger);
+  --color-warning: var(--warning);
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 20px;
+    background-color: var(--bg-base);
+    color: var(--text-1);
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #202020;
+}
+::-webkit-scrollbar-thumb {
+  background: #484848;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #5e5e5e;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    animation-delay: 0ms !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .animate-spin {
+    animation-duration: 2.5s !important;
+    animation-iteration-count: infinite !important;
+    animation-timing-function: linear !important;
+  }
+}

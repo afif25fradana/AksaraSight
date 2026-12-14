@@ -9,6 +9,12 @@ use crate::settings::PromptMode;
 
 pub const MAX_STORED_JOBS: usize = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnqueueError {
+    NotFound,
+    AlreadyProcessing,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QueueDocStatus {
     #[serde(rename = "Not extracted")]
@@ -52,6 +58,7 @@ pub struct DocumentItemDto {
     pub extracted_text: String,
     pub pages_data: HashMap<u32, PageExtractionDto>,
     pub prompt_mode: PromptMode,
+    pub queue_position: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,13 +71,36 @@ pub struct StoredDocument {
     pub status: QueueDocStatus,
     pub status_note: Option<String>,
     pub prompt_mode: PromptMode,
+    pub dpi: u16,
     pub pages_data: HashMap<u32, PageResult>,
     pub last_result: Option<OcrResult>,
     pub cancel_token: CancellationToken,
 }
 
+pub fn page_result_to_dto(p: &PageResult) -> PageExtractionDto {
+    PageExtractionDto {
+        page_number: p.page_num,
+        text: p.markdown.clone(),
+        is_truncated: p.truncated,
+        error: p.error.clone(),
+        status: match p.status {
+            JobStatus::Success => "SUCCESS",
+            JobStatus::Partial => "PARTIAL",
+            JobStatus::Failed => "FAILED",
+            JobStatus::Cancelled => "CANCELLED",
+        }
+        .to_string(),
+        latency: p.latency,
+        tokens: p.tokens.unwrap_or(0),
+    }
+}
+
 impl StoredDocument {
     pub fn to_dto(&self) -> DocumentItemDto {
+        self.to_dto_with_position(None)
+    }
+
+    pub fn to_dto_with_position(&self, queue_position: Option<usize>) -> DocumentItemDto {
         let mut sorted_pages: Vec<(&u32, &PageResult)> = self.pages_data.iter().collect();
         sorted_pages.sort_by_key(|(k, _)| **k);
 
@@ -86,26 +116,7 @@ impl StoredDocument {
 
         let pages_dto = sorted_pages
             .into_iter()
-            .map(|(num, p)| {
-                (
-                    *num,
-                    PageExtractionDto {
-                        page_number: p.page_num,
-                        text: p.markdown.clone(),
-                        is_truncated: p.truncated,
-                        error: p.error.clone(),
-                        status: match p.status {
-                            JobStatus::Success => "SUCCESS",
-                            JobStatus::Partial => "PARTIAL",
-                            JobStatus::Failed => "FAILED",
-                            JobStatus::Cancelled => "CANCELLED",
-                        }
-                        .to_string(),
-                        latency: p.latency,
-                        tokens: p.tokens.unwrap_or(0),
-                    },
-                )
-            })
+            .map(|(num, p)| (*num, page_result_to_dto(p)))
             .collect();
 
         DocumentItemDto {
@@ -121,6 +132,7 @@ impl StoredDocument {
             extracted_text,
             pages_data: pages_dto,
             prompt_mode: self.prompt_mode,
+            queue_position,
         }
     }
 }
@@ -174,14 +186,66 @@ impl DocumentRegistry {
             .map(|d| d.path.clone())
     }
 
+    pub fn get_page_count(&self, doc_id: &str) -> Option<u32> {
+        let inner = self.inner.lock().expect("queue lock");
+        inner
+            .docs
+            .iter()
+            .find(|d| d.id == doc_id)
+            .map(|d| d.page_count)
+    }
+
+    pub fn get_preview_target(&self, doc_id: &str) -> Option<(PathBuf, u32)> {
+        let inner = self.inner.lock().expect("queue lock");
+        inner
+            .docs
+            .iter()
+            .find(|d| d.id == doc_id)
+            .map(|d| (d.path.clone(), d.page_count))
+    }
+
+    pub fn get_dto(&self, doc_id: &str) -> Option<DocumentItemDto> {
+        let inner = self.inner.lock().expect("queue lock");
+        let pos = inner
+            .pending
+            .iter()
+            .position(|id| id == doc_id)
+            .map(|i| i + 1);
+        inner
+            .docs
+            .iter()
+            .find(|d| d.id == doc_id)
+            .map(|d| d.to_dto_with_position(pos))
+    }
+
     pub fn list(&self) -> Vec<DocumentItemDto> {
         let inner = self.inner.lock().expect("queue lock");
-        inner.docs.iter().map(StoredDocument::to_dto).collect()
+        inner
+            .docs
+            .iter()
+            .map(|d| {
+                let pos = inner
+                    .pending
+                    .iter()
+                    .position(|id| id == &d.id)
+                    .map(|i| i + 1);
+                d.to_dto_with_position(pos)
+            })
+            .collect()
     }
 
     pub fn enqueue(&self, doc_id: &str) -> bool {
         let mut inner = self.inner.lock().expect("queue lock");
         if let Some(d) = inner.docs.iter_mut().find(|d| d.id == doc_id) {
+            if d.status == QueueDocStatus::Processing {
+                return false;
+            }
+            if d.status == QueueDocStatus::Waiting {
+                if !inner.pending.iter().any(|id| id == doc_id) {
+                    inner.pending.push_back(doc_id.to_string());
+                }
+                return true;
+            }
             d.status = QueueDocStatus::Waiting;
             d.status_note = None;
             d.cancel_token = CancellationToken::new();
@@ -191,6 +255,128 @@ impl DocumentRegistry {
             return true;
         }
         false
+    }
+
+    pub fn enqueue_with_options(
+        &self,
+        doc_id: &str,
+        prompt_mode: PromptMode,
+        dpi: u16,
+    ) -> Result<(), EnqueueError> {
+        let mut inner = self.inner.lock().expect("queue lock");
+        let Some(d) = inner.docs.iter_mut().find(|d| d.id == doc_id) else {
+            return Err(EnqueueError::NotFound);
+        };
+        match d.status {
+            QueueDocStatus::Processing => Err(EnqueueError::AlreadyProcessing),
+            QueueDocStatus::Waiting => {
+                d.prompt_mode = prompt_mode;
+                d.dpi = dpi;
+                d.status_note = None;
+                if !inner.pending.iter().any(|id| id == doc_id) {
+                    inner.pending.push_back(doc_id.to_string());
+                }
+                Ok(())
+            }
+            _ => {
+                d.prompt_mode = prompt_mode;
+                d.dpi = dpi;
+                d.status = QueueDocStatus::Waiting;
+                d.status_note = None;
+                d.cancel_token = CancellationToken::new();
+                if !inner.pending.iter().any(|id| id == doc_id) {
+                    inner.pending.push_back(doc_id.to_string());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub fn pop_next_pending(&self) -> Option<(String, PathBuf, PromptMode, u16, CancellationToken)> {
+        let mut inner = self.inner.lock().expect("queue lock");
+        while let Some(doc_id) = inner.pending.pop_front() {
+            if let Some(d) = inner.docs.iter_mut().find(|d| d.id == doc_id) {
+                d.status = QueueDocStatus::Processing;
+                d.status_note = None;
+                d.pages_data.clear();
+                d.last_result = None;
+                return Some((
+                    d.id.clone(),
+                    d.path.clone(),
+                    d.prompt_mode,
+                    d.dpi,
+                    d.cancel_token.clone(),
+                ));
+            }
+        }
+        None
+    }
+
+    pub fn record_page(&self, doc_id: &str, page: PageResult) -> Option<PageExtractionDto> {
+        let mut inner = self.inner.lock().expect("queue lock");
+        let d = inner.docs.iter_mut().find(|d| d.id == doc_id)?;
+        let dto = page_result_to_dto(&page);
+        d.pages_data.insert(page.page_num, page);
+        Some(dto)
+    }
+
+    pub fn finish_document(
+        &self,
+        doc_id: &str,
+        result: OcrResult,
+    ) -> Option<(QueueDocStatus, Option<String>)> {
+        let mut inner = self.inner.lock().expect("queue lock");
+        let d = inner.docs.iter_mut().find(|d| d.id == doc_id)?;
+        let (status, note) = match result.status {
+            JobStatus::Success => (QueueDocStatus::Done, result.layout_fallback_reason.clone()),
+            JobStatus::Partial => (
+                QueueDocStatus::Truncated,
+                result
+                    .error
+                    .clone()
+                    .or_else(|| result.layout_fallback_reason.clone())
+                    .or_else(|| {
+                        Some("Some pages were truncated or partially extracted".to_string())
+                    }),
+            ),
+            JobStatus::Cancelled => {
+                let st = if d.pages_data.is_empty() {
+                    QueueDocStatus::NotExtracted
+                } else {
+                    QueueDocStatus::Truncated
+                };
+                (st, Some("Job cancelled".to_string()))
+            }
+            JobStatus::Failed => (
+                QueueDocStatus::Failed,
+                result
+                    .error
+                    .clone()
+                    .or_else(|| Some("Extraction failed".to_string())),
+            ),
+        };
+        d.status = status;
+        d.status_note = note.clone();
+        d.last_result = Some(result);
+        Some((status, note))
+    }
+
+    pub fn fail_document(
+        &self,
+        doc_id: &str,
+        error: String,
+    ) -> Option<(QueueDocStatus, Option<String>)> {
+        let mut inner = self.inner.lock().expect("queue lock");
+        let d = inner.docs.iter_mut().find(|d| d.id == doc_id)?;
+        d.status = QueueDocStatus::Failed;
+        d.status_note = Some(error.clone());
+        Some((QueueDocStatus::Failed, Some(error)))
+    }
+
+    pub fn get_export_markdown(&self, doc_id: &str) -> Option<(String, String)> {
+        let inner = self.inner.lock().expect("queue lock");
+        let d = inner.docs.iter().find(|d| d.id == doc_id)?;
+        Some((d.name.clone(), d.to_dto().extracted_text))
     }
 
     pub fn cancel(&self, doc_id: &str) -> bool {
@@ -247,6 +433,7 @@ mod tests {
             status: QueueDocStatus::Done,
             status_note: None,
             prompt_mode: PromptMode::Text,
+            dpi: 100,
             pages_data: HashMap::new(),
             last_result: None,
             cancel_token: CancellationToken::new(),
@@ -274,11 +461,74 @@ mod tests {
             status: QueueDocStatus::Done,
             status_note: None,
             prompt_mode: PromptMode::Text,
+            dpi: 100,
             pages_data: HashMap::new(),
             last_result: None,
             cancel_token: CancellationToken::new(),
         });
         assert_eq!(reg.clear_finished(), 1);
         assert!(reg.list().is_empty());
+    }
+
+    #[test]
+    fn enqueue_rejects_processing_and_preserves_cancel_token() {
+        let reg = DocumentRegistry::new();
+        reg.insert(StoredDocument {
+            id: "doc-1".into(),
+            name: "a.pdf".into(),
+            path: PathBuf::from(r"C:\docs\a.pdf"),
+            page_count: 2,
+            size_label: "1.0 MB".into(),
+            status: QueueDocStatus::NotExtracted,
+            status_note: None,
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: HashMap::new(),
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        });
+
+        assert!(reg.enqueue("doc-1"));
+        let (_, _, _, _, active_token) = reg.pop_next_pending().expect("popped pending doc");
+        assert!(!active_token.is_cancelled());
+
+        assert_eq!(
+            reg.enqueue_with_options("doc-1", PromptMode::Table, 150),
+            Err(EnqueueError::AlreadyProcessing)
+        );
+        assert_eq!(
+            reg.enqueue_with_options("missing", PromptMode::Text, 100),
+            Err(EnqueueError::NotFound)
+        );
+        assert!(!reg.enqueue("doc-1"));
+        assert_eq!(reg.get_dto("doc-1").unwrap().status, QueueDocStatus::Processing);
+        assert_eq!(reg.get_dto("doc-1").unwrap().queue_position, None);
+
+        assert!(reg.cancel("doc-1"));
+        assert!(active_token.is_cancelled());
+    }
+
+    #[test]
+    fn get_preview_target_returns_path_and_page_count() {
+        let reg = DocumentRegistry::new();
+        reg.insert(StoredDocument {
+            id: "doc-1".into(),
+            name: "a.pdf".into(),
+            path: PathBuf::from(r"C:\docs\a.pdf"),
+            page_count: 4,
+            size_label: "1.0 MB".into(),
+            status: QueueDocStatus::NotExtracted,
+            status_note: None,
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: HashMap::new(),
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        });
+        assert_eq!(
+            reg.get_preview_target("doc-1"),
+            Some((PathBuf::from(r"C:\docs\a.pdf"), 4))
+        );
+        assert_eq!(reg.get_preview_target("missing"), None);
     }
 }

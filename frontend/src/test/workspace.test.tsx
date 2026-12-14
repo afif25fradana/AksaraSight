@@ -1,9 +1,12 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { FileQueuePanel } from '../components/workspace/FileQueuePanel';
 import { DocumentPreviewPanel } from '../components/workspace/DocumentPreviewPanel';
 import { ExtractedTextPanel } from '../components/workspace/ExtractedTextPanel';
 import { BottomStatusBar } from '../components/workspace/BottomStatusBar';
+import { TopNavBar } from '../components/workspace/TopNavBar';
+import { ExtractionOptionsPopover } from '../components/workspace/ExtractionOptionsPopover';
+import { QueueItemRow } from '../components/workspace/QueueItemRow';
 import type { DocumentItem } from '../types';
 
 const sampleDoc: DocumentItem = {
@@ -237,5 +240,291 @@ describe('Workspace Components', () => {
     const img = screen.getByAltText('archive.pdf page 1');
     expect(img.className).toContain('opacity-100');
     expect(img.className).not.toContain('opacity-0');
+  });
+
+  it('renders TopNavBar STARTING, READY transitioning, and extracting disabled states accurately', () => {
+    const onToggleServer = vi.fn();
+    const { rerender } = render(
+      <TopNavBar
+        onToggleServer={onToggleServer}
+        onOpenDataFolder={vi.fn()}
+        serverStatus={{
+          status: 'STARTING',
+          message: 'Starting...',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: null,
+          recent_logs: [],
+        }}
+        isExtracting={false}
+        isTransitioning={true}
+      />
+    );
+
+    const startingBtn = screen.getByRole('button', { name: 'Starting Engine' });
+    expect(startingBtn).toHaveTextContent('Starting...');
+    expect(screen.queryByText('Stopping...')).toBeNull();
+    expect(startingBtn).toBeDisabled();
+    fireEvent.click(startingBtn);
+    expect(onToggleServer).not.toHaveBeenCalled();
+
+    rerender(
+      <TopNavBar
+        onToggleServer={onToggleServer}
+        onOpenDataFolder={vi.fn()}
+        serverStatus={{
+          status: 'READY',
+          message: 'Ready',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: 1001,
+          recent_logs: [],
+        }}
+        isExtracting={false}
+        isTransitioning={true}
+      />
+    );
+
+    const stoppingBtn = screen.getByRole('button', { name: 'Stopping Engine' });
+    expect(stoppingBtn).toHaveTextContent('Stopping...');
+    expect(stoppingBtn).toBeDisabled();
+
+    rerender(
+      <TopNavBar
+        onToggleServer={onToggleServer}
+        onOpenDataFolder={vi.fn()}
+        serverStatus={{
+          status: 'READY',
+          message: 'Ready',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: 1001,
+          recent_logs: [],
+        }}
+        isExtracting={true}
+        isTransitioning={false}
+      />
+    );
+
+    const lockedStopBtn = screen.getByRole('button', {
+      name: 'Stop Engine (Disabled - Extraction in progress)',
+    });
+    expect(lockedStopBtn).toBeDisabled();
+    expect(lockedStopBtn).toHaveTextContent('Stop Engine');
+  });
+
+  it('supports keyboard navigation, Escape focus return, Recommended badge, and Syncs with Settings in ExtractionOptionsPopover', () => {
+    const onClose = vi.fn();
+    render(
+      <ExtractionOptionsPopover
+        taskMode="text"
+        currentDpi={150}
+        onSelectMode={vi.fn()}
+        onSelectDpi={vi.fn()}
+        isOpen={true}
+        onToggleOpen={vi.fn()}
+        onClose={onClose}
+      />
+    );
+
+    expect(screen.getByText('Syncs with Settings')).toBeInTheDocument();
+
+    const modeGroup = screen.getByRole('radiogroup', { name: 'Extraction Target Modes' });
+    const modeRadios = within(modeGroup).getAllByRole('radio');
+    expect(modeRadios).toHaveLength(3);
+
+    modeRadios[0].focus();
+    fireEvent.keyDown(modeRadios[0], { key: 'ArrowDown' });
+    expect(modeRadios[1]).toHaveFocus();
+    fireEvent.keyDown(modeRadios[1], { key: 'ArrowUp' });
+    expect(modeRadios[0]).toHaveFocus();
+    fireEvent.keyDown(modeRadios[0], { key: 'End' });
+    expect(modeRadios[2]).toHaveFocus();
+    fireEvent.keyDown(modeRadios[2], { key: 'Home' });
+    expect(modeRadios[0]).toHaveFocus();
+
+    const resGroup = screen.getByRole('radiogroup', { name: 'Scan Detail Resolution' });
+    const resRadios = within(resGroup).getAllByRole('radio');
+    expect(resRadios[1]).toHaveTextContent('High Detail (150 DPI)');
+    expect(within(resRadios[1]).getByText('Recommended')).toBeInTheDocument();
+
+    resRadios[0].focus();
+    fireEvent.keyDown(resRadios[0], { key: 'ArrowDown' });
+    expect(resRadios[1]).toHaveFocus();
+    fireEvent.keyDown(resRadios[1], { key: 'End' });
+    expect(resRadios[2]).toHaveFocus();
+    fireEvent.keyDown(resRadios[2], { key: 'Home' });
+    expect(resRadios[0]).toHaveFocus();
+    fireEvent.keyDown(resRadios[0], { key: 'ArrowUp' });
+    expect(resRadios[2]).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Extraction Options' })).toHaveFocus();
+  });
+
+  it('supports Arrow/Home/End tablist navigation across 2 tabs and Add to Queue in ExtractedTextPanel', () => {
+    const onRunDocumentExtraction = vi.fn();
+    const notExtractedDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-queued-target',
+      status: 'Not extracted',
+      processedPages: 0,
+      extractedText: '',
+      pagesData: {},
+    };
+
+    const { rerender } = render(
+      <ExtractedTextPanel
+        document={sampleDoc}
+        runningJobDocId={null}
+        isEngineOnline={true}
+        selectedDpi={150}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportMarkdown={vi.fn()}
+        onRunDocumentExtraction={onRunDocumentExtraction}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+
+    const tablist = screen.getByRole('tablist', { name: 'Preview display modes' });
+    const tabs = within(tablist).getAllByRole('tab');
+    expect(tabs).toHaveLength(2);
+
+    const [formattedTab, rawTab] = tabs;
+    expect(formattedTab).toHaveAttribute('aria-selected', 'true');
+    expect(rawTab).toHaveAttribute('aria-selected', 'false');
+
+    formattedTab.focus();
+    fireEvent.keyDown(formattedTab, { key: 'ArrowRight' });
+    expect(rawTab).toHaveAttribute('aria-selected', 'true');
+    expect(rawTab).toHaveFocus();
+    expect(screen.getByRole('textbox', { name: /Raw Markdown/i })).toBeInTheDocument();
+
+    fireEvent.keyDown(rawTab, { key: 'ArrowLeft' });
+    expect(formattedTab).toHaveAttribute('aria-selected', 'true');
+    expect(formattedTab).toHaveFocus();
+
+    fireEvent.keyDown(formattedTab, { key: 'End' });
+    expect(rawTab).toHaveAttribute('aria-selected', 'true');
+    expect(rawTab).toHaveFocus();
+
+    fireEvent.keyDown(rawTab, { key: 'Home' });
+    expect(formattedTab).toHaveAttribute('aria-selected', 'true');
+    expect(formattedTab).toHaveFocus();
+
+    rerender(
+      <ExtractedTextPanel
+        document={notExtractedDoc}
+        runningJobDocId="doc-other"
+        isEngineOnline={true}
+        selectedDpi={150}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportMarkdown={vi.fn()}
+        onRunDocumentExtraction={onRunDocumentExtraction}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add to Queue' }));
+    expect(onRunDocumentExtraction).toHaveBeenCalledWith('doc-queued-target', 'text', 150);
+  });
+
+  it('distinguishes Truncated vs Partial badges, renders Processing shimmer, and shows Remove on Failed card in QueueItemRow', () => {
+    const onSelectDoc = vi.fn();
+    const onRetryDoc = vi.fn();
+    const onRemoveDoc = vi.fn();
+
+    const truncatedDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-trunc',
+      status: 'Truncated',
+      statusNote: 'Output reached max token limit',
+      pagesData: {
+        1: { ...sampleDoc.pagesData[1], isTruncated: true },
+      },
+    };
+
+    const partialDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-partial',
+      status: 'Truncated',
+      statusNote: 'Some pages were truncated or partially extracted',
+      pagesData: {
+        1: { ...sampleDoc.pagesData[1], isTruncated: false, status: 'PARTIAL', error: 'Timeout' },
+      },
+    };
+
+    const processingDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-proc',
+      status: 'Processing',
+      processedPages: 1,
+      pages: 2,
+    };
+
+    const failedDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-fail',
+      status: 'Failed',
+      statusNote: 'Engine exited unexpectedly',
+    };
+
+    const { container } = render(
+      <div role="list">
+        <QueueItemRow
+          doc={truncatedDoc}
+          isSelected={false}
+          onSelectDoc={onSelectDoc}
+          onOpenSettings={vi.fn()}
+        />
+        <QueueItemRow
+          doc={partialDoc}
+          isSelected={false}
+          onSelectDoc={onSelectDoc}
+          onOpenSettings={vi.fn()}
+        />
+        <QueueItemRow
+          doc={processingDoc}
+          isSelected={true}
+          onSelectDoc={onSelectDoc}
+          onOpenSettings={vi.fn()}
+        />
+        <QueueItemRow
+          doc={failedDoc}
+          isSelected={false}
+          onSelectDoc={onSelectDoc}
+          onOpenSettings={vi.fn()}
+          onRetryDoc={onRetryDoc}
+          onRemoveDoc={onRemoveDoc}
+        />
+      </div>
+    );
+
+    expect(screen.getByText('Truncated · 2 pages')).toBeInTheDocument();
+    expect(screen.getByText('Partial · 2 pages')).toBeInTheDocument();
+    expect(screen.getByText('Processing 1 of 2')).toBeInTheDocument();
+    expect(container.querySelector('.animate-shimmer')).not.toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetryDoc).toHaveBeenCalledWith('doc-fail');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
+    expect(onRemoveDoc).toHaveBeenCalledWith('doc-fail');
+    expect(onSelectDoc).not.toHaveBeenCalled();
+  });
+
+  it('renders height-locked disabled toolbar in DocumentPreviewPanel empty state', () => {
+    render(<DocumentPreviewPanel document={null} onPageChange={vi.fn()} />);
+
+    const emptySection = screen.getByLabelText('Document preview empty');
+    const toolbar = emptySection.querySelector('.h-11');
+    expect(toolbar).not.toBeNull();
+    expect(within(emptySection).getByText('0 of 0')).toBeInTheDocument();
+    expect(within(emptySection).getByText('Previous')).toBeInTheDocument();
+    expect(within(emptySection).getByText('Next')).toBeInTheDocument();
+    expect(within(emptySection).getByText('Fit')).toBeInTheDocument();
+    expect(within(emptySection).queryAllByRole('button')).toHaveLength(0);
   });
 });

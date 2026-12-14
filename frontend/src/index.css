@@ -1,7 +1,5 @@
 @import "tailwindcss";
 
-@custom-variant dark (&:where(.dark, .dark *));
-
 html {
   background-color: var(--bg-base);
   color-scheme: dark;
@@ -44,6 +42,8 @@ html {
   --animate-fade-in: fadeIn 200ms var(--ease-fluent);
   --animate-slide-up: slideUp 200ms var(--ease-fluent);
   --animate-pill-enter: pillEnter 167ms var(--ease-fluent);
+  --animate-modal-backdrop: modal-backdrop 200ms ease-out;
+  --animate-modal-window: modal-window 240ms var(--ease-tactile);
   --animate-dropdown: dropdown-pop 180ms var(--ease-tactile);
   --animate-shimmer: shimmer 2s linear infinite;
 
@@ -77,6 +77,26 @@ html {
     to {
       opacity: 1;
       transform: scaleY(1);
+    }
+  }
+
+  @keyframes modal-backdrop {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  @keyframes modal-window {
+    from {
+      opacity: 0;
+      transform: scale(0.95) translateY(18px);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1) translateY(0);
     }
   }
 

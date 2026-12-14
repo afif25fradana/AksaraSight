@@ -18,16 +18,40 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
   isTransitioning = false,
 }) => {
   const status = serverStatus?.status ?? 'OFFLINE';
-  const isRunning = status === 'READY' || status === 'STARTING';
-  const buttonDisabled = isTransitioning || isExtracting;
+  const isServerRunning = status === 'READY';
+  const isStarting = status === 'STARTING' || (!isServerRunning && isTransitioning);
+  const isStopping = isServerRunning && isTransitioning;
+  const buttonDisabled = isStarting || isStopping || isExtracting;
 
-  const buttonText = isTransitioning
-    ? isRunning
-      ? 'Stopping...'
-      : 'Starting...'
-    : isRunning
-      ? 'Stop Engine'
-      : 'Start Engine';
+  let buttonText = 'Start Engine';
+  let buttonAriaLabel = 'Start Engine';
+  let buttonTitle = 'Start local llama-server backend';
+
+  if (isServerRunning) {
+    if (isExtracting) {
+      buttonText = 'Stop Engine';
+      buttonAriaLabel = 'Stop Engine (Disabled - Extraction in progress)';
+      buttonTitle = 'Extraction in progress';
+    } else if (isStopping) {
+      buttonText = 'Stopping...';
+      buttonAriaLabel = 'Stopping Engine';
+      buttonTitle = 'Stopping Engine';
+    } else {
+      buttonText = 'Stop Engine';
+      buttonAriaLabel = 'Stop Engine';
+      buttonTitle = 'Stop local llama-server';
+    }
+  } else {
+    if (isStarting) {
+      buttonText = 'Starting...';
+      buttonAriaLabel = 'Starting Engine';
+      buttonTitle = 'Starting Engine';
+    } else if (isExtracting) {
+      buttonText = 'Start Engine';
+      buttonAriaLabel = 'Start Engine';
+      buttonTitle = 'Extraction in progress';
+    }
+  }
 
   return (
     <header className="h-12 w-full bg-[#202020] border-b border-white/8 flex items-center justify-between px-4 select-none shrink-0 z-20">
@@ -43,7 +67,7 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
       <div className="flex items-center gap-2 sm:gap-2.5">
         <button
           onClick={onOpenDataFolder}
-          className="h-8 px-3 rounded-sm border border-white/8 hover:border-white/12 bg-white/[0.04] hover:bg-white/[0.08] text-[#F3F3F3] transition-all duration-100 ease-out flex items-center gap-1.5 text-[13px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] cursor-pointer"
+          className="h-8 px-3 rounded-sm border border-white/8 hover:border-white/12 bg-white/[0.04] hover:bg-white/[0.08] text-[#F3F3F3] active:scale-[0.98] transition-all duration-100 ease-out flex items-center gap-1.5 text-[13px] font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] cursor-pointer"
           type="button"
           aria-label="Open Data Folder"
           title="Open AksaraSight data folder in Explorer"
@@ -52,20 +76,20 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
           <span className="hidden md:inline">Data Folder</span>
         </button>
 
-        {isRunning ? (
+        {isServerRunning ? (
           <button
             type="button"
             onClick={buttonDisabled ? undefined : onToggleServer}
             disabled={buttonDisabled}
-            className={`h-8 px-3 sm:w-[116px] rounded-sm border border-[#e58383]/30 text-[#e58383] flex items-center justify-center gap-1.5 text-[13px] font-semibold transition-all duration-100 ease-out focus-visible:ring-2 focus-visible:ring-[#e58383] focus-visible:outline-none shrink-0 ${
+            className={`h-8 px-3 sm:w-[116px] rounded-sm border border-[#e58383]/30 text-[#e58383] flex items-center justify-center gap-1.5 text-[13px] font-semibold active:scale-[0.98] transition-all duration-100 ease-out focus-visible:ring-2 focus-visible:ring-[#e58383] focus-visible:outline-none shrink-0 ${
               buttonDisabled
                 ? 'cursor-not-allowed opacity-50'
                 : 'hover:border-[#e58383]/60 bg-[#e58383]/10 hover:bg-[#e58383]/20 cursor-pointer'
             }`}
-            aria-label={buttonText}
-            title={isExtracting ? 'Extraction in progress' : 'Stop local llama-server'}
+            aria-label={buttonAriaLabel}
+            title={buttonTitle}
           >
-            {isTransitioning ? (
+            {isStopping ? (
               <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
             ) : (
               <Square className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />
@@ -77,15 +101,15 @@ export const TopNavBar: React.FC<TopNavBarProps> = ({
             type="button"
             onClick={buttonDisabled ? undefined : onToggleServer}
             disabled={buttonDisabled}
-            className={`h-8 px-3 sm:w-[116px] rounded-sm bg-[#60CDFF] text-[#000000] flex items-center justify-center gap-1.5 text-[13px] font-semibold transition-all duration-100 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none shrink-0 ${
+            className={`h-8 px-3 sm:w-[116px] rounded-sm bg-[#60CDFF] text-[#000000] flex items-center justify-center gap-1.5 text-[13px] font-semibold active:scale-[0.98] transition-all duration-100 ease-out focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none shrink-0 ${
               buttonDisabled
                 ? 'cursor-not-allowed opacity-50'
                 : 'hover:bg-[#4CC2FF] active:bg-[#0091E6] cursor-pointer'
             }`}
-            aria-label={buttonText}
-            title="Start local llama-server backend"
+            aria-label={buttonAriaLabel}
+            title={buttonTitle}
           >
-            {isTransitioning ? (
+            {isStarting ? (
               <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
             ) : (
               <Play className="w-3.5 h-3.5 fill-current shrink-0" aria-hidden="true" />

@@ -1,7 +1,10 @@
 import { StrictMode } from 'react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, renderHook, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import App from '../App';
+import { ToastProvider, useToastContext } from '../context/ToastContext';
+import { useServerStatus } from '../hooks/useServerStatus';
+import { saveExportDialog } from '../ipc/dialogs';
 
 const invokeMock = vi.fn();
 const listenHandlers: Record<string, Set<(ev: { payload: unknown }) => void>> = {};
@@ -56,11 +59,12 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({
   save: (...args: unknown[]) => saveDialogMock(...args),
 }));
 
-vi.mock('@tauri-apps/plugin-opener', () => ({
-  openPath: vi.fn(),
-}));
-
 describe('App Tauri IPC Integration', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   beforeEach(() => {
     invokeMock.mockReset();
     openDialogMock.mockReset();
@@ -318,10 +322,14 @@ describe('App Tauri IPC Integration', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
 
     await waitFor(() => {
-      expect(screen.getByText('Downloading (50.0%)')).toBeInTheDocument();
+      const progressbar = screen.getByRole('progressbar', {
+        name: 'PaddleOCR-VL model download progress',
+      });
+      expect(progressbar).toHaveAttribute('aria-valuenow', '50');
+      expect(screen.getByText('500 B / 1000 B (50%)')).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Back to Workspace' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
     fireEvent.click(screen.getByRole('button', { name: 'Extraction Options' }));
     fireEvent.click(screen.getByText('High Detail (150 DPI)'));
 
@@ -329,5 +337,149 @@ describe('App Tauri IPC Integration', () => {
       expect(screen.getByText('Failed to update DPI: Disk write protected')).toBeInTheDocument();
     });
     expect(screen.getByText('100 DPI')).toBeInTheDocument();
+  });
+
+  it('cleans up ToastContext timers on manual dismiss, eviction, and unmount', () => {
+    vi.useFakeTimers();
+
+    function ToastHarness() {
+      const { toasts, toast, removeToast } = useToastContext();
+      return (
+        <div>
+          <button type="button" onClick={() => toast.info('Auto toast', 3000)}>
+            Add Auto
+          </button>
+          <button type="button" onClick={() => toast.warning('Dismiss toast', 4000)}>
+            Add Dismiss
+          </button>
+          {toasts.map((item) => (
+            <div key={item.id}>
+              <span>{item.message}</span>
+              <button type="button" onClick={() => removeToast(item.id)}>
+                Remove {item.message}
+              </button>
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    const { unmount } = render(
+      <ToastProvider>
+        <ToastHarness />
+      </ToastProvider>
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add Auto' }));
+    expect(screen.getByText('Auto toast')).toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(1);
+
+    act(() => {
+      vi.advanceTimersByTime(3000);
+    });
+    expect(screen.queryByText('Auto toast')).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add Dismiss' }));
+    expect(vi.getTimerCount()).toBe(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Dismiss toast' }));
+    expect(screen.queryByText('Dismiss toast')).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+
+    for (let i = 1; i <= 6; i += 1) {
+      fireEvent.click(screen.getByRole('button', { name: 'Add Auto' }));
+    }
+    expect(vi.getTimerCount()).toBe(5);
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('invokes download_runtime and detect_hardware_default with force: true from SettingsView', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('get_download_status', undefined);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Re-detect/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Re-detect/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('detect_hardware_default', { force: true });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Reinstall$/i }));
+    const dialog = screen.getByRole('alertdialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Reinstall Runtime' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', {
+        backend: 'cuda',
+        force: true,
+      });
+    });
+  });
+
+  it('passes .md and .docx filters in saveExportDialog', async () => {
+    saveDialogMock.mockResolvedValue('C:\\exports\\report.md');
+    const mdPath = await saveExportDialog('report.pdf', 'md');
+    expect(mdPath).toBe('C:\\exports\\report.md');
+    expect(saveDialogMock).toHaveBeenCalledWith({
+      title: 'Export Markdown',
+      defaultPath: 'report.md',
+      filters: [{ name: 'Markdown Document', extensions: ['md'] }],
+    });
+
+    saveDialogMock.mockResolvedValue('C:\\exports\\report.docx');
+    const docxPath = await saveExportDialog('report.pdf', 'docx');
+    expect(docxPath).toBe('C:\\exports\\report.docx');
+    expect(saveDialogMock).toHaveBeenCalledWith({
+      title: 'Export Word Document',
+      defaultPath: 'report.docx',
+      filters: [{ name: 'Word Document', extensions: ['docx'] }],
+    });
+  });
+
+  it('ignores server toggle while status is STARTING and never invokes stop_server', async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === 'get_server_status') {
+        return Promise.resolve({
+          status: 'STARTING',
+          message: 'Booting llama-server...',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: null,
+          recent_logs: [],
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    render(<App />);
+
+    const startingBtn = await screen.findByRole('button', { name: 'Starting Engine' });
+    expect(startingBtn).toHaveTextContent('Starting...');
+    expect(startingBtn).toBeDisabled();
+    fireEvent.click(startingBtn);
+
+    const wrapper = ({ children }: { children: React.ReactNode }) => (
+      <ToastProvider>{children}</ToastProvider>
+    );
+    const { result } = renderHook(() => useServerStatus(null), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.serverStatus?.status).toBe('STARTING');
+    });
+
+    await act(async () => {
+      await result.current.handleToggleServer();
+    });
+
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'stop_server')).toBe(false);
+    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'start_server')).toBe(false);
   });
 });

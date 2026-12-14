@@ -26,7 +26,9 @@ export const NavRail: React.FC<NavRailProps> = ({
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.tagName === 'SELECT' ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          target.getAttribute?.('contenteditable') === 'true' ||
+          target.getAttribute?.('contenteditable') === '')
       ) {
         return;
       }
@@ -93,12 +95,13 @@ export const NavRail: React.FC<NavRailProps> = ({
             activeTab === 'workspace'
               ? 'bg-white/[0.08] text-[#F3F3F3]'
               : 'text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/[0.05]'
-          } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF]`}
+          } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-1 focus-visible:ring-offset-[#202020]`}
         >
           {activeTab === 'workspace' && (
             <span
               className="w-[3px] h-4 rounded-full bg-[#60CDFF] absolute left-1 animate-pill-enter"
               aria-hidden="true"
+              data-testid="active-indicator"
             />
           )}
           <Layers className="w-5 h-5" aria-hidden="true" />
@@ -115,7 +118,7 @@ export const NavRail: React.FC<NavRailProps> = ({
             isQueueOpen && activeTab === 'workspace'
               ? 'text-[#60CDFF] bg-white/[0.05]'
               : 'text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/[0.05]'
-          } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF]`}
+          } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-1 focus-visible:ring-offset-[#202020]`}
         >
           <ListOrdered className="w-5 h-5" aria-hidden="true" />
         </button>
@@ -127,7 +130,7 @@ export const NavRail: React.FC<NavRailProps> = ({
           onClick={onOpenLogsFolder}
           title="Open Logs Folder (Ctrl+Shift+L)"
           aria-label="Open Logs Folder"
-          className="w-10 h-10 flex items-center justify-center rounded-sm text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/[0.05] transition-colors duration-100 ease-out cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF]"
+          className="w-10 h-10 flex items-center justify-center rounded-sm text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/[0.05] transition-colors duration-100 ease-out cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-1 focus-visible:ring-offset-[#202020]"
         >
           <Terminal className="w-5 h-5" aria-hidden="true" />
         </button>
@@ -142,12 +145,13 @@ export const NavRail: React.FC<NavRailProps> = ({
             activeTab === 'settings'
               ? 'bg-white/[0.08] text-[#F3F3F3]'
               : 'text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/[0.05]'
-          } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF]`}
+          } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-1 focus-visible:ring-offset-[#202020]`}
         >
           {activeTab === 'settings' && (
             <span
               className="w-[3px] h-4 rounded-full bg-[#60CDFF] absolute left-1 animate-pill-enter"
               aria-hidden="true"
+              data-testid="active-indicator"
             />
           )}
           <Settings className="w-5 h-5" aria-hidden="true" />

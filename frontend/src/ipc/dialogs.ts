@@ -1,4 +1,5 @@
 import { open, save } from '@tauri-apps/plugin-dialog';
+import type { ExportFormat } from '../types';
 import { SUPPORTED_EXTENSIONS } from './commands';
 
 export async function pickDocumentsDialog(): Promise<string[]> {
@@ -17,16 +18,25 @@ export async function pickDocumentsDialog(): Promise<string[]> {
   return Array.isArray(selected) ? selected : [selected];
 }
 
-export async function saveMarkdownDialog(docName: string): Promise<string | null> {
+export async function saveExportDialog(
+  docName: string,
+  format: ExportFormat
+): Promise<string | null> {
   const baseName = docName.replace(/\.[^/.]+$/, '') || 'ocr_result';
+  const isDocx = format === 'docx';
+
   return save({
-    title: 'Export Markdown',
-    defaultPath: `${baseName}.md`,
+    title: isDocx ? 'Export Word Document' : 'Export Markdown',
+    defaultPath: `${baseName}.${format}`,
     filters: [
       {
-        name: 'Markdown Document',
-        extensions: ['md'],
+        name: isDocx ? 'Word Document' : 'Markdown Document',
+        extensions: [format],
       },
     ],
   });
+}
+
+export async function saveMarkdownDialog(docName: string): Promise<string | null> {
+  return saveExportDialog(docName, 'md');
 }

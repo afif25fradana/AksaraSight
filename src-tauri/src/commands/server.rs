@@ -3,7 +3,23 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::commands::AppState;
+use crate::commands::downloads::DownloadCoordinator;
+use crate::runtime::downloader::DownloadTarget;
 use crate::runtime::server::{ServerStatus, ServerStatusInfo};
+
+pub(crate) fn guard_no_active_server_downloads(
+    downloads: &std::sync::Mutex<DownloadCoordinator>,
+) -> Result<(), String> {
+    let dl = downloads
+        .lock()
+        .map_err(|_| "Downloads lock poisoned".to_string())?;
+    if dl.is_active(DownloadTarget::Runtime) || dl.is_active(DownloadTarget::VlmModel) {
+        return Err(
+            "Cannot start server while a runtime or VLM model download is active.".to_string(),
+        );
+    }
+    Ok(())
+}
 
 #[tauri::command]
 pub async fn get_server_status(state: State<'_, AppState>) -> Result<ServerStatusInfo, String> {
@@ -15,6 +31,7 @@ pub async fn start_server(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<ServerStatusInfo, String> {
+    guard_no_active_server_downloads(&state.downloads)?;
     {
         let mut verified = state.verified_server_pid.lock().await;
         *verified = None;
@@ -101,4 +118,42 @@ pub fn spawn_server_status_monitor(app: AppHandle) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio_util::sync::CancellationToken;
+
+    #[test]
+    fn active_runtime_or_vlm_download_blocks_start_server_guard() {
+        let downloads = Mutex::new(DownloadCoordinator::default());
+        let shutdown = CancellationToken::new();
+
+        assert!(guard_no_active_server_downloads(&downloads).is_ok());
+
+        downloads
+            .lock()
+            .unwrap()
+            .try_start(DownloadTarget::LayoutModel, &shutdown)
+            .unwrap();
+        assert!(guard_no_active_server_downloads(&downloads).is_ok());
+        downloads.lock().unwrap().finish(DownloadTarget::LayoutModel);
+
+        downloads
+            .lock()
+            .unwrap()
+            .try_start(DownloadTarget::Runtime, &shutdown)
+            .unwrap();
+        assert!(guard_no_active_server_downloads(&downloads).is_err());
+        downloads.lock().unwrap().finish(DownloadTarget::Runtime);
+
+        downloads
+            .lock()
+            .unwrap()
+            .try_start(DownloadTarget::VlmModel, &shutdown)
+            .unwrap();
+        assert!(guard_no_active_server_downloads(&downloads).is_err());
+    }
 }

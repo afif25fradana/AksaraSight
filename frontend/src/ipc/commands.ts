@@ -41,8 +41,10 @@ export function saveSettings(settings: AppSettings): Promise<AppSettings> {
   return invoke<AppSettings>('save_settings', { settings });
 }
 
-export function detectHardwareDefault(): Promise<HardwareHint> {
-  return invoke<HardwareHint>('detect_hardware_default');
+export function detectHardwareDefault(force?: boolean): Promise<HardwareHint> {
+  return force !== undefined
+    ? invoke<HardwareHint>('detect_hardware_default', { force })
+    : invoke<HardwareHint>('detect_hardware_default');
 }
 
 export function openLogsFolder(): Promise<void> {
@@ -57,8 +59,11 @@ export function getDownloadStatus(): Promise<DownloadSnapshot> {
   return invoke<DownloadSnapshot>('get_download_status');
 }
 
-export function downloadRuntime(backend: BackendKind): Promise<void> {
-  return invoke<void>('download_runtime', { backend });
+export function downloadRuntime(backend: BackendKind, force?: boolean): Promise<void> {
+  return invoke<void>(
+    'download_runtime',
+    force !== undefined ? { backend, force } : { backend }
+  );
 }
 
 export function downloadVlmModel(): Promise<void> {

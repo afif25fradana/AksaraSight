@@ -41,7 +41,10 @@ export function useServerStatus(runningJobDocId: string | null) {
   }, []);
 
   const handleToggleServer = useCallback(async () => {
-    const isRunning = serverStatus?.status === 'READY' || serverStatus?.status === 'STARTING';
+    if (isTransitioning || serverStatus?.status === 'STARTING') {
+      return;
+    }
+    const isRunning = serverStatus?.status === 'READY';
     if (isRunning && runningJobDocId) {
       toast.warning('Cannot stop engine while an extraction is running');
       return;
@@ -58,7 +61,7 @@ export function useServerStatus(runningJobDocId: string | null) {
       setIsTransitioning(false);
       toast.error(err instanceof Error ? err.message : String(err));
     }
-  }, [serverStatus?.status, runningJobDocId, toast]);
+  }, [isTransitioning, serverStatus?.status, runningJobDocId, toast]);
 
   return {
     serverStatus,

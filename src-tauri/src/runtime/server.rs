@@ -23,6 +23,8 @@ pub enum ServerError {
     RuntimeMissing(String),
     #[error("Model weights (PaddleOCR-VL-1.6-GGUF) are not downloaded")]
     ModelMissing,
+    #[error("Model weights (PaddleOCR-VL-1.6-GGUF) appear corrupt or incomplete: {0}. Run Verify / Repair in Settings.")]
+    ModelCorrupt(String),
     #[error("A managed llama-server process is already running")]
     AlreadyRunning,
     #[error("Port {0} is already in use on 127.0.0.1")]
@@ -175,6 +177,21 @@ impl ServerManager {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        let mut guard = self.inner.lock().expect("server lock");
+        let child_running = guard
+            .child
+            .as_mut()
+            .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+        child_running || matches!(guard.status, ServerStatus::Starting | ServerStatus::Ready)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_status_for_test(&self, status: ServerStatus) {
+        let mut guard = self.inner.lock().expect("server lock");
+        guard.status = status;
+    }
+
     pub fn start_with_paths(
         &self,
         settings: &AppSettings,
@@ -308,8 +325,7 @@ impl ServerManager {
         let exe_path =
             get_installed_runtime_path(crate::constants::PINNED_LLAMA_BUILD, settings.backend)
                 .ok_or_else(|| ServerError::RuntimeMissing(settings.backend.as_str().to_string()))?;
-        let (model_path, mmproj_path) =
-            get_local_vlm_model_paths(None, true).ok_or(ServerError::ModelMissing)?;
+        let (model_path, mmproj_path) = resolve_vlm_models_for_start(None)?;
         self.start_with_paths(settings, exe_path, model_path, mmproj_path)
     }
 
@@ -468,6 +484,14 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     });
 }
 
+pub(crate) fn resolve_vlm_models_for_start(
+    models_dir: Option<&std::path::Path>,
+) -> Result<(PathBuf, PathBuf), ServerError> {
+    get_local_vlm_model_paths(models_dir, false)
+        .map_err(|e| ServerError::ModelCorrupt(e.to_string()))?
+        .ok_or(ServerError::ModelMissing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +577,76 @@ mod tests {
         srv.await.unwrap();
         assert_eq!(poll_res.status, ServerStatus::Offline);
         assert_eq!(mgr.status_snapshot().status, ServerStatus::Offline);
+    }
+
+    #[test]
+    fn resolve_vlm_models_maps_missing_and_corrupt_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let err_missing = resolve_vlm_models_for_start(Some(dir.path())).unwrap_err();
+        assert!(matches!(err_missing, ServerError::ModelMissing));
+
+        std::fs::write(
+            dir.path().join(crate::constants::VLM_MODEL_FILENAME),
+            b"bad",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(crate::constants::VLM_MMPROJ_FILENAME),
+            b"bad",
+        )
+        .unwrap();
+        let err_corrupt = resolve_vlm_models_for_start(Some(dir.path())).unwrap_err();
+        assert!(
+            matches!(err_corrupt, ServerError::ModelCorrupt(ref m) if !m.is_empty()),
+            "expected ModelCorrupt, got {err_corrupt:?}"
+        );
+        assert!(err_corrupt.to_string().contains("Verify / Repair in Settings"));
+    }
+
+    #[test]
+    fn server_manager_is_active_reflects_status_and_child_process() {
+        let mgr = ServerManager::new("http://127.0.0.1:8080/v1".into());
+        assert!(!mgr.is_active());
+
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.status = ServerStatus::Starting;
+        }
+        assert!(mgr.is_active());
+
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.status = ServerStatus::Ready;
+        }
+        assert!(mgr.is_active());
+
+        {
+            let mut guard = mgr.inner.lock().unwrap();
+            guard.status = ServerStatus::Error;
+        }
+        assert!(!mgr.is_active());
+
+        #[cfg(windows)]
+        {
+            let ping = std::path::Path::new(r"C:\Windows\System32\PING.EXE");
+            if ping.is_file() {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = Command::new(ping);
+                cmd.args(["-n", "10", "127.0.0.1"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(0x0800_0000);
+                let child = cmd.spawn().unwrap();
+                {
+                    let mut guard = mgr.inner.lock().unwrap();
+                    guard.status = ServerStatus::Offline;
+                    guard.child = Some(child);
+                }
+                assert!(mgr.is_active());
+                mgr.stop();
+                assert!(!mgr.is_active());
+            }
+        }
     }
 }

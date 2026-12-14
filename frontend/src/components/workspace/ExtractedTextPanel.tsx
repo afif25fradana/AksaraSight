@@ -3,6 +3,7 @@ import {
   Check,
   Copy,
   Ban,
+  ListPlus,
   ScanText,
   AlertTriangle,
   Play,
@@ -17,6 +18,7 @@ import {
 import type { DocumentItem, PromptMode } from '../../types';
 import { MarkdownRenderer } from '../renderers/MarkdownRenderer';
 import { ExtractionOptionsPopover } from './ExtractionOptionsPopover';
+import { isNonTruncationPartial } from './QueueItemRow';
 
 export interface ExtractedTextPanelProps {
   document: DocumentItem | null;
@@ -52,6 +54,36 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
   const [showExtractionOptions, setShowExtractionOptions] = useState(false);
   const [activePreviewTab, setActivePreviewTab] = useState<PreviewTab>('formatted');
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const tabRefs = useRef<Record<PreviewTab, HTMLButtonElement | null>>({
+    formatted: null,
+    raw: null,
+  });
+
+  const handleTabKeyDown = (e: React.KeyboardEvent, currentTab: PreviewTab) => {
+    const tabs: PreviewTab[] = ['formatted', 'raw'];
+    const currentIndex = tabs.indexOf(currentTab);
+    let nextIndex = -1;
+
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      nextIndex = (currentIndex + 1) % tabs.length;
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      nextIndex = 0;
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      nextIndex = tabs.length - 1;
+    }
+
+    if (nextIndex !== -1) {
+      const nextTab = tabs[nextIndex];
+      setActivePreviewTab(nextTab);
+      tabRefs.current[nextTab]?.focus();
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -65,12 +97,16 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
 
   const isEmptyState = !document;
   const isDocOwnerOfRunningJob = Boolean(document && runningJobDocId === document.id);
+  const isAnotherJobRunning = Boolean(
+    runningJobDocId && document && runningJobDocId !== document.id
+  );
   const hasExtractedContent = Boolean(
     document &&
       ((document.extractedText && document.extractedText.trim().length > 0) ||
         Object.values(document.pagesData || {}).some((p) => Boolean(p.text && p.text.trim())))
   );
   const isTotalFailure = Boolean(document && document.status === 'Failed' && !hasExtractedContent);
+  const nonTruncationPartial = Boolean(document && isNonTruncationPartial(document));
   const canExportOrCopy = Boolean(
     document &&
       !isDocOwnerOfRunningJob &&
@@ -99,6 +135,17 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
   const canCopyCurrentPage = Boolean(
     document && !isDocOwnerOfRunningJob && currentTextContent.trim().length > 0
   );
+  const isPreviewMounted = Boolean(
+    (isEngineOnline || hasExtractedContent) &&
+      !isEmptyState &&
+      !isTotalFailure &&
+      isCurrentPageViewedProcessed
+  );
+  const isFailedEmptyPage = Boolean(
+    (currentPageData?.status === 'FAILED' || currentPageData?.error) &&
+      currentTextContent.trim().length === 0
+  );
+  const isTabPanelMounted = Boolean(isPreviewMounted && !isFailedEmptyPage);
 
   const { charCount, wordCount } = useMemo(() => {
     if (!currentTextContent) return { charCount: 0, wordCount: 0 };
@@ -130,7 +177,10 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
           {document ? document.name : 'Extracted Text'}
         </h2>
         {document && isCurrentPageViewedProcessed && (
-          <span className="text-[12px] font-mono tabular-nums text-[#A6A6A6] bg-white/[0.04] px-2 py-0.5 rounded-sm border border-white/8 shrink-0">
+          <span
+            className="text-[12px] font-mono tabular-nums text-[#A6A6A6] bg-white/[0.04] px-2 py-0.5 rounded-sm border border-white/8 shrink-0"
+            aria-label={`${charCount} characters, ${wordCount} words`}
+          >
             {charCount.toLocaleString('en-US')} characters · {wordCount.toLocaleString('en-US')} words
           </span>
         )}
@@ -153,6 +203,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
               className="h-8 px-3 rounded-md border border-white/10 text-[#929292] cursor-not-allowed font-medium text-[13px] opacity-60"
               disabled
               type="button"
+              aria-label="Extraction disabled because engine is offline"
             >
               Extract Document
             </button>
@@ -161,14 +212,16 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
               className="h-8 px-3.5 bg-white/[0.04] text-[#929292] rounded-md text-[13px] font-medium border border-white/10 cursor-not-allowed"
               disabled
               type="button"
+              aria-label="Extraction disabled because no document is selected"
             >
               Extract Document
             </button>
           ) : isDocOwnerOfRunningJob ? (
             <button
               onClick={() => onCancelExtraction(document.id)}
-              className="h-8 px-3.5 bg-[#e58383]/15 text-[#e58383] border border-[#e58383]/30 font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer"
+              className="h-8 px-3.5 bg-[#e58383]/15 text-[#e58383] border border-[#e58383]/30 font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#e58383] focus-visible:outline-none transition-colors"
               type="button"
+              aria-label="Cancel extraction"
             >
               <Ban className="w-4 h-4" aria-hidden="true" />
               <span>Cancel extraction</span>
@@ -182,21 +235,33 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
               <button
                 type="button"
                 onClick={() => onCancelExtraction(document.id)}
-                className="h-8 px-2 text-[#A6A6A6] hover:text-red-400 rounded-md text-xs font-medium cursor-pointer"
+                className="h-8 px-2 text-[#A6A6A6] hover:text-red-400 rounded-md text-xs font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
+                aria-label="Cancel queued extraction"
               >
                 Cancel
               </button>
             </div>
+          ) : isAnotherJobRunning && document.status === 'Not extracted' ? (
+            <button
+              onClick={() => onRunDocumentExtraction(document.id, taskMode, selectedDpi)}
+              className="h-8 px-3 bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000] font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
+              type="button"
+              aria-label="Add to Queue"
+            >
+              <ListPlus className="w-4 h-4 text-[#000000]" aria-hidden="true" />
+              <span>Add to Queue</span>
+            </button>
           ) : (
             <div className="flex items-center gap-2">
               <button
                 onClick={() => onRunDocumentExtraction(document.id, taskMode, selectedDpi)}
-                className={`h-8 px-3 rounded-md text-[13px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                className={`h-8 px-3 rounded-md text-[13px] font-semibold flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors ${
                   hasExtractedContent
                     ? 'text-[#F3F3F3] bg-white/[0.04] hover:bg-white/[0.08] border border-white/8'
-                    : 'bg-[#60CDFF] hover:bg-[#4CC2FF] text-[#000000]'
+                    : 'bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000]'
                 }`}
                 type="button"
+                aria-label={hasExtractedContent ? 'Re-extract' : 'Extract Document'}
               >
                 <ScanText className="w-4 h-4" aria-hidden="true" />
                 <span>{hasExtractedContent ? 'Re-extract' : 'Extract Document'}</span>
@@ -205,7 +270,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => onExportMarkdown(document)}
-                  className="h-8 px-3 bg-[#60CDFF] hover:bg-[#4CC2FF] text-[#000000] font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer"
+                  className="h-8 px-3 bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000] font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
                 >
                   <Download className="w-4 h-4" aria-hidden="true" />
                   <span>Export .md</span>
@@ -227,12 +292,18 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
             return (
               <button
                 key={tab}
+                ref={(el) => {
+                  tabRefs.current[tab] = el;
+                }}
                 id={`preview-tab-${tab}`}
                 type="button"
                 role="tab"
                 aria-selected={isSelected}
+                tabIndex={isSelected ? 0 : -1}
+                aria-controls={isTabPanelMounted ? `preview-tabpanel-${tab}` : undefined}
                 onClick={() => setActivePreviewTab(tab)}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+                onKeyDown={(e) => handleTabKeyDown(e, tab)}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] ${
                   isSelected ? 'bg-white/[0.08] text-[#F3F3F3]' : 'text-[#A6A6A6] hover:text-[#F3F3F3]'
                 }`}
               >
@@ -249,7 +320,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
         {document?.status === 'Truncated' && (
           <span className="text-2xs font-medium text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-sm flex items-center gap-1 shrink-0">
             <AlertTriangle className="w-3.5 h-3.5" aria-hidden="true" />
-            Partial / Truncated
+            {nonTruncationPartial ? 'Partial extraction' : 'Truncated (token limit)'}
           </span>
         )}
       </div>
@@ -270,7 +341,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
               <button
                 onClick={onStartEngine}
                 disabled={isTransitioning}
-                className="h-8.5 bg-[#60CDFF] hover:bg-[#4CC2FF] text-[#000000] font-semibold px-4 rounded-md flex items-center gap-1.5 text-[13px] cursor-pointer"
+                className="h-8.5 bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000] font-semibold px-4 rounded-md flex items-center gap-1.5 text-[13px] cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
                 type="button"
               >
                 {isTransitioning ? (
@@ -287,7 +358,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
               </button>
               <button
                 onClick={onOpenSettings}
-                className="h-8.5 border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-[#F3F3F3] font-medium px-3.5 rounded-md text-[13px] cursor-pointer"
+                className="h-8.5 border border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-[#F3F3F3] font-medium px-3.5 rounded-md text-[13px] cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
                 type="button"
               >
                 Open Settings
@@ -318,7 +389,8 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
             <button
               type="button"
               onClick={() => onRunDocumentExtraction(document.id, taskMode, selectedDpi)}
-              className="mt-1 h-8 px-3.5 bg-[#60CDFF] hover:bg-[#4CC2FF] text-[#000000] font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer"
+              className="mt-1 h-8 px-3.5 bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000] font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
+              aria-label="Retry extraction"
             >
               <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
               <span>Retry extraction</span>
@@ -354,7 +426,9 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
             <span className="font-medium">
               --- Page {currentPage} of {document.pages} ---
             </span>
-            <span className="text-[#60CDFF] text-2xs font-sans font-medium">{document.status}</span>
+            <span className="text-[#60CDFF] text-2xs font-sans font-medium" aria-live="polite">
+              {nonTruncationPartial ? 'Partial' : document.status}
+            </span>
           </div>
           <div className="flex-1 flex flex-col overflow-hidden min-h-0">
             {currentPageData?.status === 'FAILED' || currentPageData?.error ? (
@@ -382,14 +456,21 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
                       <MarkdownRenderer content={currentTextContent} taskMode={taskMode} />
                     </div>
                   ) : (
-                    <textarea
-                      id="ocr-editor"
-                      spellCheck={false}
-                      readOnly
-                      aria-label="OCR extracted text (Raw Markdown)"
-                      value={currentTextContent}
-                      className="w-full flex-1 resize-none p-3.5 rounded-md border border-white/8 bg-[#202020] text-[#F3F3F3] text-[13px] font-mono outline-none focus:border-[#60CDFF]"
-                    />
+                    <div
+                      id="preview-tabpanel-raw"
+                      role="tabpanel"
+                      aria-labelledby="preview-tab-raw"
+                      className="flex-1 flex flex-col overflow-hidden min-h-0"
+                    >
+                      <textarea
+                        id="ocr-editor"
+                        spellCheck={false}
+                        readOnly
+                        aria-label="OCR extracted text (Raw Markdown)"
+                        value={currentTextContent}
+                        className="w-full flex-1 resize-none p-3.5 rounded-md border border-white/8 bg-[#202020] text-[#F3F3F3] text-[13px] font-mono outline-none focus:border-[#60CDFF]"
+                      />
+                    </div>
                   ))}
               </div>
             ) : (
@@ -421,14 +502,21 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
                     )}
                   </div>
                 ) : (
-                  <textarea
-                    id="ocr-editor"
-                    spellCheck={false}
-                    readOnly
-                    aria-label="OCR extracted text (Raw Markdown)"
-                    value={currentTextContent}
-                    className="w-full flex-1 resize-none p-3.5 rounded-md border border-white/8 bg-[#202020] text-[#F3F3F3] text-[13px] font-mono outline-none focus:border-[#60CDFF]"
-                  />
+                  <div
+                    id="preview-tabpanel-raw"
+                    role="tabpanel"
+                    aria-labelledby="preview-tab-raw"
+                    className="flex-1 flex flex-col overflow-hidden min-h-0"
+                  >
+                    <textarea
+                      id="ocr-editor"
+                      spellCheck={false}
+                      readOnly
+                      aria-label="OCR extracted text (Raw Markdown)"
+                      value={currentTextContent}
+                      className="w-full flex-1 resize-none p-3.5 rounded-md border border-white/8 bg-[#202020] text-[#F3F3F3] text-[13px] font-mono outline-none focus:border-[#60CDFF]"
+                    />
+                  </div>
                 )}
               </>
             )}
@@ -440,12 +528,13 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
         <button
           disabled={!canCopyCurrentPage}
           onClick={handleCopy}
-          className={`h-8 px-3 rounded-md border text-xs font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
+          className={`h-8 px-3 rounded-md border text-xs font-medium flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors ${
             copied
               ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
               : 'border-white/10 bg-white/[0.04] hover:bg-white/[0.08] text-[#F3F3F3] disabled:opacity-40 disabled:cursor-not-allowed'
           }`}
           type="button"
+          aria-label={copied ? 'Copied to clipboard' : 'Copy'}
         >
           {copied ? (
             <>

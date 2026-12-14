@@ -11,6 +11,20 @@ export interface QueueItemRowProps {
   onCancelWait?: (id: string) => void;
 }
 
+export function isNonTruncationPartial(doc: DocumentItem): boolean {
+  if (doc.status !== 'Truncated') return false;
+  const pages = Object.values(doc.pagesData || {});
+  if (pages.some((p) => Boolean(p.isTruncated))) return false;
+  const hasNonTruncPageIssue = pages.some(
+    (p) => !p.isTruncated && (Boolean(p.error) || p.status === 'PARTIAL' || p.status === 'FAILED')
+  );
+  if (hasNonTruncPageIssue) return true;
+  if (doc.statusNote && /truncat|token limit|ceiling reached/i.test(doc.statusNote)) {
+    return false;
+  }
+  return Boolean(doc.statusNote);
+}
+
 export const QueueItemRow: React.FC<QueueItemRowProps> = ({
   doc,
   isSelected,
@@ -36,8 +50,9 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
     statusBadgeClass = 'bg-red-500/15 text-red-400 border border-red-500/25';
     statusLabel = 'Failed';
   } else if (doc.status === 'Truncated') {
+    const isPartialOnly = isNonTruncationPartial(doc);
     statusBadgeClass = 'bg-amber-500/15 text-amber-400 border border-amber-500/25';
-    statusLabel = `Partial · ${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'}`;
+    statusLabel = `${isPartialOnly ? 'Partial' : 'Truncated'} · ${doc.pages} ${doc.pages === 1 ? 'page' : 'pages'}`;
   }
 
   const progressPercent =
@@ -56,7 +71,7 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
           onSelectDoc(doc.id);
         }
       }}
-      className={`relative p-3 rounded-md cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] transition-colors duration-150 ${
+      className={`relative p-3 rounded-md cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:ring-offset-1 focus-visible:ring-offset-[#202020] transition-colors duration-150 ${
         isSelected
           ? 'bg-white/[0.08] text-[#F3F3F3]'
           : 'text-[#A6A6A6] hover:bg-white/[0.04] hover:text-[#F3F3F3]'
@@ -66,6 +81,7 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
         <span
           className="w-[3px] h-4 rounded-full bg-[#60CDFF] absolute left-1 top-3"
           aria-hidden="true"
+          data-testid="active-indicator"
         />
       )}
 
@@ -95,7 +111,8 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
               e.stopPropagation();
               onCancelWait(doc.id);
             }}
-            className="text-[#A6A6A6] hover:text-red-400 hover:bg-red-500/10 text-[11px] px-1.5 py-0.5 rounded-md cursor-pointer"
+            className="text-[#A6A6A6] hover:text-red-400 hover:bg-red-500/10 text-[11px] px-1.5 py-0.5 rounded-md min-h-[24px] min-w-[24px] inline-flex items-center justify-center transition-all duration-150 ease-out cursor-pointer focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none"
+            title="Cancel queued extraction"
             aria-label={`Cancel queued extraction for ${doc.name}`}
           >
             Cancel wait
@@ -109,7 +126,8 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
                 e.stopPropagation();
                 onRemoveDoc(doc.id);
               }}
-              className="text-[#A6A6A6] hover:text-red-400 hover:bg-red-500/10 text-[11px] px-1.5 py-0.5 rounded-md cursor-pointer"
+              className="text-[#A6A6A6] hover:text-red-400 hover:bg-red-500/10 text-[11px] px-1.5 py-0.5 rounded-md min-h-[24px] min-w-[24px] inline-flex items-center justify-center transition-all duration-150 ease-out cursor-pointer focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none"
+              title="Remove file"
               aria-label={`Remove ${doc.name}`}
             >
               Remove
@@ -121,9 +139,11 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
       {doc.status === 'Processing' && (
         <div className="w-full h-1 bg-white/10 rounded-full overflow-hidden mt-2 relative">
           <div
-            className="h-full bg-[#60CDFF] transition-all duration-300"
+            className="h-full bg-[#60CDFF] transition-all duration-300 relative overflow-hidden"
             style={{ width: `${progressPercent}%` }}
-          />
+          >
+            <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent animate-shimmer" />
+          </div>
         </div>
       )}
 
@@ -137,7 +157,7 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
                 e.stopPropagation();
                 onOpenSettings();
               }}
-              className="px-2 py-0.5 rounded-md border border-amber-500/30 bg-white/5 hover:bg-white/10 text-[11.5px] font-medium text-amber-300 cursor-pointer"
+              className="px-2 py-0.5 rounded-md border border-amber-500/30 bg-white/5 hover:bg-white/10 text-[11.5px] font-medium text-amber-300 min-h-[24px] min-w-[24px] inline-flex items-center justify-center transition-all duration-150 ease-out cursor-pointer focus-visible:ring-2 focus-visible:ring-amber-400 focus-visible:outline-none"
             >
               Open settings
             </button>
@@ -156,9 +176,21 @@ export const QueueItemRow: React.FC<QueueItemRowProps> = ({
                   e.stopPropagation();
                   onRetryDoc(doc.id);
                 }}
-                className="px-2 py-0.5 rounded-md border border-red-500/30 bg-white/5 hover:bg-white/10 text-[11.5px] font-medium text-red-300 cursor-pointer"
+                className="px-2 py-0.5 rounded-md border border-red-500/30 bg-white/5 hover:bg-white/10 text-[11.5px] font-medium text-red-300 min-h-[24px] min-w-[24px] inline-flex items-center justify-center transition-all duration-150 ease-out cursor-pointer focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none"
               >
                 Retry
+              </button>
+            )}
+            {onRemoveDoc && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRemoveDoc(doc.id);
+                }}
+                className="px-2 py-0.5 rounded-md border border-red-500/30 bg-white/5 hover:bg-white/10 text-[11.5px] font-medium text-red-300 min-h-[24px] min-w-[24px] inline-flex items-center justify-center transition-all duration-150 ease-out cursor-pointer focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none"
+              >
+                Remove
               </button>
             )}
           </div>

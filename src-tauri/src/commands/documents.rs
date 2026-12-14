@@ -170,6 +170,21 @@ pub async fn clear_finished_documents(
     Ok(cleared)
 }
 
+pub(crate) fn guard_no_active_layout_download(
+    downloads: &std::sync::Mutex<crate::commands::downloads::DownloadCoordinator>,
+) -> Result<(), String> {
+    let dl = downloads
+        .lock()
+        .map_err(|_| "Downloads lock poisoned".to_string())?;
+    if dl.is_active(crate::runtime::downloader::DownloadTarget::LayoutModel) {
+        return Err(
+            "Cannot start extraction while the layout model is being verified or downloaded."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn enqueue_extraction(
     doc_id: String,
@@ -181,6 +196,7 @@ pub async fn enqueue_extraction(
     if !matches!(dpi, 100 | 150 | 200) {
         return Err(format!("Invalid DPI {dpi}; supported values are 100, 150, 200"));
     }
+    guard_no_active_layout_download(&state.downloads)?;
     if let Err(err) = state
         .registry
         .enqueue_with_options(&doc_id, prompt_mode, dpi)
@@ -451,5 +467,43 @@ mod tests {
         );
         assert_eq!(parse_port_from_endpoint("http://127.0.0.1:0/v1"), None);
         assert_eq!(parse_port_from_endpoint("invalid"), None);
+    }
+
+    #[test]
+    fn active_layout_download_blocks_enqueue_extraction_guard() {
+        use crate::commands::downloads::DownloadCoordinator;
+        use crate::runtime::downloader::DownloadTarget;
+        use std::sync::Mutex;
+
+        let downloads = Mutex::new(DownloadCoordinator::default());
+        let shutdown = CancellationToken::new();
+
+        assert!(guard_no_active_layout_download(&downloads).is_ok());
+
+        downloads
+            .lock()
+            .unwrap()
+            .try_start(DownloadTarget::Runtime, &shutdown)
+            .unwrap();
+        assert!(guard_no_active_layout_download(&downloads).is_ok());
+        downloads.lock().unwrap().finish(DownloadTarget::Runtime);
+
+        downloads
+            .lock()
+            .unwrap()
+            .try_start(DownloadTarget::VlmModel, &shutdown)
+            .unwrap();
+        assert!(guard_no_active_layout_download(&downloads).is_ok());
+        downloads.lock().unwrap().finish(DownloadTarget::VlmModel);
+
+        downloads
+            .lock()
+            .unwrap()
+            .try_start(DownloadTarget::LayoutModel, &shutdown)
+            .unwrap();
+        assert!(guard_no_active_layout_download(&downloads).is_err());
+
+        downloads.lock().unwrap().finish(DownloadTarget::LayoutModel);
+        assert!(guard_no_active_layout_download(&downloads).is_ok());
     }
 }

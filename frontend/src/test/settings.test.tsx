@@ -1,6 +1,6 @@
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
-import { SettingsView } from '../components/settings/SettingsView';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { SettingsView, type SettingsViewProps } from '../components/settings/SettingsView';
 import type { AppSettings } from '../types';
 
 const baseSettings: AppSettings = {
@@ -15,52 +15,307 @@ const baseSettings: AppSettings = {
   max_retries: 2,
 };
 
+function renderSettings(overrides: Partial<SettingsViewProps> = {}) {
+  const props: SettingsViewProps = {
+    settings: baseSettings,
+    hardwareHint: {
+      gpu_name: 'NVIDIA GeForce RTX 4070',
+      vram_mb: 12288,
+      driver_version: '560.94',
+      cuda_supported: true,
+      recommended_backend: 'cuda',
+    },
+    downloadSnapshot: {
+      runtime_installed: { cuda: false, vulkan: false, cpu: false },
+      active_backend: 'cuda',
+      vlm_installed: false,
+      layout_installed: false,
+      layout_corrupt: null,
+      active_downloads: {},
+    },
+    progressByTarget: {},
+    onSave: vi.fn().mockResolvedValue(true),
+    onClose: vi.fn(),
+    onDownloadRuntime: vi.fn(),
+    onDownloadVlm: vi.fn(),
+    onDownloadLayout: vi.fn(),
+    onCancelDownload: vi.fn(),
+    onOpenDataFolder: vi.fn(),
+    onOpenLogsFolder: vi.fn(),
+    ...overrides,
+  };
+
+  return { props, ...render(<SettingsView {...props} />) };
+}
+
 describe('SettingsView', () => {
-  it('exposes the 5 core settings controls and omits doctor/remote/VRAM', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('renders all 5 core controls, updates DPI via 150 DPI button, and omits legacy UI', () => {
     const onSave = vi.fn().mockResolvedValue(true);
     const onDownloadRuntime = vi.fn();
+    renderSettings({ onSave, onDownloadRuntime });
 
-    render(
-      <SettingsView
-        settings={baseSettings}
-        hardwareHint={{
-          gpu_name: 'NVIDIA GeForce RTX 4070',
-          vram_mb: 12288,
-          driver_version: '560.94',
-          cuda_supported: true,
-          recommended_backend: 'cuda',
-        }}
-        downloadSnapshot={{
-          runtime_installed: { cuda: false, vulkan: false, cpu: false },
-          active_backend: 'cuda',
-          vlm_installed: false,
-          layout_installed: false,
-          layout_corrupt: null,
-          active_downloads: {},
-        }}
-        progressByTarget={{}}
-        onSave={onSave}
-        onClose={vi.fn()}
-        onDownloadRuntime={onDownloadRuntime}
-        onDownloadVlm={vi.fn()}
-        onDownloadLayout={vi.fn()}
-        onCancelDownload={vi.fn()}
-        onOpenDataFolder={vi.fn()}
-        onOpenLogsFolder={vi.fn()}
-      />
+    // Control 1: Compute Backend
+    const backendGroup = screen.getByRole('radiogroup', { name: 'Compute Backend' });
+    expect(within(backendGroup).getByRole('radio', { name: /CUDA/i })).toHaveAttribute(
+      'aria-checked',
+      'true'
+    );
+    expect(within(backendGroup).getByRole('radio', { name: /Vulkan/i })).toHaveAttribute(
+      'aria-checked',
+      'false'
+    );
+    expect(within(backendGroup).getByRole('radio', { name: /CPU/i })).toHaveAttribute(
+      'aria-checked',
+      'false'
     );
 
-    expect(screen.getByText(/RTX 4070/)).toBeInTheDocument();
+    // Control 2: Managed Runtime & Model Weights
+    expect(
+      screen.getByRole('heading', { name: 'Managed llama-server Runtime (b11361)' })
+    ).toBeInTheDocument();
+    expect(screen.getByText('PaddleOCR-VL-1.6-GGUF')).toBeInTheDocument();
+    expect(screen.getByText('PP-DocLayoutV3 ONNX')).toBeInTheDocument();
+
+    // Control 3: Rasterization DPI presets
+    const dpiGroup = screen.getByRole('group', { name: 'Document Render Resolution' });
+    expect(within(dpiGroup).getByRole('button', { name: '100 DPI' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
+    expect(within(dpiGroup).getByRole('button', { name: '150 DPI' })).toHaveAttribute(
+      'aria-pressed',
+      'false'
+    );
+    expect(within(dpiGroup).getByRole('button', { name: '200 DPI' })).toHaveAttribute(
+      'aria-pressed',
+      'false'
+    );
+
+    // Control 4: Default Prompt Mode
+    const promptGroup = screen.getByRole('radiogroup', { name: 'Default Prompt Mode' });
+    expect(within(promptGroup).getByRole('radio', { name: /Full Document/i })).toHaveAttribute(
+      'aria-checked',
+      'true'
+    );
+    expect(within(promptGroup).getByRole('radio', { name: /Single Table Crop/i })).toBeInTheDocument();
+    expect(within(promptGroup).getByRole('radio', { name: /Math & Formulas/i })).toBeInTheDocument();
+
+    // Control 5: Two-Stage Layout Toggle
+    expect(
+      screen.getByRole('switch', { name: /Two-Stage Layout Detection/i })
+    ).toHaveAttribute('aria-checked', 'true');
+
+    // Legacy controls and excluded options must be absent
+    expect(screen.queryByRole('tablist')).toBeNull();
+    expect(screen.queryByText(/ollama/i)).toBeNull();
+    expect(screen.queryByText(/vllm/i)).toBeNull();
+    expect(screen.queryByText(/72 DPI/i)).toBeNull();
+    expect(screen.queryByText(/max_tokens|max tokens/i)).toBeNull();
     expect(screen.queryByText(/doctor/i)).toBeNull();
-    expect(screen.queryByText(/remote/i)).toBeNull();
+    expect(screen.queryByText(/remote|custom executable/i)).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /Download Runtime/i }));
     expect(onDownloadRuntime).toHaveBeenCalledWith('cuda');
 
-    fireEvent.change(screen.getByLabelText('Rasterization DPI'), {
-      target: { value: '150' },
-    });
+    fireEvent.click(within(dpiGroup).getByRole('button', { name: '150 DPI' }));
+    expect(within(dpiGroup).getByRole('button', { name: '150 DPI' })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    );
+
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ dpi: 150 }));
+  });
+
+  it('renders GPU VRAM in Hardware Banner and triggers onRedetectHardware', () => {
+    const onRedetectHardware = vi.fn();
+    const { rerender, props } = renderSettings({ onRedetectHardware });
+
+    expect(
+      screen.getByText(/NVIDIA GeForce RTX 4070 \(12\.0 GB VRAM, Driver 560\.94\)/)
+    ).toBeInTheDocument();
+    expect(screen.getByText('Recommended: CUDA')).toBeInTheDocument();
+
+    const redetectBtn = screen.getByRole('button', { name: /Re-detect/i });
+    fireEvent.click(redetectBtn);
+    expect(onRedetectHardware).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SettingsView
+        {...props}
+        isDetectingHardware={true}
+        hardwareHint={{
+          gpu_name: null,
+          vram_mb: null,
+          driver_version: null,
+          cuda_supported: false,
+          recommended_backend: 'cpu',
+        }}
+      />
+    );
+    expect(screen.getByText(/No NVIDIA GPU detected, Recommended: CPU/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Re-detect/i })).toBeDisabled();
+  });
+
+  it('disables Save Settings until mutated, shows Saving/Saved feedback, and renders dismissible saveError', async () => {
+    let resolveSave!: (ok: boolean) => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+    const onClearSaveError = vi.fn();
+
+    renderSettings({
+      onSave,
+      saveError: 'Permission denied writing settings.json',
+      onClearSaveError,
+    });
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Permission denied writing settings.json');
+    fireEvent.click(within(alert).getByRole('button', { name: 'Dismiss' }));
+    expect(onClearSaveError).toHaveBeenCalledTimes(1);
+
+    const saveBtn = screen.getByRole('button', { name: 'Save Settings' });
+    expect(saveBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: '150 DPI' }));
+    expect(saveBtn).toBeEnabled();
+
+    fireEvent.click(saveBtn);
+    expect(screen.getByRole('button', { name: /Saving\.\.\./i })).toBeDisabled();
+
+    resolveSave(true);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Saved!/i })).toBeInTheDocument();
+    });
+    expect(screen.getByRole('status')).toHaveTextContent('Saved');
+  });
+
+  it('offers Verify / Repair and Reinstall alertdialog with focus trap, Escape focus restore, and forced confirm', () => {
+    const onDownloadRuntime = vi.fn();
+    renderSettings({
+      downloadSnapshot: {
+        runtime_installed: { cuda: true, vulkan: false, cpu: false },
+        active_backend: 'cuda',
+        vlm_installed: false,
+        layout_installed: false,
+        layout_corrupt: null,
+        active_downloads: {},
+      },
+      onDownloadRuntime,
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Verify \/ Repair/i }));
+    expect(onDownloadRuntime).toHaveBeenCalledWith('cuda');
+    expect(onDownloadRuntime).toHaveBeenCalledTimes(1);
+
+    const reinstallBtn = screen.getByRole('button', { name: /^Reinstall$/i });
+    reinstallBtn.focus();
+    expect(reinstallBtn).toHaveFocus();
+
+    fireEvent.click(reinstallBtn);
+
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    const cancelBtn = within(dialog).getByRole('button', { name: 'Cancel' });
+    const confirmBtn = within(dialog).getByRole('button', { name: 'Reinstall Runtime' });
+    expect(cancelBtn).toHaveFocus();
+
+    // Focus trap wraps Shift+Tab from Cancel to Reinstall Runtime and Tab back
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(confirmBtn).toHaveFocus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(cancelBtn).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(reinstallBtn).toHaveFocus();
+
+    fireEvent.click(reinstallBtn);
+    const reopenedDialog = screen.getByRole('alertdialog');
+    fireEvent.click(within(reopenedDialog).getByRole('button', { name: 'Reinstall Runtime' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(onDownloadRuntime).toHaveBeenLastCalledWith('cuda', true);
+  });
+
+  it('renders shimmer progressbar with byte counts, SHA-256 verification stage, Cancel button, and errorByTarget alerts', () => {
+    const onCancelDownload = vi.fn();
+    renderSettings({
+      progressByTarget: {
+        vlm_model: {
+          target: 'vlm_model',
+          stage: 'Downloading PaddleOCR-VL',
+          current_file: 'PaddleOCR-VL-1.6-Q4_K_M.gguf',
+          bytes_downloaded: 524288,
+          total_bytes: 1048576,
+          percent: 50,
+          done: false,
+          error: null,
+        },
+        runtime: {
+          target: 'runtime',
+          stage: 'Verifying llama-server-b11361-cuda.zip (SHA-256)...',
+          current_file: 'llama-server-b11361-cuda.zip',
+          bytes_downloaded: 0,
+          total_bytes: 0,
+          percent: 100,
+          done: false,
+          error: null,
+        },
+      },
+      errorByTarget: {
+        layout_model: 'SHA-256 verification failed for PP-DocLayoutV3.onnx',
+      },
+      onCancelDownload,
+    });
+
+    const vlmProgress = screen.getByRole('progressbar', {
+      name: 'PaddleOCR-VL model download progress',
+    });
+    expect(vlmProgress).toHaveAttribute('aria-valuenow', '50');
+    expect(vlmProgress.querySelector('.animate-shimmer')).not.toBeNull();
+    expect(screen.getByText('512.00 KB / 1.00 MB (50%)')).toBeInTheDocument();
+
+    const runtimeProgress = screen.getByRole('progressbar', {
+      name: 'llama-server runtime download progress',
+    });
+    expect(runtimeProgress).toHaveAttribute('aria-valuenow', '100');
+    expect(
+      screen.getByText('Verifying llama-server-b11361-cuda.zip (SHA-256)...')
+    ).toBeInTheDocument();
+
+    const cancelButtons = screen.getAllByRole('button', { name: 'Cancel Download' });
+    fireEvent.click(cancelButtons[0]);
+    expect(onCancelDownload).toHaveBeenCalledWith('runtime');
+    fireEvent.click(cancelButtons[1]);
+    expect(onCancelDownload).toHaveBeenCalledWith('vlm_model');
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'SHA-256 verification failed for PP-DocLayoutV3.onnx'
+    );
+  });
+
+  it('toggles Two-Stage Layout Detection switch and updates aria-checked', () => {
+    const onSave = vi.fn().mockResolvedValue(true);
+    renderSettings({ onSave });
+
+    const layoutSwitch = screen.getByRole('switch', {
+      name: /Two-Stage Layout Detection/i,
+    });
+    expect(layoutSwitch).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.click(layoutSwitch);
+    expect(layoutSwitch).toHaveAttribute('aria-checked', 'false');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ two_stage_layout: false }));
   });
 });

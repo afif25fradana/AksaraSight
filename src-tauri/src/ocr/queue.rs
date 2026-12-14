@@ -336,7 +336,11 @@ impl DocumentRegistry {
                     .clone()
                     .or_else(|| result.layout_fallback_reason.clone())
                     .or_else(|| {
-                        Some("Some pages were truncated or partially extracted".to_string())
+                        if result.pages.iter().any(|p| p.truncated) {
+                            Some("Some pages were truncated at the token limit".to_string())
+                        } else {
+                            Some("Some pages failed or were partially extracted".to_string())
+                        }
                     }),
             ),
             JobStatus::Cancelled => {
@@ -414,6 +418,15 @@ impl DocumentRegistry {
             )
         });
         before - inner.docs.len()
+    }
+
+    pub fn has_active_job(&self) -> bool {
+        let inner = self.inner.lock().expect("queue lock");
+        !inner.pending.is_empty()
+            || inner
+                .docs
+                .iter()
+                .any(|d| matches!(d.status, QueueDocStatus::Waiting | QueueDocStatus::Processing))
     }
 }
 
@@ -530,5 +543,102 @@ mod tests {
             Some((PathBuf::from(r"C:\docs\a.pdf"), 4))
         );
         assert_eq!(reg.get_preview_target("missing"), None);
+    }
+
+    #[test]
+    fn has_active_job_tracks_waiting_and_processing_documents() {
+        let reg = DocumentRegistry::new();
+        assert!(!reg.has_active_job());
+
+        reg.insert(StoredDocument {
+            id: "doc-1".into(),
+            name: "a.pdf".into(),
+            path: PathBuf::from(r"C:\docs\a.pdf"),
+            page_count: 1,
+            size_label: "1.0 MB".into(),
+            status: QueueDocStatus::NotExtracted,
+            status_note: None,
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: HashMap::new(),
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        });
+        assert!(!reg.has_active_job());
+
+        assert!(reg.enqueue("doc-1"));
+        assert!(reg.has_active_job());
+
+        let _ = reg.pop_next_pending().unwrap();
+        assert!(reg.has_active_job());
+
+        let _ = reg.fail_document("doc-1", "boom".into());
+        assert!(!reg.has_active_job());
+    }
+
+    #[test]
+    fn finish_document_partial_note_distinguishes_truncated_vs_failed_pages() {
+        let reg = DocumentRegistry::new();
+        let make_doc = |id: &str| StoredDocument {
+            id: id.into(),
+            name: "a.pdf".into(),
+            path: PathBuf::from(r"C:\docs\a.pdf"),
+            page_count: 2,
+            size_label: "1.0 MB".into(),
+            status: QueueDocStatus::Processing,
+            status_note: None,
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: HashMap::new(),
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        };
+
+        reg.insert(make_doc("doc-trunc"));
+        let mut trunc_res = OcrResult::new(r"C:\docs\a.pdf".into());
+        trunc_res.status = JobStatus::Partial;
+        trunc_res.pages.push(PageResult {
+            page_num: 1,
+            markdown: "hello".into(),
+            latency: 0.1,
+            status: JobStatus::Partial,
+            error: None,
+            truncated: true,
+            tokens: Some(100),
+        });
+        let (st1, note1) = reg.finish_document("doc-trunc", trunc_res).unwrap();
+        assert_eq!(st1, QueueDocStatus::Truncated);
+        assert_eq!(
+            note1.as_deref(),
+            Some("Some pages were truncated at the token limit")
+        );
+
+        reg.insert(make_doc("doc-fail"));
+        let mut fail_res = OcrResult::new(r"C:\docs\a.pdf".into());
+        fail_res.status = JobStatus::Partial;
+        fail_res.pages.push(PageResult {
+            page_num: 1,
+            markdown: "ok".into(),
+            latency: 0.1,
+            status: JobStatus::Success,
+            error: None,
+            truncated: false,
+            tokens: Some(10),
+        });
+        fail_res.pages.push(PageResult {
+            page_num: 2,
+            markdown: String::new(),
+            latency: 0.1,
+            status: JobStatus::Failed,
+            error: Some("region err".into()),
+            truncated: false,
+            tokens: None,
+        });
+        let (st2, note2) = reg.finish_document("doc-fail", fail_res).unwrap();
+        assert_eq!(st2, QueueDocStatus::Truncated);
+        assert_eq!(
+            note2.as_deref(),
+            Some("Some pages failed or were partially extracted")
+        );
     }
 }

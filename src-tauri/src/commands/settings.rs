@@ -6,16 +6,32 @@ use crate::constants::{app_data_dir, logs_dir, settings_file_path};
 use crate::hardware::HardwareHint;
 use crate::settings::{AppSettings, BackendKind};
 
-async fn resolve_hardware_hint(state: &AppState) -> Result<HardwareHint, String> {
-    state
-        .cached_hardware_hint
-        .get_or_try_init(|| async {
-            tokio::task::spawn_blocking(crate::hardware::detect_hardware_default)
-                .await
-                .map_err(|e| format!("Hardware detection task failed: {e}"))
-        })
+pub(crate) async fn resolve_hardware_hint_with<F>(
+    cache: &tokio::sync::Mutex<Option<HardwareHint>>,
+    force: bool,
+    detector: F,
+) -> Result<HardwareHint, String>
+where
+    F: FnOnce() -> HardwareHint + Send + 'static,
+{
+    let mut guard = cache.lock().await;
+    if !force && let Some(cached) = guard.as_ref() {
+        return Ok(cached.clone());
+    }
+    let detected = tokio::task::spawn_blocking(detector)
         .await
-        .cloned()
+        .map_err(|e| format!("Hardware detection task failed: {e}"))?;
+    *guard = Some(detected.clone());
+    Ok(detected)
+}
+
+async fn resolve_hardware_hint(state: &AppState, force: bool) -> Result<HardwareHint, String> {
+    resolve_hardware_hint_with(
+        &state.cached_hardware_hint,
+        force,
+        crate::hardware::detect_hardware_default,
+    )
+    .await
 }
 
 pub(crate) fn apply_first_run_backend(
@@ -50,7 +66,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, Str
         .map_err(|_| "Settings lock poisoned".to_string())?;
 
     if needs_first_run {
-        let recommended = resolve_hardware_hint(&state)
+        let recommended = resolve_hardware_hint(&state, false)
             .await
             .map(|h| h.recommended_backend)
             .unwrap_or(BackendKind::Cpu);
@@ -116,8 +132,11 @@ pub async fn save_settings(
 }
 
 #[tauri::command]
-pub async fn detect_hardware_default(state: State<'_, AppState>) -> Result<HardwareHint, String> {
-    resolve_hardware_hint(&state).await
+pub async fn detect_hardware_default(
+    force: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<HardwareHint, String> {
+    resolve_hardware_hint(&state, force.unwrap_or(false)).await
 }
 
 #[tauri::command]
@@ -165,5 +184,63 @@ mod tests {
             BackendKind::Cuda
         ));
         assert_eq!(user_saved.backend, BackendKind::Cpu);
+    }
+
+    #[tokio::test]
+    async fn resolve_hardware_hint_force_true_refreshes_cached_hint() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = tokio::sync::Mutex::new(None);
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = Arc::clone(&calls);
+        let h1 = resolve_hardware_hint_with(&cache, false, move || {
+            c1.fetch_add(1, Ordering::SeqCst);
+            HardwareHint {
+                gpu_name: None,
+                vram_mb: None,
+                driver_version: None,
+                cuda_supported: false,
+                recommended_backend: BackendKind::Cpu,
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(h1.recommended_backend, BackendKind::Cpu);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let c2 = Arc::clone(&calls);
+        let h2 = resolve_hardware_hint_with(&cache, false, move || {
+            c2.fetch_add(1, Ordering::SeqCst);
+            HardwareHint {
+                gpu_name: Some("RTX".into()),
+                vram_mb: Some(8192),
+                driver_version: Some("560.00".into()),
+                cuda_supported: true,
+                recommended_backend: BackendKind::Cuda,
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(h2.recommended_backend, BackendKind::Cpu);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let c3 = Arc::clone(&calls);
+        let h3 = resolve_hardware_hint_with(&cache, true, move || {
+            c3.fetch_add(1, Ordering::SeqCst);
+            HardwareHint {
+                gpu_name: Some("RTX".into()),
+                vram_mb: Some(8192),
+                driver_version: Some("560.00".into()),
+                cuda_supported: true,
+                recommended_backend: BackendKind::Cuda,
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(h3.recommended_backend, BackendKind::Cuda);
+        assert_eq!(h3.vram_mb, Some(8192));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

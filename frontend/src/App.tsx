@@ -23,10 +23,21 @@ function AppContent() {
   const [isQueueOpen, setIsQueueOpen] = useState<boolean>(true);
   const { toast } = useToastContext();
 
-  const { settings, hardwareHint, handleSaveSettings, handleDpiChange } = useSettings();
+  const {
+    settings,
+    hardwareHint,
+    saveError,
+    clearSaveError,
+    isDetectingHardware,
+    handleSaveSettings,
+    handleDpiChange,
+    handleRedetectHardware,
+  } = useSettings();
   const {
     snapshot: downloadSnapshot,
     progressByTarget,
+    errorByTarget,
+    startingByTarget,
     refreshStatus: refreshDownloads,
     startRuntimeDownload,
     startVlmDownload,
@@ -100,7 +111,7 @@ function AppContent() {
           e.preventDefault();
           document.getElementById('main-content')?.focus();
         }}
-        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-40 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#60CDFF] focus:text-[#000000] focus:font-semibold focus:text-[13px]"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-40 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#60CDFF] focus:text-[#000000] focus:font-semibold focus:text-[13px] focus:shadow-xs focus:outline-none focus:ring-2 focus:ring-[#F3F3F3]"
       >
         Skip to main content
       </a>
@@ -139,6 +150,12 @@ function AppContent() {
                 hardwareHint={hardwareHint}
                 downloadSnapshot={downloadSnapshot}
                 progressByTarget={progressByTarget}
+                errorByTarget={errorByTarget}
+                startingByTarget={startingByTarget}
+                saveError={saveError}
+                onClearSaveError={clearSaveError}
+                isDetectingHardware={isDetectingHardware}
+                onRedetectHardware={handleRedetectHardware}
                 onSave={handleSaveSettings}
                 onClose={() => handleTabChange('workspace')}
                 onDownloadRuntime={startRuntimeDownload}
@@ -196,7 +213,7 @@ function AppContent() {
                     document={selectedDocument}
                     runningJobDocId={runningJobDocId}
                     isEngineOnline={isEngineOnline}
-                    isTransitioning={isTransitioning}
+                    isTransitioning={isTransitioning || serverStatus?.status === 'STARTING'}
                     selectedDpi={settings.dpi}
                     onDpiChange={handleDpiChange}
                     onStartEngine={handleToggleServer}

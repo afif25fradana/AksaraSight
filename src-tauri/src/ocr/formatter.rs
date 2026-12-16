@@ -558,19 +558,25 @@ pub fn sanitize_filename_stem(stem: &str) -> String {
     }
 }
 
-pub fn write_markdown_atomic(path: &Path, content: &str) -> Result<(), std::io::Error> {
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("md.tmp");
-    fs::write(&tmp, content.as_bytes())?;
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    fs::write(&tmp, bytes)?;
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
     Ok(())
+}
+
+pub fn write_markdown_atomic(path: &Path, content: &str) -> Result<(), std::io::Error> {
+    write_bytes_atomic(path, content.as_bytes())
 }
 
 #[cfg(test)]
@@ -673,6 +679,19 @@ mod tests {
         write_markdown_atomic(&target, "# Hello\n\nWorld").unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "# Hello\n\nWorld");
         assert!(!target.with_extension("md.tmp").exists());
+    }
+
+    #[test]
+    fn write_bytes_atomic_handles_multi_dot_stems_and_overwrites_existing() {
+        let dir = tempdir().unwrap();
+        let target = dir.path().join("report.v2.docx");
+        write_bytes_atomic(&target, b"PK\x03\x04initial").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"PK\x03\x04initial");
+        assert!(!dir.path().join("report.v2.docx.tmp").exists());
+
+        write_bytes_atomic(&target, b"PK\x03\x04updated").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"PK\x03\x04updated");
+        assert!(!dir.path().join("report.v2.docx.tmp").exists());
     }
 
     #[test]

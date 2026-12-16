@@ -73,7 +73,7 @@ describe('App Tauri IPC Integration', () => {
     dragDropHandlers.clear();
     listenerDelayMs = 0;
 
-    invokeMock.mockImplementation((cmd: string) => {
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
       switch (cmd) {
         case 'get_settings':
           return Promise.resolve({
@@ -133,14 +133,16 @@ describe('App Tauri IPC Integration', () => {
             },
           ]);
         case 'export_document':
-          return Promise.resolve('C:\\exports\\invoice.md');
+          return Promise.resolve(
+            (args as { destPath?: string } | undefined)?.destPath ?? 'C:\\exports\\invoice.md'
+          );
         default:
           return Promise.resolve(null);
       }
     });
   });
 
-  it('registers native drag-drop files, receives extraction events, and exports .md', async () => {
+  it('registers native drag-drop files, receives extraction events, and exports .md and .docx', async () => {
     render(<App />);
 
     await waitFor(() => {
@@ -198,16 +200,56 @@ describe('App Tauri IPC Integration', () => {
       expect(screen.getByText('Invoice')).toBeInTheDocument();
     });
 
-    saveDialogMock.mockResolvedValue('C:\\exports\\invoice.md');
-    fireEvent.click(screen.getByRole('button', { name: /Export \.md/i }));
+    saveDialogMock.mockResolvedValueOnce('C:\\exports\\invoice.md');
+    fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Markdown (.md)' }));
 
     await waitFor(() => {
+      expect(saveDialogMock).toHaveBeenCalledWith({
+        title: 'Export Markdown',
+        defaultPath: 'invoice.md',
+        filters: [{ name: 'Markdown Document', extensions: ['md'] }],
+      });
       expect(invokeMock).toHaveBeenCalledWith('export_document', {
         docId: 'doc-99',
         format: 'md',
         destPath: 'C:\\exports\\invoice.md',
       });
+      expect(screen.getByText('Exported Markdown to C:\\exports\\invoice.md')).toBeInTheDocument();
     });
+
+    saveDialogMock.mockResolvedValueOnce('C:\\exports\\invoice.docx');
+    fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Word Document (.docx)' }));
+
+    await waitFor(() => {
+      expect(saveDialogMock).toHaveBeenCalledWith({
+        title: 'Export Word Document',
+        defaultPath: 'invoice.docx',
+        filters: [{ name: 'Word Document', extensions: ['docx'] }],
+      });
+      expect(invokeMock).toHaveBeenCalledWith('export_document', {
+        docId: 'doc-99',
+        format: 'docx',
+        destPath: 'C:\\exports\\invoice.docx',
+      });
+      expect(
+        screen.getByText('Exported Word document to C:\\exports\\invoice.docx')
+      ).toBeInTheDocument();
+    });
+
+    const exportCountBeforeCancel = invokeMock.mock.calls.filter(
+      ([cmd]) => cmd === 'export_document'
+    ).length;
+    saveDialogMock.mockResolvedValueOnce(null);
+    fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Word Document (.docx)' }));
+    await waitFor(() => {
+      expect(saveDialogMock).toHaveBeenCalledTimes(3);
+    });
+    expect(
+      invokeMock.mock.calls.filter(([cmd]) => cmd === 'export_document')
+    ).toHaveLength(exportCountBeforeCancel);
   });
 
   it('cleans up async Tauri listeners under StrictMode without duplicating drag-drop', async () => {

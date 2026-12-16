@@ -4,7 +4,8 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::commands::AppState;
-use crate::ocr::formatter::{sanitize_filename_stem, write_markdown_atomic};
+use crate::ocr::docx_export::generate_docx_bytes;
+use crate::ocr::formatter::{sanitize_filename_stem, write_bytes_atomic, write_markdown_atomic};
 use crate::ocr::queue::DocumentRegistry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -14,18 +15,26 @@ pub enum ExportFormat {
     Docx,
 }
 
+pub fn strip_export_extension(file_name: &str, format: ExportFormat) -> &str {
+    let trimmed = file_name.trim();
+    let ext = match format {
+        ExportFormat::Md => ".md",
+        ExportFormat::Docx => ".docx",
+    };
+    match trimmed.len().checked_sub(ext.len()) {
+        Some(idx) if trimmed.get(idx..).is_some_and(|s| s.eq_ignore_ascii_case(ext)) => {
+            &trimmed[..idx]
+        }
+        _ => trimmed,
+    }
+}
+
 pub fn export_document_inner(
     registry: &DocumentRegistry,
     doc_id: &str,
     format: ExportFormat,
     dest_path: &Path,
 ) -> Result<PathBuf, String> {
-    if format == ExportFormat::Docx {
-        return Err(
-            "DOCX export is not yet supported. Please export as Markdown (.md).".to_string(),
-        );
-    }
-
     let raw_str = dest_path.to_string_lossy();
     if dest_path.as_os_str().is_empty() || raw_str.trim().is_empty() {
         return Err("Destination path cannot be empty".to_string());
@@ -38,29 +47,42 @@ pub fn export_document_inner(
         .and_then(|s| s.to_str())
         .ok_or_else(|| "Destination path must include a valid UTF-8 file name".to_string())?;
 
-    let (_name, markdown) = registry
-        .get_export_markdown(doc_id)
-        .ok_or_else(|| format!("Document '{doc_id}' not found"))?;
-    if markdown.trim().is_empty() {
-        return Err("No extracted text available to export".to_string());
-    }
-
-    let trimmed_name = raw_file_name.trim();
-    let raw_stem = match trimmed_name.len().checked_sub(3) {
-        Some(idx) if trimmed_name.get(idx..).is_some_and(|s| s.eq_ignore_ascii_case(".md")) => {
-            &trimmed_name[..idx]
-        }
-        _ => trimmed_name,
-    };
+    let raw_stem = strip_export_extension(raw_file_name, format);
     let safe_stem = sanitize_filename_stem(raw_stem);
-    let file_name = format!("{safe_stem}.md");
+    let ext = match format {
+        ExportFormat::Md => "md",
+        ExportFormat::Docx => "docx",
+    };
+    let file_name = format!("{safe_stem}.{ext}");
     let sanitized_path = match dest_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
         _ => PathBuf::from(file_name),
     };
 
-    write_markdown_atomic(&sanitized_path, &markdown)
-        .map_err(|e| format!("Failed to write Markdown file: {e}"))?;
+    match format {
+        ExportFormat::Md => {
+            let (_name, markdown) = registry
+                .get_export_markdown(doc_id)
+                .ok_or_else(|| format!("Document '{doc_id}' not found"))?;
+            if markdown.trim().is_empty() {
+                return Err("No extracted text available to export".to_string());
+            }
+            write_markdown_atomic(&sanitized_path, &markdown)
+                .map_err(|e| format!("Failed to write Markdown file: {e}"))?;
+        }
+        ExportFormat::Docx => {
+            let (_name, pages, notice) = registry
+                .get_export_pages(doc_id)
+                .ok_or_else(|| format!("Document '{doc_id}' not found"))?;
+            if pages.is_empty() {
+                return Err("No extracted text available to export".to_string());
+            }
+            let bytes = generate_docx_bytes(&pages, notice.as_deref(), None)
+                .map_err(|e| format!("Failed to generate Word document: {e}"))?;
+            write_bytes_atomic(&sanitized_path, &bytes)
+                .map_err(|e| format!("Failed to write Word document: {e}"))?;
+        }
+    }
 
     Ok(sanitized_path)
 }
@@ -140,34 +162,61 @@ mod tests {
     }
 
     #[test]
-    fn rejects_docx_export_and_missing_or_empty_docs() {
+    fn exports_docx_atomically_and_rejects_missing_or_empty_docs() {
         let dir = tempdir().unwrap();
         let registry = DocumentRegistry::new();
         seed_doc(&registry, "doc-empty", "");
-        seed_doc(&registry, "doc-ok", "content");
+        seed_doc(&registry, "doc-ok", "# Title\n\nContent");
 
-        let docx_err =
-            export_document_inner(&registry, "doc-ok", ExportFormat::Docx, &dir.path().join("a.docx"))
-                .unwrap_err();
-        assert!(docx_err.contains("DOCX export is not yet supported"));
-
-        let empty_err = export_document_inner(
+        let written = export_document_inner(
             &registry,
-            "doc-empty",
-            ExportFormat::Md,
-            &dir.path().join("empty.md"),
+            "doc-ok",
+            ExportFormat::Docx,
+            &dir.path().join("report.v2.DOCX"),
         )
-        .unwrap_err();
-        assert!(empty_err.contains("No extracted text"));
+        .unwrap();
+        assert_eq!(written, dir.path().join("report.v2.docx"));
+        let bytes = std::fs::read(&written).unwrap();
+        assert!(bytes.starts_with(b"PK\x03\x04"));
 
-        let missing_err = export_document_inner(
+        let reserved = export_document_inner(
             &registry,
-            "missing",
-            ExportFormat::Md,
-            &dir.path().join("missing.md"),
+            "doc-ok",
+            ExportFormat::Docx,
+            &dir.path().join("CON.docx"),
         )
-        .unwrap_err();
-        assert!(missing_err.contains("not found"));
+        .unwrap();
+        assert_eq!(reserved, dir.path().join("_CON.docx"));
+
+        for fmt in [ExportFormat::Md, ExportFormat::Docx] {
+            let empty_err = export_document_inner(
+                &registry,
+                "doc-empty",
+                fmt,
+                &dir.path().join("empty"),
+            )
+            .unwrap_err();
+            assert!(empty_err.contains("No extracted text"));
+
+            let missing_err = export_document_inner(
+                &registry,
+                "missing",
+                fmt,
+                &dir.path().join("missing"),
+            )
+            .unwrap_err();
+            assert!(missing_err.contains("not found"));
+        }
+    }
+
+    #[test]
+    fn strip_export_extension_strips_target_extension_case_insensitively() {
+        assert_eq!(strip_export_extension("report.v2.md", ExportFormat::Md), "report.v2");
+        assert_eq!(strip_export_extension("REPORT.MD", ExportFormat::Md), "REPORT");
+        assert_eq!(strip_export_extension("report.v2.docx", ExportFormat::Md), "report.v2.docx");
+        assert_eq!(strip_export_extension("report.v2.DOCX", ExportFormat::Docx), "report.v2");
+        assert_eq!(strip_export_extension("  draft.docx  ", ExportFormat::Docx), "draft");
+        assert_eq!(strip_export_extension("report.v2.md", ExportFormat::Docx), "report.v2.md");
     }
 
     #[test]

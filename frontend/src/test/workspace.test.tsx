@@ -65,9 +65,9 @@ describe('Workspace Components', () => {
     expect(onPageChange).toHaveBeenCalledWith(2);
   });
 
-  it('renders ExtractedTextPanel with only Formatted Preview and Raw Markdown tabs (no JSON tab)', () => {
+  it('renders ExtractedTextPanel with only Formatted Preview and Raw Markdown tabs and Export menu for .docx and .md', () => {
     const onExport = vi.fn();
-    render(
+    const { rerender } = render(
       <ExtractedTextPanel
         document={sampleDoc}
         runningJobDocId={null}
@@ -76,7 +76,7 @@ describe('Workspace Components', () => {
         onDpiChange={vi.fn()}
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
-        onExportMarkdown={onExport}
+        onExportDocument={onExport}
         onRunDocumentExtraction={vi.fn()}
         onCancelExtraction={vi.fn()}
       />
@@ -85,9 +85,89 @@ describe('Workspace Components', () => {
     expect(screen.getByRole('tab', { name: /Formatted Preview/i })).toBeInTheDocument();
     expect(screen.getByRole('tab', { name: /Raw Markdown/i })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /JSON/i })).toBeNull();
+    expect(screen.queryByRole('button', { name: /Export \.md/i })).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: /Export \.md/i }));
-    expect(onExport).toHaveBeenCalledWith(sampleDoc);
+    const exportTrigger = screen.getByRole('button', { name: /^Export$/i });
+    expect(exportTrigger).toHaveAttribute('aria-haspopup', 'menu');
+    expect(exportTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    fireEvent.click(exportTrigger);
+    expect(exportTrigger).toHaveAttribute('aria-expanded', 'true');
+    const menu = screen.getByRole('menu');
+    const items = within(menu).getAllByRole('menuitem');
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveTextContent('Word Document (.docx)');
+    expect(items[1]).toHaveTextContent('Markdown (.md)');
+
+    items[0].focus();
+    fireEvent.keyDown(items[0], { key: 'ArrowDown' });
+    expect(items[1]).toHaveFocus();
+    fireEvent.keyDown(items[1], { key: 'ArrowDown' });
+    expect(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0], { key: 'ArrowUp' });
+    expect(items[1]).toHaveFocus();
+    fireEvent.keyDown(items[1], { key: 'Home' });
+    expect(items[0]).toHaveFocus();
+    fireEvent.keyDown(items[0], { key: 'End' });
+    expect(items[1]).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(exportTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(exportTrigger).toHaveFocus();
+
+    fireEvent.click(exportTrigger);
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    fireEvent.click(exportTrigger);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Word Document (.docx)' }));
+    expect(onExport).toHaveBeenCalledWith(sampleDoc, 'docx');
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    fireEvent.click(exportTrigger);
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Markdown (.md)' }));
+    expect(onExport).toHaveBeenCalledWith(sampleDoc, 'md');
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    fireEvent.click(exportTrigger);
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    const otherDoc: DocumentItem = { ...sampleDoc, id: 'doc-456', name: 'other.pdf' };
+    rerender(
+      <ExtractedTextPanel
+        document={otherDoc}
+        runningJobDocId={null}
+        isEngineOnline={true}
+        selectedDpi={100}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportDocument={onExport}
+        onRunDocumentExtraction={vi.fn()}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+    expect(screen.queryByRole('menu')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
+    expect(screen.getByRole('menu')).toBeInTheDocument();
+    rerender(
+      <ExtractedTextPanel
+        document={otherDoc}
+        runningJobDocId="doc-456"
+        isEngineOnline={true}
+        selectedDpi={100}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportDocument={onExport}
+        onRunDocumentExtraction={vi.fn()}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+    expect(screen.queryByRole('menu')).toBeNull();
   });
 
   it('renders BottomStatusBar with engine status and zero VRAM telemetry gauge', () => {
@@ -136,7 +216,7 @@ describe('Workspace Components', () => {
         onDpiChange={vi.fn()}
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
-        onExportMarkdown={vi.fn()}
+        onExportDocument={vi.fn()}
         onRunDocumentExtraction={vi.fn()}
         onCancelExtraction={vi.fn()}
       />
@@ -171,7 +251,7 @@ describe('Workspace Components', () => {
         onDpiChange={vi.fn()}
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
-        onExportMarkdown={vi.fn()}
+        onExportDocument={vi.fn()}
         onRunDocumentExtraction={vi.fn()}
         onCancelExtraction={vi.fn()}
       />
@@ -201,7 +281,7 @@ describe('Workspace Components', () => {
         onDpiChange={vi.fn()}
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
-        onExportMarkdown={vi.fn()}
+        onExportDocument={vi.fn()}
         onRunDocumentExtraction={vi.fn()}
         onCancelExtraction={vi.fn()}
       />
@@ -225,7 +305,7 @@ describe('Workspace Components', () => {
         onDpiChange={vi.fn()}
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
-        onExportMarkdown={vi.fn()}
+        onExportDocument={vi.fn()}
         onRunDocumentExtraction={vi.fn()}
         onCancelExtraction={vi.fn()}
       />
@@ -380,7 +460,7 @@ describe('Workspace Components', () => {
         onDpiChange={vi.fn()}
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
-        onExportMarkdown={vi.fn()}
+        onExportDocument={vi.fn()}
         onRunDocumentExtraction={onRunDocumentExtraction}
         onCancelExtraction={vi.fn()}
       />
@@ -421,7 +501,7 @@ describe('Workspace Components', () => {
         onDpiChange={vi.fn()}
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
-        onExportMarkdown={vi.fn()}
+        onExportDocument={vi.fn()}
         onRunDocumentExtraction={onRunDocumentExtraction}
         onCancelExtraction={vi.fn()}
       />

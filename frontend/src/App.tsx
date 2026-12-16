@@ -58,7 +58,7 @@ function AppContent() {
     handleCancelExtraction,
     handleRemoveDoc,
     handleClearFinished,
-    handleExportMarkdown,
+    handleExportDocument,
   } = useExtractionQueue(settings.dpi);
 
   const { serverStatus, isTransitioning, isEngineOnline, handleToggleServer } =
@@ -218,7 +218,7 @@ function AppContent() {
                     onDpiChange={handleDpiChange}
                     onStartEngine={handleToggleServer}
                     onOpenSettings={handleOpenSettings}
-                    onExportMarkdown={handleExportMarkdown}
+                    onExportDocument={handleExportDocument}
                     onRunDocumentExtraction={handleRunDocumentExtraction}
                     onCancelExtraction={handleCancelExtraction}
                   />

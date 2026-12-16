@@ -1,3 +1,4 @@
+pub mod docx_export;
 pub mod engine;
 pub mod formatter;
 pub mod layout;

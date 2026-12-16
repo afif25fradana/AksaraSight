@@ -14,8 +14,9 @@ import {
   Code2,
   Download,
   RefreshCw,
+  ChevronDown,
 } from 'lucide-react';
-import type { DocumentItem, PromptMode } from '../../types';
+import type { DocumentItem, ExportFormat, PromptMode } from '../../types';
 import { MarkdownRenderer } from '../renderers/MarkdownRenderer';
 import { ExtractionOptionsPopover } from './ExtractionOptionsPopover';
 import { isNonTruncationPartial } from './QueueItemRow';
@@ -29,12 +30,17 @@ export interface ExtractedTextPanelProps {
   onDpiChange: (dpi: number) => void;
   onStartEngine: () => void;
   onOpenSettings: () => void;
-  onExportMarkdown: (doc: DocumentItem) => void;
+  onExportDocument: (doc: DocumentItem, format: ExportFormat) => void;
   onRunDocumentExtraction: (docId: string, promptMode: PromptMode, dpi: number) => void;
   onCancelExtraction: (docId: string) => void;
 }
 
 type PreviewTab = 'formatted' | 'raw';
+
+const EXPORT_OPTIONS: { format: ExportFormat; label: string }[] = [
+  { format: 'docx', label: 'Word Document (.docx)' },
+  { format: 'md', label: 'Markdown (.md)' },
+];
 
 export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
   document,
@@ -45,15 +51,19 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
   onDpiChange,
   onStartEngine,
   onOpenSettings,
-  onExportMarkdown,
+  onExportDocument,
   onRunDocumentExtraction,
   onCancelExtraction,
 }) => {
   const [copied, setCopied] = useState(false);
   const [taskMode, setTaskMode] = useState<PromptMode>('text');
   const [showExtractionOptions, setShowExtractionOptions] = useState(false);
+  const [showExportMenu, setShowExportMenu] = useState(false);
   const [activePreviewTab, setActivePreviewTab] = useState<PreviewTab>('formatted');
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const exportMenuContainerRef = useRef<HTMLDivElement>(null);
+  const exportTriggerRef = useRef<HTMLButtonElement>(null);
+  const exportItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const tabRefs = useRef<Record<PreviewTab, HTMLButtonElement | null>>({
     formatted: null,
     raw: null,
@@ -113,6 +123,55 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
       (document.status === 'Done' || document.status === 'Truncated' || hasExtractedContent) &&
       hasExtractedContent
   );
+
+  useEffect(() => {
+    setShowExportMenu(false);
+  }, [document?.id, canExportOrCopy]);
+
+  useEffect(() => {
+    if (!showExportMenu) return;
+    const rafId = requestAnimationFrame(() => {
+      exportItemRefs.current[0]?.focus();
+    });
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setShowExportMenu(false);
+        exportTriggerRef.current?.focus();
+      }
+    };
+    const handleClickOutside = (e: MouseEvent) => {
+      if (
+        exportMenuContainerRef.current &&
+        !exportMenuContainerRef.current.contains(e.target as Node)
+      ) {
+        setShowExportMenu(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('mousedown', handleClickOutside);
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('mousedown', handleClickOutside);
+    };
+  }, [showExportMenu]);
+
+  const handleExportMenuKeyDown = (e: React.KeyboardEvent, index: number) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      exportItemRefs.current[(index + 1) % EXPORT_OPTIONS.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      exportItemRefs.current[(index - 1 + EXPORT_OPTIONS.length) % EXPORT_OPTIONS.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      exportItemRefs.current[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      exportItemRefs.current[EXPORT_OPTIONS.length - 1]?.focus();
+    }
+  };
 
   const currentPage = document?.currentPage || 1;
   const processedPages = document?.processedPages || 0;
@@ -267,14 +326,46 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
                 <span>{hasExtractedContent ? 'Re-extract' : 'Extract Document'}</span>
               </button>
               {canExportOrCopy && (
-                <button
-                  type="button"
-                  onClick={() => onExportMarkdown(document)}
-                  className="h-8 px-3 bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000] font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
-                >
-                  <Download className="w-4 h-4" aria-hidden="true" />
-                  <span>Export .md</span>
-                </button>
+                <div className="relative inline-flex items-center" ref={exportMenuContainerRef}>
+                  <button
+                    ref={exportTriggerRef}
+                    type="button"
+                    onClick={() => setShowExportMenu((v) => !v)}
+                    aria-haspopup="menu"
+                    aria-expanded={showExportMenu}
+                    className="h-8 px-3 bg-[#60CDFF] hover:bg-[#4CC2FF] active:bg-[#0091E6] text-[#000000] font-semibold text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
+                  >
+                    <Download className="w-4 h-4" aria-hidden="true" />
+                    <span>Export</span>
+                    <ChevronDown className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                  {showExportMenu && (
+                    <div
+                      role="menu"
+                      aria-label="Export formats"
+                      className="absolute right-0 top-9 w-52 bg-[#2b2b2b] rounded-lg border border-white/10 shadow-[0_8px_16px_rgba(0,0,0,0.36)] py-1 z-30 origin-top-right animate-dropdown"
+                    >
+                      {EXPORT_OPTIONS.map((opt, idx) => (
+                        <button
+                          key={opt.format}
+                          ref={(el) => {
+                            exportItemRefs.current[idx] = el;
+                          }}
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setShowExportMenu(false);
+                            onExportDocument(document, opt.format);
+                          }}
+                          onKeyDown={(e) => handleExportMenuKeyDown(e, idx)}
+                          className="w-full text-left px-3 py-1.5 text-xs font-medium text-[#F3F3F3] hover:bg-white/[0.08] flex items-center gap-2 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none transition-colors"
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
               )}
             </div>
           )}

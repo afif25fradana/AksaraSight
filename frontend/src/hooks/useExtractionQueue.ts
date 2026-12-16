@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
-import type { DocumentItem, PromptMode } from '../types';
+import type { DocumentItem, ExportFormat, PromptMode } from '../types';
 import {
   cancelExtraction,
   clearFinishedDocuments,
@@ -17,7 +17,7 @@ import {
   onQueueUpdated,
   subscribeDragDrop,
 } from '../ipc/events';
-import { pickDocumentsDialog, saveMarkdownDialog } from '../ipc/dialogs';
+import { pickDocumentsDialog, saveExportDialog } from '../ipc/dialogs';
 import { useToastContext } from '../context/ToastContext';
 
 export function useExtractionQueue(selectedDpi: number) {
@@ -233,13 +233,14 @@ export function useExtractionQueue(selectedDpi: number) {
     }
   }, [toast]);
 
-  const handleExportMarkdown = useCallback(
-    async (doc: DocumentItem) => {
+  const handleExportDocument = useCallback(
+    async (doc: DocumentItem, format: ExportFormat) => {
       try {
-        const destPath = await saveMarkdownDialog(doc.name);
+        const destPath = await saveExportDialog(doc.name, format);
         if (!destPath) return;
-        const writtenPath = await exportDocument(doc.id, 'md', destPath);
-        toast.success(`Exported Markdown to ${writtenPath}`);
+        const writtenPath = await exportDocument(doc.id, format, destPath);
+        const label = format === 'docx' ? 'Word document' : 'Markdown';
+        toast.success(`Exported ${label} to ${writtenPath}`);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       }
@@ -261,6 +262,6 @@ export function useExtractionQueue(selectedDpi: number) {
     handleCancelExtraction,
     handleRemoveDoc,
     handleClearFinished,
-    handleExportMarkdown,
+    handleExportDocument,
   };
 }

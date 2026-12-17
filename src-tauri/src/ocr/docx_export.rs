@@ -2015,10 +2015,10 @@ mod tests {
         let mut in_tbl_pr = false;
         let mut in_num_pr = false;
 
-        fn attr_val(e: &quick_xml::events::BytesStart<'_>, key: &[u8]) -> Option<String> {
+        fn attr_val(e: &quick_xml::events::BytesStart<'_>, key: &str) -> Option<String> {
             for a in e.attributes().flatten() {
                 if a.key.as_ref() == key {
-                    return Some(String::from_utf8_lossy(&a.value).into_owned());
+                    return Some(a.value.as_ref().to_owned());
                 }
             }
             None
@@ -2027,26 +2027,26 @@ mod tests {
         loop {
             match reader.read_event() {
                 Ok(XmlEvent::Start(ref e)) => match e.name().as_ref() {
-                    b"w:body" => in_body = true,
-                    b"w:tbl" if in_body => cur_table = Some(ParsedTable::default()),
-                    b"w:tblPr" if cur_table.is_some() => in_tbl_pr = true,
-                    b"w:tr" if cur_table.is_some() => cur_row = Some(ParsedRow::default()),
-                    b"w:trPr" if cur_row.is_some() => in_tr_pr = true,
-                    b"w:tc" if cur_row.is_some() => {
+                    "w:body" => in_body = true,
+                    "w:tbl" if in_body => cur_table = Some(ParsedTable::default()),
+                    "w:tblPr" if cur_table.is_some() => in_tbl_pr = true,
+                    "w:tr" if cur_table.is_some() => cur_row = Some(ParsedRow::default()),
+                    "w:trPr" if cur_row.is_some() => in_tr_pr = true,
+                    "w:tc" if cur_row.is_some() => {
                         cur_cell = Some(ParsedCell {
                             grid_span: 1,
                             ..Default::default()
                         })
                     }
-                    b"w:tcPr" if cur_cell.is_some() => in_tc_pr = true,
-                    b"w:p" if in_body => cur_para = Some(ParsedPara::default()),
-                    b"w:pPr" if cur_para.is_some() => in_p_pr = true,
-                    b"w:numPr" if in_p_pr => in_num_pr = true,
-                    b"w:r" if cur_para.is_some() => cur_run = Some(ParsedRun::default()),
-                    b"w:rPr" if cur_run.is_some() => in_r_pr = true,
-                    b"w:t" if cur_run.is_some() => {
+                    "w:tcPr" if cur_cell.is_some() => in_tc_pr = true,
+                    "w:p" if in_body => cur_para = Some(ParsedPara::default()),
+                    "w:pPr" if cur_para.is_some() => in_p_pr = true,
+                    "w:numPr" if in_p_pr => in_num_pr = true,
+                    "w:r" if cur_para.is_some() => cur_run = Some(ParsedRun::default()),
+                    "w:rPr" if cur_run.is_some() => in_r_pr = true,
+                    "w:t" if cur_run.is_some() => {
                         in_t = true;
-                        if attr_val(e, b"xml:space").as_deref() == Some("preserve")
+                        if attr_val(e, "xml:space").as_deref() == Some("preserve")
                             && let Some(r) = cur_run.as_mut()
                         {
                             r.has_space_preserve = true;
@@ -2055,43 +2055,43 @@ mod tests {
                     _ => {}
                 },
                 Ok(XmlEvent::Empty(ref e)) => match e.name().as_ref() {
-                    b"w:tblStyle" if in_tbl_pr => {
+                    "w:tblStyle" if in_tbl_pr => {
                         if let Some(t) = cur_table.as_mut() {
-                            t.style = attr_val(e, b"w:val");
+                            t.style = attr_val(e, "w:val");
                         }
                     }
-                    b"w:gridCol" if cur_table.is_some() => {
-                        if let (Some(t), Some(w)) = (cur_table.as_mut(), attr_val(e, b"w:w"))
+                    "w:gridCol" if cur_table.is_some() => {
+                        if let (Some(t), Some(w)) = (cur_table.as_mut(), attr_val(e, "w:w"))
                             && let Ok(val) = w.parse::<u32>()
                         {
                             t.grid_cols.push(val);
                         }
                     }
-                    b"w:tblHeader" if in_tr_pr => {
+                    "w:tblHeader" if in_tr_pr => {
                         if let Some(row) = cur_row.as_mut() {
                             row.has_tbl_header = true;
                         }
                     }
-                    b"w:cantSplit" if in_tr_pr => {
+                    "w:cantSplit" if in_tr_pr => {
                         if let Some(row) = cur_row.as_mut() {
                             row.has_cant_split = true;
                         }
                     }
-                    b"w:gridSpan" if in_tc_pr => {
-                        if let (Some(cell), Some(v)) = (cur_cell.as_mut(), attr_val(e, b"w:val"))
+                    "w:gridSpan" if in_tc_pr => {
+                        if let (Some(cell), Some(v)) = (cur_cell.as_mut(), attr_val(e, "w:val"))
                             && let Ok(span) = v.parse::<usize>()
                         {
                             cell.grid_span = span;
                         }
                     }
-                    b"w:vMerge" if in_tc_pr => {
+                    "w:vMerge" if in_tc_pr => {
                         if let Some(cell) = cur_cell.as_mut() {
                             cell.v_merge = Some(
-                                attr_val(e, b"w:val").unwrap_or_else(|| "continue".to_string()),
+                                attr_val(e, "w:val").unwrap_or_else(|| "continue".to_string()),
                             );
                         }
                     }
-                    b"w:p" if in_body => {
+                    "w:p" if in_body => {
                         let p = ParsedPara::default();
                         if let Some(cell) = cur_cell.as_mut() {
                             cell.paragraphs.push(p);
@@ -2099,64 +2099,64 @@ mod tests {
                             doc.paragraphs.push(p);
                         }
                     }
-                    b"w:pStyle" if in_p_pr => {
+                    "w:pStyle" if in_p_pr => {
                         if let Some(p) = cur_para.as_mut() {
-                            p.style = attr_val(e, b"w:val");
+                            p.style = attr_val(e, "w:val");
                         }
                     }
-                    b"w:ilvl" if in_num_pr => {
-                        if let (Some(p), Some(v)) = (cur_para.as_mut(), attr_val(e, b"w:val")) {
+                    "w:ilvl" if in_num_pr => {
+                        if let (Some(p), Some(v)) = (cur_para.as_mut(), attr_val(e, "w:val")) {
                             p.ilvl = v.parse().ok();
                         }
                     }
-                    b"w:numId" if in_num_pr => {
-                        if let (Some(p), Some(v)) = (cur_para.as_mut(), attr_val(e, b"w:val")) {
+                    "w:numId" if in_num_pr => {
+                        if let (Some(p), Some(v)) = (cur_para.as_mut(), attr_val(e, "w:val")) {
                             p.num_id = v.parse().ok();
                         }
                     }
-                    b"w:ind" if in_p_pr => {
-                        if let (Some(p), Some(v)) = (cur_para.as_mut(), attr_val(e, b"w:left")) {
+                    "w:ind" if in_p_pr => {
+                        if let (Some(p), Some(v)) = (cur_para.as_mut(), attr_val(e, "w:left")) {
                             p.left_indent = v.parse().ok();
                         }
                     }
-                    b"w:jc" if in_p_pr => {
+                    "w:jc" if in_p_pr => {
                         if let Some(p) = cur_para.as_mut() {
-                            p.jc = attr_val(e, b"w:val");
+                            p.jc = attr_val(e, "w:val");
                         }
                     }
-                    b"w:b" if in_r_pr => {
+                    "w:b" if in_r_pr => {
                         if let Some(r) = cur_run.as_mut() {
                             r.bold = true;
                         }
                     }
-                    b"w:i" if in_r_pr => {
+                    "w:i" if in_r_pr => {
                         if let Some(r) = cur_run.as_mut() {
                             r.italic = true;
                         }
                     }
-                    b"w:strike" if in_r_pr => {
+                    "w:strike" if in_r_pr => {
                         if let Some(r) = cur_run.as_mut() {
                             r.strike = true;
                         }
                     }
-                    b"w:rFonts" if in_r_pr => {
+                    "w:rFonts" if in_r_pr => {
                         if let Some(r) = cur_run.as_mut() {
-                            r.font_name = attr_val(e, b"w:ascii");
+                            r.font_name = attr_val(e, "w:ascii");
                         }
                     }
-                    b"w:sz" if in_r_pr => {
-                        if let (Some(r), Some(v)) = (cur_run.as_mut(), attr_val(e, b"w:val")) {
+                    "w:sz" if in_r_pr => {
+                        if let (Some(r), Some(v)) = (cur_run.as_mut(), attr_val(e, "w:val")) {
                             r.font_size = v.parse().ok();
                         }
                     }
-                    b"w:color" if in_r_pr => {
+                    "w:color" if in_r_pr => {
                         if let Some(r) = cur_run.as_mut() {
-                            r.color = attr_val(e, b"w:val");
+                            r.color = attr_val(e, "w:val");
                         }
                     }
-                    b"w:br" if cur_run.is_some() => {
+                    "w:br" if cur_run.is_some() => {
                         if let Some(r) = cur_run.as_mut() {
-                            if attr_val(e, b"w:type").as_deref() == Some("page") {
+                            if attr_val(e, "w:type").as_deref() == Some("page") {
                                 r.has_page_break = true;
                             } else {
                                 r.has_line_break = true;
@@ -2167,12 +2167,12 @@ mod tests {
                 },
                 Ok(XmlEvent::Text(e)) if in_t => {
                     if let Some(r) = cur_run.as_mut() {
-                        r.text.push_str(&e.decode().unwrap());
+                        r.text.push_str(&e);
                     }
                 }
                 Ok(XmlEvent::GeneralRef(e)) if in_t => {
                     if let Some(r) = cur_run.as_mut() {
-                        let s = std::str::from_utf8(e.as_ref()).unwrap();
+                        let s: &str = e.as_ref();
                         let decoded = match s {
                             "amp" => "&",
                             "lt" => "<",
@@ -2185,17 +2185,17 @@ mod tests {
                     }
                 }
                 Ok(XmlEvent::End(ref e)) => match e.name().as_ref() {
-                    b"w:body" => in_body = false,
-                    b"w:t" => in_t = false,
-                    b"w:rPr" => in_r_pr = false,
-                    b"w:r" => {
+                    "w:body" => in_body = false,
+                    "w:t" => in_t = false,
+                    "w:rPr" => in_r_pr = false,
+                    "w:r" => {
                         if let (Some(p), Some(r)) = (cur_para.as_mut(), cur_run.take()) {
                             p.runs.push(r);
                         }
                     }
-                    b"w:numPr" => in_num_pr = false,
-                    b"w:pPr" => in_p_pr = false,
-                    b"w:p" => {
+                    "w:numPr" => in_num_pr = false,
+                    "w:pPr" => in_p_pr = false,
+                    "w:p" => {
                         if let Some(p) = cur_para.take() {
                             if let Some(cell) = cur_cell.as_mut() {
                                 cell.paragraphs.push(p);
@@ -2204,20 +2204,20 @@ mod tests {
                             }
                         }
                     }
-                    b"w:tcPr" => in_tc_pr = false,
-                    b"w:tc" => {
+                    "w:tcPr" => in_tc_pr = false,
+                    "w:tc" => {
                         if let (Some(row), Some(cell)) = (cur_row.as_mut(), cur_cell.take()) {
                             row.cells.push(cell);
                         }
                     }
-                    b"w:trPr" => in_tr_pr = false,
-                    b"w:tr" => {
+                    "w:trPr" => in_tr_pr = false,
+                    "w:tr" => {
                         if let (Some(t), Some(row)) = (cur_table.as_mut(), cur_row.take()) {
                             t.rows.push(row);
                         }
                     }
-                    b"w:tblPr" => in_tbl_pr = false,
-                    b"w:tbl" => {
+                    "w:tblPr" => in_tbl_pr = false,
+                    "w:tbl" => {
                         if let Some(t) = cur_table.take() {
                             doc.tables.push(t);
                         }
@@ -2246,27 +2246,24 @@ mod tests {
         let mut cur_id: Option<String> = None;
         loop {
             match reader.read_event() {
-                Ok(XmlEvent::Start(ref e)) if e.name().as_ref() == b"w:style" => {
+                Ok(XmlEvent::Start(ref e)) if e.name().as_ref() == "w:style" => {
                     cur_id = e
                         .attributes()
                         .flatten()
-                        .find(|a| a.key.as_ref() == b"w:styleId")
-                        .map(|a| String::from_utf8_lossy(&a.value).into_owned());
+                        .find(|a| a.key.as_ref() == "w:styleId")
+                        .map(|a| a.value.as_ref().to_owned());
                 }
-                Ok(XmlEvent::Empty(ref e)) if e.name().as_ref() == b"w:name" => {
+                Ok(XmlEvent::Empty(ref e)) if e.name().as_ref() == "w:name" => {
                     if let Some(ref id) = cur_id
                         && let Some(val) = e
                             .attributes()
                             .flatten()
-                            .find(|a| a.key.as_ref() == b"w:val")
+                            .find(|a| a.key.as_ref() == "w:val")
                     {
-                        map.insert(
-                            id.clone(),
-                            String::from_utf8_lossy(&val.value).into_owned(),
-                        );
+                        map.insert(id.clone(), val.value.as_ref().to_owned());
                     }
                 }
-                Ok(XmlEvent::End(ref e)) if e.name().as_ref() == b"w:style" => cur_id = None,
+                Ok(XmlEvent::End(ref e)) if e.name().as_ref() == "w:style" => cur_id = None,
                 Ok(XmlEvent::Eof) => break,
                 Err(e) => panic!("Malformed styles.xml: {e}"),
                 _ => {}

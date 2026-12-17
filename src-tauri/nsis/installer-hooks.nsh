@@ -1,0 +1,53 @@
+; Pre-install check for Microsoft Visual C++ 2015-2022 Redistributable (x64).
+; Uses the 64-bit registry view instead of $SYSDIR to avoid WOW64 redirection.
+; Requires Minor >= 20 so VC++ 2015 (14.0, lacking vcruntime140_1.dll) is rejected.
+!macro NSIS_HOOK_PREINSTALL
+  !define _AKSARA_VCREDIST_UID ${__LINE__}
+
+  Push $0
+  Push $1
+  Push $2
+
+  StrCpy $2 0
+
+  SetRegView 64
+  ClearErrors
+  ReadRegDWORD $0 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
+  ${IfNot} ${Errors}
+  ${AndIf} $0 = 1
+    ClearErrors
+    ReadRegDWORD $1 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Minor"
+    ${IfNot} ${Errors}
+      IntCmp $1 20 0 _aksara_vcredist_lt20_${_AKSARA_VCREDIST_UID} 0
+      StrCpy $2 1
+      _aksara_vcredist_lt20_${_AKSARA_VCREDIST_UID}:
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+  SetRegView lastused
+
+  ${If} $2 <> 1
+    Pop $2
+    Pop $1
+    Pop $0
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "AksaraSight requires the Microsoft Visual C++ Redistributable (x64, 14.20 or later).$\r$\n$\r$\nPlease install the x64 Visual C++ Redistributable and re-run this installer.$\r$\n$\r$\nOpen the Microsoft download page now?" /SD IDNO IDYES _aksara_open_vcredist_${_AKSARA_VCREDIST_UID}
+    Goto _aksara_cleanup_vcredist_${_AKSARA_VCREDIST_UID}
+  _aksara_open_vcredist_${_AKSARA_VCREDIST_UID}:
+    ExecShell "open" "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist"
+  _aksara_cleanup_vcredist_${_AKSARA_VCREDIST_UID}:
+    ; Release the $INSTDIR working-directory handle set by Section Install before RMDir.
+    SetOutPath "$TEMP"
+    RMDir "$INSTDIR"
+    ${If} ${Silent}
+      Abort
+    ${Else}
+      Quit
+    ${EndIf}
+  ${EndIf}
+
+  Pop $2
+  Pop $1
+  Pop $0
+
+  !undef _AKSARA_VCREDIST_UID
+!macroend

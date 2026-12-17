@@ -38,12 +38,15 @@
     "resources": {
       "resources/onnxruntime.dll": "onnxruntime.dll",
       "resources/onnxruntime_providers_shared.dll": "onnxruntime_providers_shared.dll",
-      "resources/pdfium.dll": "pdfium.dll"
+      "resources/pdfium.dll": "pdfium.dll",
+      "../THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
+      "../LICENSE": "LICENSE"
     },
     "windows": {
       "nsis": {
         "installMode": "currentUser",
-        "compression": "lzma"
+        "compression": "lzma",
+        "installerHooks": "nsis/installer-hooks.nsh"
       }
     }
   }

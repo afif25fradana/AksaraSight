@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import type { DocumentItem, ExportFormat, PromptMode } from '../types';
 import {
   cancelExtraction,
@@ -20,19 +20,35 @@ import {
 import { pickDocumentsDialog, saveExportDialog } from '../ipc/dialogs';
 import { useToastContext } from '../context/ToastContext';
 
+export function resolveNextSelectedDocId(
+  prev: string | null,
+  docs: DocumentItem[],
+  autoSelectFirst = false
+): string | null {
+  // Keep explicit Intake View (null) open during background queue updates.
+  if (prev === null) {
+    return autoSelectFirst ? (docs[0]?.id ?? null) : null;
+  }
+  if (docs.some((d) => d.id === prev)) return prev;
+  return docs[0]?.id ?? null;
+}
+
 export function useExtractionQueue(selectedDpi: number) {
   const [rawDocuments, setRawDocuments] = useState<DocumentItem[]>([]);
-  const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+  const [selectedDocId, setSelectedDocIdState] = useState<string | null>(null);
   const [currentPageByDoc, setCurrentPageByDoc] = useState<Record<string, number>>({});
   const [isDragOver, setIsDragOver] = useState(false);
+  const explicitSelectionRef = useRef(false);
   const { toast } = useToastContext();
 
-  const applyQueueSnapshot = useCallback((docs: DocumentItem[]) => {
+  const setSelectedDocId = useCallback((id: string | null) => {
+    explicitSelectionRef.current = true;
+    setSelectedDocIdState(id);
+  }, []);
+
+  const applyQueueSnapshot = useCallback((docs: DocumentItem[], autoSelectFirst = false) => {
     setRawDocuments(docs);
-    setSelectedDocId((prev) => {
-      if (prev && docs.some((d) => d.id === prev)) return prev;
-      return docs[0]?.id ?? null;
-    });
+    setSelectedDocIdState((prev) => resolveNextSelectedDocId(prev, docs, autoSelectFirst));
   }, []);
 
   const handleRegisterPaths = useCallback(
@@ -41,7 +57,8 @@ export function useExtractionQueue(selectedDpi: number) {
       try {
         const added = await registerDocuments(paths);
         if (added.length > 0) {
-          setSelectedDocId((prev) => prev ?? added[0].id);
+          explicitSelectionRef.current = true;
+          setSelectedDocIdState((prev) => prev ?? added[0].id);
           toast.success(
             added.length === 1
               ? `Added ${added[0].name}`
@@ -73,14 +90,14 @@ export function useExtractionQueue(selectedDpi: number) {
 
     listDocuments()
       .then((docs) => {
-        if (!disposed) applyQueueSnapshot(docs);
+        if (!disposed) applyQueueSnapshot(docs, !explicitSelectionRef.current);
       })
       .catch((err) => console.warn('Failed to list documents:', err));
 
     track(
       onQueueUpdated((docs) => {
         if (disposed) return;
-        applyQueueSnapshot(docs);
+        applyQueueSnapshot(docs, false);
       }),
       'queue-updated'
     );

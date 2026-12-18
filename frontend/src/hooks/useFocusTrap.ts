@@ -51,6 +51,7 @@ export function useFocusTrap<T extends HTMLElement = HTMLDivElement>(
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
         if (onEscapeRef.current) {
           e.preventDefault();
           onEscapeRef.current();

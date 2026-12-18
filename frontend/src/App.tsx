@@ -1,8 +1,7 @@
-import React, { useState, useCallback } from 'react';
-import { NavRail, type NavRailTab } from './components/workspace/NavRail';
-import { TopNavBar } from './components/workspace/TopNavBar';
-import { BottomStatusBar } from './components/workspace/BottomStatusBar';
-import { FileQueuePanel } from './components/workspace/FileQueuePanel';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
+import { Columns2, Eye, Maximize2, Plus, Upload, X } from 'lucide-react';
+import { Sidebar, type SidebarTab } from './components/workspace/Sidebar';
+import { IntakeView } from './components/workspace/IntakeView';
 import { DocumentPreviewPanel } from './components/workspace/DocumentPreviewPanel';
 import { ExtractedTextPanel } from './components/workspace/ExtractedTextPanel';
 import { SettingsView } from './components/settings/SettingsView';
@@ -12,20 +11,26 @@ import { useSettings } from './hooks/useSettings';
 import { useDownloads } from './hooks/useDownloads';
 import { useServerStatus } from './hooks/useServerStatus';
 import { useExtractionQueue } from './hooks/useExtractionQueue';
+import { useFocusTrap } from './hooks/useFocusTrap';
 import { openDataFolder, openLogsFolder } from './ipc/commands';
+import type { PromptMode } from './types';
 
-const MemoizedFileQueuePanel = React.memo(FileQueuePanel);
+type PreviewMode = 'card' | 'split' | 'lightbox';
+
+const MemoizedSidebar = React.memo(Sidebar);
 const MemoizedDocumentPreviewPanel = React.memo(DocumentPreviewPanel);
 const MemoizedExtractedTextPanel = React.memo(ExtractedTextPanel);
 
 function AppContent() {
-  const [currentTab, setCurrentTab] = useState<NavRailTab>('workspace');
-  const [isQueueOpen, setIsQueueOpen] = useState<boolean>(true);
+  const [currentTab, setCurrentTab] = useState<SidebarTab>('workspace');
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
+  const [previewMode, setPreviewMode] = useState<PreviewMode>('card');
   const { toast } = useToastContext();
 
   const {
     settings,
     hardwareHint,
+    isLoading: isSettingsLoading,
     saveError,
     clearSaveError,
     isDetectingHardware,
@@ -33,6 +38,22 @@ function AppContent() {
     handleDpiChange,
     handleRedetectHardware,
   } = useSettings();
+
+  const [selectedPromptMode, setSelectedPromptMode] = useState<PromptMode>(settings.prompt_mode);
+  const hasSeededPromptModeRef = useRef(false);
+
+  useEffect(() => {
+    if (!isSettingsLoading && !hasSeededPromptModeRef.current) {
+      hasSeededPromptModeRef.current = true;
+      setSelectedPromptMode(settings.prompt_mode);
+    }
+  }, [isSettingsLoading, settings.prompt_mode]);
+
+  const handlePromptModeChange = useCallback((mode: PromptMode) => {
+    hasSeededPromptModeRef.current = true;
+    setSelectedPromptMode(mode);
+  }, []);
+
   const {
     snapshot: downloadSnapshot,
     progressByTarget,
@@ -64,9 +85,26 @@ function AppContent() {
   const { serverStatus, isTransitioning, isEngineOnline, handleToggleServer } =
     useServerStatus(runningJobDocId);
 
+  const closeLightbox = useCallback(() => {
+    setPreviewMode('card');
+  }, []);
+
+  const isLightboxOpen =
+    currentTab === 'workspace' && selectedDocument !== null && previewMode === 'lightbox';
+  const lightboxRef = useFocusTrap<HTMLDivElement>(isLightboxOpen, closeLightbox);
+
+  useEffect(() => {
+    if (selectedDocument === null && previewMode !== 'card') {
+      setPreviewMode('card');
+    }
+  }, [selectedDocument, previewMode]);
+
   const handleTabChange = useCallback(
-    (nextTab: NavRailTab) => {
+    (nextTab: SidebarTab) => {
       setCurrentTab(nextTab);
+      if (nextTab !== 'workspace') {
+        setPreviewMode((prev) => (prev === 'lightbox' ? 'card' : prev));
+      }
       if (nextTab === 'settings') {
         refreshDownloads();
       }
@@ -74,14 +112,36 @@ function AppContent() {
     [refreshDownloads]
   );
 
-  const handleToggleQueue = useCallback(() => {
-    if (currentTab !== 'workspace') {
+  const handleToggleSidebar = useCallback(() => {
+    setIsSidebarCollapsed((prev) => !prev);
+  }, []);
+
+  const handleNewDocument = useCallback(() => {
+    setSelectedDocId(null);
+    setPreviewMode('card');
+    setCurrentTab('workspace');
+  }, [setSelectedDocId]);
+
+  const handleSelectDoc = useCallback(
+    (id: string) => {
+      const target = documents.find((d) => d.id === id);
+      if (target && target.status !== 'Not extracted') {
+        hasSeededPromptModeRef.current = true;
+        setSelectedPromptMode(target.promptMode);
+      }
+      setSelectedDocId(id);
       setCurrentTab('workspace');
-      setIsQueueOpen(true);
-    } else {
-      setIsQueueOpen((prev) => !prev);
-    }
-  }, [currentTab]);
+    },
+    [documents, setSelectedDocId]
+  );
+
+  const handleRetryDoc = useCallback(
+    (id: string) => {
+      const target = documents.find((d) => d.id === id);
+      void handleRunDocumentExtraction(id, target?.promptMode ?? selectedPromptMode, settings.dpi);
+    },
+    [documents, handleRunDocumentExtraction, selectedPromptMode, settings.dpi]
+  );
 
   const handleOpenSettings = useCallback(() => {
     handleTabChange('settings');
@@ -103,118 +163,146 @@ function AppContent() {
     }
   }, [toast]);
 
+  const toolbarTrailing =
+    selectedDocument !== null ? (
+      <>
+        {previewMode !== 'split' && (
+          <button
+            type="button"
+            onClick={() => setPreviewMode('lightbox')}
+            aria-label="Preview source document"
+            className="@[920px]:hidden h-8 px-2.5 rounded-md bg-white/[0.05] hover:bg-white/[0.08] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+          >
+            <Eye className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
+            <span>Preview</span>
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={handleNewDocument}
+          aria-label="New document"
+          className="h-8 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+        >
+          <Plus className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
+          <span>New</span>
+        </button>
+      </>
+    ) : null;
+
   return (
-    <div className="bg-[#202020] text-[#F3F3F3] antialiased h-screen overflow-hidden flex flex-row font-sans text-[14px] select-text relative">
+    <div className="bg-[#171717] text-[#F3F3F3] antialiased h-screen overflow-hidden flex flex-row font-sans text-[14px] select-text relative">
       <a
         href="#main-content"
         onClick={(e) => {
           e.preventDefault();
           document.getElementById('main-content')?.focus();
         }}
-        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-40 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#60CDFF] focus:text-[#000000] focus:font-semibold focus:text-[13px] focus:shadow-xs focus:outline-none focus:ring-2 focus:ring-[#F3F3F3]"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-40 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#2563EB] focus:text-white focus:font-semibold focus:text-[13px] focus:shadow-xs focus:outline-none focus:ring-2 focus:ring-[#3B82F6]/60"
       >
         Skip to main content
       </a>
 
-      <NavRail
+      <MemoizedSidebar
         activeTab={currentTab}
+        isCollapsed={isSidebarCollapsed}
+        documents={documents}
+        selectedDocId={selectedDocId}
+        serverStatus={serverStatus}
+        backend={settings.backend}
+        isExtracting={runningJobDocId !== null}
+        isTransitioning={isTransitioning}
         onSelectTab={handleTabChange}
-        isQueueOpen={isQueueOpen}
-        onToggleQueue={handleToggleQueue}
+        onToggleCollapse={handleToggleSidebar}
+        onNewDocument={handleNewDocument}
+        onSelectDoc={handleSelectDoc}
+        onClearFinished={handleClearFinished}
+        onRetryDoc={handleRetryDoc}
+        onRemoveDoc={handleRemoveDoc}
+        onCancelWait={handleCancelExtraction}
+        onToggleServer={handleToggleServer}
         onOpenLogsFolder={handleOpenLogs}
       />
 
-      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
-        <TopNavBar
-          onToggleServer={handleToggleServer}
-          onOpenDataFolder={handleOpenData}
-          serverStatus={serverStatus}
-          isExtracting={runningJobDocId !== null}
-          isTransitioning={isTransitioning}
-        />
-
-        <main
-          id="main-content"
-          tabIndex={-1}
-          aria-label="AksaraSight Workspace"
-          className="flex-1 min-h-0 flex flex-col overflow-hidden relative focus:outline-none"
-        >
-          {currentTab === 'settings' ? (
-            <div
-              id="view-settings"
-              aria-label="Settings View"
-              className="relative z-10 flex-1 min-h-0 overflow-hidden flex flex-col animate-fade-in"
-            >
-              <SettingsView
-                settings={settings}
-                hardwareHint={hardwareHint}
-                downloadSnapshot={downloadSnapshot}
-                progressByTarget={progressByTarget}
-                errorByTarget={errorByTarget}
-                startingByTarget={startingByTarget}
-                saveError={saveError}
-                onClearSaveError={clearSaveError}
-                isDetectingHardware={isDetectingHardware}
-                onRedetectHardware={handleRedetectHardware}
-                onSave={handleSaveSettings}
-                onClose={() => handleTabChange('workspace')}
-                onDownloadRuntime={startRuntimeDownload}
-                onDownloadVlm={startVlmDownload}
-                onDownloadLayout={startLayoutDownload}
-                onCancelDownload={handleCancelDownload}
-                onOpenDataFolder={handleOpenData}
-                onOpenLogsFolder={handleOpenLogs}
+      <main
+        id="main-content"
+        tabIndex={-1}
+        aria-label="AksaraSight Workspace"
+        className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden relative focus:outline-none"
+      >
+        {currentTab === 'settings' ? (
+          <div
+            id="view-settings"
+            aria-label="Settings View"
+            className="relative z-10 flex-1 min-h-0 overflow-hidden flex flex-col animate-fade-in"
+          >
+            <SettingsView
+              settings={settings}
+              hardwareHint={hardwareHint}
+              downloadSnapshot={downloadSnapshot}
+              progressByTarget={progressByTarget}
+              errorByTarget={errorByTarget}
+              startingByTarget={startingByTarget}
+              saveError={saveError}
+              onClearSaveError={clearSaveError}
+              isDetectingHardware={isDetectingHardware}
+              onRedetectHardware={handleRedetectHardware}
+              onSave={handleSaveSettings}
+              onClose={() => handleTabChange('workspace')}
+              onDownloadRuntime={startRuntimeDownload}
+              onDownloadVlm={startVlmDownload}
+              onDownloadLayout={startLayoutDownload}
+              onCancelDownload={handleCancelDownload}
+              onOpenDataFolder={handleOpenData}
+              onOpenLogsFolder={handleOpenLogs}
+            />
+          </div>
+        ) : (
+          <div
+            id="view-workspace"
+            aria-label="Workspace View"
+            className="@container flex-1 min-w-0 min-h-0 flex flex-col bg-[#171717] overflow-hidden relative z-10 animate-fade-in"
+          >
+            {selectedDocument === null ? (
+              <IntakeView
+                selectedPromptMode={selectedPromptMode}
+                selectedDpi={settings.dpi}
+                isDragOver={isDragOver}
+                isEngineOnline={isEngineOnline}
+                isTransitioning={isTransitioning || serverStatus?.status === 'STARTING'}
+                onPromptModeChange={handlePromptModeChange}
+                onDpiChange={handleDpiChange}
+                onOpenFilesDialog={handleOpenFilesDialog}
+                onStartEngine={handleToggleServer}
               />
-            </div>
-          ) : (
-            <div
-              id="view-workspace"
-              aria-label="Workspace View"
-              className="flex-1 min-h-0 flex flex-col lg:flex-row p-2 bg-[#202020] overflow-hidden relative z-10 animate-fade-in"
-            >
-              <aside
-                id="workspace-file-queue"
-                aria-label="Document Queue"
-                inert={!isQueueOpen ? true : undefined}
-                aria-hidden={!isQueueOpen}
-                className={`shrink-0 lg:h-full bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs transition-[width,height,opacity,margin] duration-200 ease-fluent ${
-                  isQueueOpen
-                    ? 'w-full h-[220px] lg:h-full lg:w-[252px] opacity-100 lg:mr-2 mb-2 lg:mb-0'
-                    : 'w-full h-0 lg:h-full lg:w-0 opacity-0 pointer-events-none border-0 overflow-hidden mr-0 lg:mr-0 mb-0 lg:mb-0'
-                }`}
-              >
-                <div className="w-full lg:w-[252px] h-[220px] lg:h-full shrink-0 flex flex-col overflow-hidden">
-                  <MemoizedFileQueuePanel
-                    documents={documents}
-                    selectedDocId={selectedDocId}
-                    isDragOver={isDragOver}
-                    onSelectDoc={setSelectedDocId}
-                    onOpenFilesDialog={handleOpenFilesDialog}
-                    onClearFinished={handleClearFinished}
-                    onOpenSettings={handleOpenSettings}
-                    onRetryDoc={(id) =>
-                      handleRunDocumentExtraction(id, settings.prompt_mode, settings.dpi)
-                    }
-                    onRemoveDoc={handleRemoveDoc}
-                    onCancelWait={handleCancelExtraction}
-                  />
-                </div>
-              </aside>
-
-              <div className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row gap-2 lg:h-full overflow-hidden">
-                <div className="flex-1 min-w-0 min-h-0 bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs">
+            ) : previewMode === 'split' ? (
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col @[920px]:flex-row gap-2 p-2 overflow-hidden bg-[#121212]">
+                <div className="flex-1 min-w-0 min-h-0 bg-[#121212] rounded-xl border border-white/[0.06] overflow-hidden flex flex-col">
                   <MemoizedDocumentPreviewPanel
+                    variant="expanded"
                     document={selectedDocument}
                     onPageChange={handlePageChange}
+                    headerActions={
+                      <button
+                        type="button"
+                        onClick={() => setPreviewMode('card')}
+                        className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Exit Split</span>
+                      </button>
+                    }
                   />
                 </div>
-                <div className="flex-1 min-w-0 min-h-0 bg-[#272727] rounded-lg border border-white/[0.04] overflow-hidden flex flex-col shadow-xs">
+                <div className="flex-1 min-w-0 min-h-0 bg-[#171717] rounded-xl border border-white/[0.06] overflow-hidden flex flex-col">
                   <MemoizedExtractedTextPanel
                     document={selectedDocument}
                     runningJobDocId={runningJobDocId}
                     isEngineOnline={isEngineOnline}
                     isTransitioning={isTransitioning || serverStatus?.status === 'STARTING'}
                     selectedDpi={settings.dpi}
+                    promptMode={selectedPromptMode}
+                    onPromptModeChange={handlePromptModeChange}
+                    toolbarTrailing={toolbarTrailing}
                     onDpiChange={handleDpiChange}
                     onStartEngine={handleToggleServer}
                     onOpenSettings={handleOpenSettings}
@@ -224,12 +312,110 @@ function AppContent() {
                   />
                 </div>
               </div>
-            </div>
-          )}
-        </main>
+            ) : (
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#171717] overflow-hidden">
+                <MemoizedExtractedTextPanel
+                  document={selectedDocument}
+                  runningJobDocId={runningJobDocId}
+                  isEngineOnline={isEngineOnline}
+                  isTransitioning={isTransitioning || serverStatus?.status === 'STARTING'}
+                  selectedDpi={settings.dpi}
+                  promptMode={selectedPromptMode}
+                  onPromptModeChange={handlePromptModeChange}
+                  toolbarTrailing={toolbarTrailing}
+                  sidePreview={
+                    <aside
+                      aria-label="Source document preview"
+                      className="hidden @[920px]:flex w-[264px] shrink-0 sticky top-6 self-start flex-col bg-[#121212] border border-white/[0.06] focus-within:border-[#2563EB]/60 rounded-xl overflow-hidden"
+                    >
+                      <MemoizedDocumentPreviewPanel
+                        variant="compact"
+                        document={selectedDocument}
+                        onPageChange={handlePageChange}
+                        headerActions={
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setPreviewMode('split')}
+                              aria-label="Split view"
+                              title="Split view"
+                              className="w-6 h-6 rounded-md text-white/50 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+                            >
+                              <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPreviewMode('lightbox')}
+                              aria-label="Open preview lightbox"
+                              title="Expand preview"
+                              className="w-6 h-6 rounded-md text-white/50 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+                            >
+                              <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </>
+                        }
+                      />
+                    </aside>
+                  }
+                  onDpiChange={handleDpiChange}
+                  onStartEngine={handleToggleServer}
+                  onOpenSettings={handleOpenSettings}
+                  onExportDocument={handleExportDocument}
+                  onRunDocumentExtraction={handleRunDocumentExtraction}
+                  onCancelExtraction={handleCancelExtraction}
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </main>
 
-        <BottomStatusBar serverStatus={serverStatus} backend={settings.backend} />
-      </div>
+      {isLightboxOpen && selectedDocument && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 animate-modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeLightbox();
+          }}
+        >
+          <div
+            ref={lightboxRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Document preview: ${selectedDocument.name}`}
+            tabIndex={-1}
+            className="w-full max-w-5xl h-[90vh] bg-[#121212] border border-white/[0.08] rounded-xl overflow-hidden flex flex-col shadow-[0_16px_48px_rgba(0,0,0,0.6)] animate-modal-window focus:outline-none"
+          >
+            <MemoizedDocumentPreviewPanel
+              variant="expanded"
+              document={selectedDocument}
+              onPageChange={handlePageChange}
+              headerActions={
+                <button
+                  type="button"
+                  onClick={closeLightbox}
+                  aria-label="Close preview"
+                  className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Close</span>
+                </button>
+              }
+            />
+          </div>
+        </div>
+      )}
+
+      {isDragOver && (selectedDocument !== null || currentTab === 'settings') && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-40 m-3 rounded-xl border-2 border-dashed border-[#2563EB] bg-[#2563EB]/10 flex items-center justify-center"
+        >
+          <div className="px-5 py-3 rounded-xl bg-[#121212]/95 border border-white/[0.10] text-[#F3F3F3] flex items-center gap-2.5 shadow-lg">
+            <Upload className="w-5 h-5 text-[#3B82F6]" aria-hidden="true" />
+            <span className="text-[14px] font-medium">Drop PDF or image files to add to Recents</span>
+          </div>
+        </div>
+      )}
 
       <ToastContainer />
     </div>

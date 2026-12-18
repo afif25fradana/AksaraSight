@@ -27,6 +27,7 @@ export function useSettings() {
   const [isDetectingHardware, setIsDetectingHardware] = useState(false);
   const mountedRef = useRef(true);
   const detectingRef = useRef(false);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const { toast } = useToastContext();
 
   useEffect(() => {
@@ -42,6 +43,7 @@ export function useSettings() {
       detectHardwareDefault().catch(() => null),
     ]).then(([loaded, hint]) => {
       if (!active) return;
+      settingsRef.current = loaded;
       setSettings(loaded);
       setHardwareHint(hint);
       setIsLoading(false);
@@ -62,6 +64,7 @@ export function useSettings() {
       try {
         const saved = await saveSettings(next);
         if (mountedRef.current) {
+          settingsRef.current = saved;
           setSettings(saved);
         }
         toast.success('Settings saved');
@@ -80,23 +83,26 @@ export function useSettings() {
 
   const handleDpiChange = useCallback(
     async (dpi: number) => {
-      const previous = settings;
-      const updated = { ...settings, dpi };
+      const previous = settingsRef.current;
+      const updated = { ...previous, dpi };
+      settingsRef.current = updated;
       setSettings(updated);
       try {
         const saved = await saveSettings(updated);
         if (mountedRef.current) {
+          settingsRef.current = saved;
           setSettings(saved);
         }
       } catch (err) {
         if (mountedRef.current) {
+          settingsRef.current = previous;
           setSettings(previous);
         }
         const msg = err instanceof Error ? err.message : String(err);
         toast.error(`Failed to update DPI: ${msg}`);
       }
     },
-    [settings, toast]
+    [toast]
   );
 
   const handleRedetectHardware = useCallback(async () => {

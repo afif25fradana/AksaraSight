@@ -113,3 +113,17 @@ export interface ToastItem {
   type: ToastType;
   message: string;
 }
+
+export function isNonTruncationPartial(doc: DocumentItem): boolean {
+  if (doc.status !== 'Truncated') return false;
+  const pages = Object.values(doc.pagesData || {});
+  if (pages.some((p) => Boolean(p.isTruncated))) return false;
+  const hasNonTruncPageIssue = pages.some(
+    (p) => !p.isTruncated && (Boolean(p.error) || p.status === 'PARTIAL' || p.status === 'FAILED')
+  );
+  if (hasNonTruncPageIssue) return true;
+  if (doc.statusNote && /truncat|token limit|ceiling reached/i.test(doc.statusNote)) {
+    return false;
+  }
+  return Boolean(doc.statusNote);
+}

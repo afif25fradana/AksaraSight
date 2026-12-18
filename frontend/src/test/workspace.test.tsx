@@ -1,12 +1,13 @@
+import { useRef, useState } from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
-import { FileQueuePanel } from '../components/workspace/FileQueuePanel';
+import { Sidebar } from '../components/workspace/Sidebar';
+import { IntakeView } from '../components/workspace/IntakeView';
 import { DocumentPreviewPanel } from '../components/workspace/DocumentPreviewPanel';
 import { ExtractedTextPanel } from '../components/workspace/ExtractedTextPanel';
-import { BottomStatusBar } from '../components/workspace/BottomStatusBar';
-import { TopNavBar } from '../components/workspace/TopNavBar';
 import { ExtractionOptionsPopover } from '../components/workspace/ExtractionOptionsPopover';
-import { QueueItemRow } from '../components/workspace/QueueItemRow';
+import { useFocusTrap } from '../hooks/useFocusTrap';
+import { resolveNextSelectedDocId } from '../hooks/useExtractionQueue';
 import type { DocumentItem } from '../types';
 
 const sampleDoc: DocumentItem = {
@@ -39,30 +40,95 @@ describe('Workspace Components', () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
-  it('renders FileQueuePanel without browser file input and triggers native picker', () => {
+
+  it('renders IntakeView without file input, triggers native picker, toggles mode/DPI pills, and shows offline engine note', () => {
     const onOpen = vi.fn();
-    const { container } = render(
-      <FileQueuePanel
-        documents={[]}
-        selectedDocId={null}
-        onSelectDoc={vi.fn()}
+    const onMode = vi.fn();
+    const onDpi = vi.fn();
+    const onStartEngine = vi.fn();
+
+    const { container, rerender } = render(
+      <IntakeView
+        selectedPromptMode="text"
+        selectedDpi={100}
+        isEngineOnline={false}
+        onPromptModeChange={onMode}
+        onDpiChange={onDpi}
         onOpenFilesDialog={onOpen}
-        onClearFinished={vi.fn()}
-        onOpenSettings={vi.fn()}
+        onStartEngine={onStartEngine}
       />
     );
+
     expect(container.querySelector('input[type="file"]')).toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: 'Add documents' }));
+    fireEvent.click(screen.getByRole('button', { name: /Drop PDF or image files here/i }));
     expect(onOpen).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Table' }));
+    expect(onMode).toHaveBeenCalledWith('table');
+
+    fireEvent.click(screen.getByRole('button', { name: '150 DPI' }));
+    expect(onDpi).toHaveBeenCalledWith(150);
+
+    expect(screen.getByText('Local OCR engine is offline.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Start Engine' }));
+    expect(onStartEngine).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <IntakeView
+        selectedPromptMode="formula"
+        selectedDpi={200}
+        isDragOver={true}
+        isEngineOnline={true}
+        onPromptModeChange={onMode}
+        onDpiChange={onDpi}
+        onOpenFilesDialog={onOpen}
+        onStartEngine={onStartEngine}
+      />
+    );
+
+    expect(screen.queryByText('Local OCR engine is offline.')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Formula' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '200 DPI' })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('renders DocumentPreviewPanel with aksara.localhost preview URL and pagination', () => {
+  it('renders DocumentPreviewPanel with aksara.localhost URL, variants, and Retry without mutating URL', () => {
     const onPageChange = vi.fn();
-    render(<DocumentPreviewPanel document={sampleDoc} onPageChange={onPageChange} />);
+    const { rerender, container } = render(
+      <DocumentPreviewPanel document={sampleDoc} onPageChange={onPageChange} />
+    );
     const img = screen.getByAltText('archive.pdf page 1') as HTMLImageElement;
     expect(img.src).toBe('http://aksara.localhost/preview/doc-123/1?dpi=100');
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     expect(onPageChange).toHaveBeenCalledWith(2);
+
+    // Simulate image error and Retry remount
+    fireEvent.error(img);
+    expect(screen.getByText('Preview raster could not be loaded.')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    const retriedImg = screen.getByAltText('archive.pdf page 1') as HTMLImageElement;
+    expect(retriedImg.src).toBe('http://aksara.localhost/preview/doc-123/1?dpi=100');
+
+    // Compact variant hides zoom controls and exposes headerActions
+    rerender(
+      <DocumentPreviewPanel
+        variant="compact"
+        document={sampleDoc}
+        onPageChange={onPageChange}
+        headerActions={<button type="button">Expand</button>}
+      />
+    );
+    expect(screen.getByRole('button', { name: 'Expand' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Zoom in' })).toBeNull();
+
+    // Expanded variant removes max-w-[560px] cap
+    rerender(
+      <DocumentPreviewPanel
+        variant="expanded"
+        document={sampleDoc}
+        onPageChange={onPageChange}
+      />
+    );
+    expect(container.querySelector('.max-w-\\[560px\\]')).toBeNull();
   });
 
   it('renders ExtractedTextPanel with only Formatted Preview and Raw Markdown tabs and Export menu for .docx and .md', () => {
@@ -168,24 +234,6 @@ describe('Workspace Components', () => {
       />
     );
     expect(screen.queryByRole('menu')).toBeNull();
-  });
-
-  it('renders BottomStatusBar with engine status and zero VRAM telemetry gauge', () => {
-    render(
-      <BottomStatusBar
-        serverStatus={{
-          status: 'READY',
-          message: 'Ready',
-          endpoint: 'http://127.0.0.1:8080/v1',
-          pid: 4242,
-          recent_logs: [],
-        }}
-        backend="cuda"
-      />
-    );
-    expect(screen.getByText('Engine Ready')).toBeInTheDocument();
-    expect(screen.getByText('PID 4242')).toBeInTheDocument();
-    expect(screen.queryByLabelText(/VRAM/i)).toBeNull();
   });
 
   it('shows blank/failed page states without falling back to full document text', () => {
@@ -322,12 +370,150 @@ describe('Workspace Components', () => {
     expect(img.className).not.toContain('opacity-0');
   });
 
-  it('renders TopNavBar STARTING, READY transitioning, and extracting disabled states accurately', () => {
+  it('renders Sidebar Recents statuses, actions, keyboard shortcuts, and Engine status/controls accurately', () => {
+    const onSelectTab = vi.fn();
+    const onToggleCollapse = vi.fn();
+    const onNewDocument = vi.fn();
+    const onSelectDoc = vi.fn();
+    const onClearFinished = vi.fn();
+    const onRetryDoc = vi.fn();
+    const onRemoveDoc = vi.fn();
+    const onCancelWait = vi.fn();
     const onToggleServer = vi.fn();
-    const { rerender } = render(
-      <TopNavBar
+    const onOpenLogsFolder = vi.fn();
+
+    const truncatedDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-trunc',
+      name: 'truncated.pdf',
+      status: 'Truncated',
+      statusNote: 'Output reached max token limit',
+      pagesData: {
+        1: { ...sampleDoc.pagesData[1], isTruncated: true },
+      },
+    };
+    const partialDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-partial',
+      name: 'partial.pdf',
+      status: 'Truncated',
+      statusNote: 'Some pages were truncated or partially extracted',
+      pagesData: {
+        1: { ...sampleDoc.pagesData[1], isTruncated: false, status: 'PARTIAL', error: 'Timeout' },
+      },
+    };
+    const processingDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-proc',
+      name: 'running.pdf',
+      status: 'Processing',
+      processedPages: 1,
+      pages: 2,
+    };
+    const waitingDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-wait',
+      name: 'queued.pdf',
+      status: 'Waiting',
+      queuePosition: 1,
+    };
+    const failedDoc: DocumentItem = {
+      ...sampleDoc,
+      id: 'doc-fail',
+      name: 'failed.pdf',
+      status: 'Failed',
+      statusNote: 'Engine exited unexpectedly',
+    };
+
+    const docs = [truncatedDoc, partialDoc, processingDoc, waitingDoc, failedDoc];
+
+    const { container, rerender } = render(
+      <Sidebar
+        activeTab="workspace"
+        isCollapsed={false}
+        documents={docs}
+        selectedDocId="doc-proc"
+        serverStatus={{
+          status: 'READY',
+          message: 'Ready',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: 4242,
+          recent_logs: [],
+        }}
+        backend="cuda"
+        isExtracting={true}
+        isTransitioning={false}
+        onSelectTab={onSelectTab}
+        onToggleCollapse={onToggleCollapse}
+        onNewDocument={onNewDocument}
+        onSelectDoc={onSelectDoc}
+        onClearFinished={onClearFinished}
+        onRetryDoc={onRetryDoc}
+        onRemoveDoc={onRemoveDoc}
+        onCancelWait={onCancelWait}
         onToggleServer={onToggleServer}
-        onOpenDataFolder={vi.fn()}
+        onOpenLogsFolder={onOpenLogsFolder}
+      />
+    );
+
+    expect(screen.getByText('Truncated · 2 pages')).toBeInTheDocument();
+    expect(screen.getByText('Partial · 2 pages')).toBeInTheDocument();
+    expect(screen.getByText('Processing 1 of 2')).toBeInTheDocument();
+    expect(screen.getByText('Waiting')).toBeInTheDocument();
+    expect(screen.getByText('Failed')).toBeInTheDocument();
+    expect(container.querySelector('.animate-shimmer')).not.toBeNull();
+    expect(screen.queryByLabelText(/VRAM/i)).toBeNull();
+
+    const statusRegion = screen.getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-label', expect.stringContaining('PID 4242'));
+    expect(statusRegion).toHaveAttribute('aria-label', expect.stringContaining('CUDA'));
+
+    const lockedStopBtn = screen.getByRole('button', {
+      name: 'Stop Engine (Disabled - Extraction in progress)',
+    });
+    expect(lockedStopBtn).toBeDisabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    expect(onClearFinished).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel wait for queued.pdf' }));
+    expect(onCancelWait).toHaveBeenCalledWith('doc-wait');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry failed.pdf' }));
+    expect(onRetryDoc).toHaveBeenCalledWith('doc-fail');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove failed.pdf' }));
+    expect(onRemoveDoc).toHaveBeenCalledWith('doc-fail');
+    expect(onSelectDoc).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    expect(onNewDocument).toHaveBeenCalledTimes(1);
+
+    // Keyboard shortcuts
+    fireEvent.keyDown(window, { key: '1', ctrlKey: true });
+    expect(onSelectTab).toHaveBeenCalledWith('workspace');
+    fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+    expect(onSelectTab).toHaveBeenCalledWith('settings');
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
+    expect(onToggleCollapse).toHaveBeenCalledTimes(1);
+    fireEvent.keyDown(window, { key: 'L', ctrlKey: true, shiftKey: true });
+    expect(onOpenLogsFolder).toHaveBeenCalledTimes(1);
+
+    // Shortcuts ignored inside inputs
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    fireEvent.keyDown(input, { key: 'b', ctrlKey: true });
+    expect(onToggleCollapse).toHaveBeenCalledTimes(1);
+    document.body.removeChild(input);
+
+    // STARTING state
+    rerender(
+      <Sidebar
+        activeTab="workspace"
+        isCollapsed={true}
+        documents={docs}
+        selectedDocId={null}
         serverStatus={{
           status: 'STARTING',
           message: 'Starting...',
@@ -335,22 +521,32 @@ describe('Workspace Components', () => {
           pid: null,
           recent_logs: [],
         }}
+        backend="cuda"
         isExtracting={false}
         isTransitioning={true}
+        onSelectTab={onSelectTab}
+        onToggleCollapse={onToggleCollapse}
+        onNewDocument={onNewDocument}
+        onSelectDoc={onSelectDoc}
+        onClearFinished={onClearFinished}
+        onRetryDoc={onRetryDoc}
+        onRemoveDoc={onRemoveDoc}
+        onCancelWait={onCancelWait}
+        onToggleServer={onToggleServer}
+        onOpenLogsFolder={onOpenLogsFolder}
       />
     );
+    expect(screen.queryByText('Recents')).toBeNull();
+    expect(screen.getByRole('button', { name: 'New' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Starting Engine' })).toBeDisabled();
 
-    const startingBtn = screen.getByRole('button', { name: 'Starting Engine' });
-    expect(startingBtn).toHaveTextContent('Starting...');
-    expect(screen.queryByText('Stopping...')).toBeNull();
-    expect(startingBtn).toBeDisabled();
-    fireEvent.click(startingBtn);
-    expect(onToggleServer).not.toHaveBeenCalled();
-
+    // READY stopping state + ERROR message tooltip
     rerender(
-      <TopNavBar
-        onToggleServer={onToggleServer}
-        onOpenDataFolder={vi.fn()}
+      <Sidebar
+        activeTab="workspace"
+        isCollapsed={false}
+        documents={[]}
+        selectedDocId={null}
         serverStatus={{
           status: 'READY',
           message: 'Ready',
@@ -358,36 +554,57 @@ describe('Workspace Components', () => {
           pid: 1001,
           recent_logs: [],
         }}
+        backend="vulkan"
         isExtracting={false}
         isTransitioning={true}
+        onSelectTab={onSelectTab}
+        onToggleCollapse={onToggleCollapse}
+        onNewDocument={onNewDocument}
+        onSelectDoc={onSelectDoc}
+        onClearFinished={onClearFinished}
+        onRetryDoc={onRetryDoc}
+        onRemoveDoc={onRemoveDoc}
+        onCancelWait={onCancelWait}
+        onToggleServer={onToggleServer}
+        onOpenLogsFolder={onOpenLogsFolder}
       />
     );
-
-    const stoppingBtn = screen.getByRole('button', { name: 'Stopping Engine' });
-    expect(stoppingBtn).toHaveTextContent('Stopping...');
-    expect(stoppingBtn).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Stopping Engine' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Clear' })).toBeNull();
 
     rerender(
-      <TopNavBar
-        onToggleServer={onToggleServer}
-        onOpenDataFolder={vi.fn()}
+      <Sidebar
+        activeTab="workspace"
+        isCollapsed={false}
+        documents={[]}
+        selectedDocId={null}
         serverStatus={{
-          status: 'READY',
-          message: 'Ready',
+          status: 'ERROR',
+          message: 'CUDA OOM crash',
           endpoint: 'http://127.0.0.1:8080/v1',
-          pid: 1001,
+          pid: null,
           recent_logs: [],
         }}
-        isExtracting={true}
+        backend="cuda"
+        isExtracting={false}
         isTransitioning={false}
+        onSelectTab={onSelectTab}
+        onToggleCollapse={onToggleCollapse}
+        onNewDocument={onNewDocument}
+        onSelectDoc={onSelectDoc}
+        onClearFinished={onClearFinished}
+        onRetryDoc={onRetryDoc}
+        onRemoveDoc={onRemoveDoc}
+        onCancelWait={onCancelWait}
+        onToggleServer={onToggleServer}
+        onOpenLogsFolder={onOpenLogsFolder}
       />
     );
-
-    const lockedStopBtn = screen.getByRole('button', {
-      name: 'Stop Engine (Disabled - Extraction in progress)',
-    });
-    expect(lockedStopBtn).toBeDisabled();
-    expect(lockedStopBtn).toHaveTextContent('Stop Engine');
+    expect(screen.getByRole('status')).toHaveAttribute(
+      'title',
+      expect.stringContaining('CUDA OOM crash')
+    );
+    expect(screen.getByRole('button', { name: 'Start Engine' })).toBeEnabled();
   });
 
   it('supports keyboard navigation, Escape focus return, Recommended badge, and Syncs with Settings in ExtractionOptionsPopover', () => {
@@ -511,90 +728,6 @@ describe('Workspace Components', () => {
     expect(onRunDocumentExtraction).toHaveBeenCalledWith('doc-queued-target', 'text', 150);
   });
 
-  it('distinguishes Truncated vs Partial badges, renders Processing shimmer, and shows Remove on Failed card in QueueItemRow', () => {
-    const onSelectDoc = vi.fn();
-    const onRetryDoc = vi.fn();
-    const onRemoveDoc = vi.fn();
-
-    const truncatedDoc: DocumentItem = {
-      ...sampleDoc,
-      id: 'doc-trunc',
-      status: 'Truncated',
-      statusNote: 'Output reached max token limit',
-      pagesData: {
-        1: { ...sampleDoc.pagesData[1], isTruncated: true },
-      },
-    };
-
-    const partialDoc: DocumentItem = {
-      ...sampleDoc,
-      id: 'doc-partial',
-      status: 'Truncated',
-      statusNote: 'Some pages were truncated or partially extracted',
-      pagesData: {
-        1: { ...sampleDoc.pagesData[1], isTruncated: false, status: 'PARTIAL', error: 'Timeout' },
-      },
-    };
-
-    const processingDoc: DocumentItem = {
-      ...sampleDoc,
-      id: 'doc-proc',
-      status: 'Processing',
-      processedPages: 1,
-      pages: 2,
-    };
-
-    const failedDoc: DocumentItem = {
-      ...sampleDoc,
-      id: 'doc-fail',
-      status: 'Failed',
-      statusNote: 'Engine exited unexpectedly',
-    };
-
-    const { container } = render(
-      <div role="list">
-        <QueueItemRow
-          doc={truncatedDoc}
-          isSelected={false}
-          onSelectDoc={onSelectDoc}
-          onOpenSettings={vi.fn()}
-        />
-        <QueueItemRow
-          doc={partialDoc}
-          isSelected={false}
-          onSelectDoc={onSelectDoc}
-          onOpenSettings={vi.fn()}
-        />
-        <QueueItemRow
-          doc={processingDoc}
-          isSelected={true}
-          onSelectDoc={onSelectDoc}
-          onOpenSettings={vi.fn()}
-        />
-        <QueueItemRow
-          doc={failedDoc}
-          isSelected={false}
-          onSelectDoc={onSelectDoc}
-          onOpenSettings={vi.fn()}
-          onRetryDoc={onRetryDoc}
-          onRemoveDoc={onRemoveDoc}
-        />
-      </div>
-    );
-
-    expect(screen.getByText('Truncated · 2 pages')).toBeInTheDocument();
-    expect(screen.getByText('Partial · 2 pages')).toBeInTheDocument();
-    expect(screen.getByText('Processing 1 of 2')).toBeInTheDocument();
-    expect(container.querySelector('.animate-shimmer')).not.toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(onRetryDoc).toHaveBeenCalledWith('doc-fail');
-
-    fireEvent.click(screen.getByRole('button', { name: 'Remove' }));
-    expect(onRemoveDoc).toHaveBeenCalledWith('doc-fail');
-    expect(onSelectDoc).not.toHaveBeenCalled();
-  });
-
   it('renders height-locked disabled toolbar in DocumentPreviewPanel empty state', () => {
     render(<DocumentPreviewPanel document={null} onPageChange={vi.fn()} />);
 
@@ -606,5 +739,56 @@ describe('Workspace Components', () => {
     expect(within(emptySection).getByText('Next')).toBeInTheDocument();
     expect(within(emptySection).getByText('Fit')).toBeInTheDocument();
     expect(within(emptySection).queryAllByRole('button')).toHaveLength(0);
+  });
+
+  it('guards useFocusTrap Escape handler against defaultPrevented events and restores focus on close', () => {
+    function TrapHarness() {
+      const [open, setOpen] = useState(false);
+      const triggerRef = useRef<HTMLButtonElement>(null);
+      const trapRef = useFocusTrap<HTMLDivElement>(open, () => setOpen(false));
+      return (
+        <div>
+          <button ref={triggerRef} type="button" onClick={() => setOpen(true)}>
+            Open Dialog
+          </button>
+          {open && (
+            <div ref={trapRef} role="dialog" aria-modal="true" tabIndex={-1}>
+              <button type="button" onClick={() => setOpen(false)}>
+                Close Dialog
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    render(<TrapHarness />);
+    const trigger = screen.getByRole('button', { name: 'Open Dialog' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    const preventedEvent = new KeyboardEvent('keydown', { key: 'Escape', cancelable: true });
+    preventedEvent.preventDefault();
+    window.dispatchEvent(preventedEvent);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('preserves explicit Intake View (null) in resolveNextSelectedDocId across background queue updates', () => {
+    const docs = [sampleDoc, { ...sampleDoc, id: 'doc-456', name: 'second.pdf' }];
+    // Explicit Intake View stays null on background updates
+    expect(resolveNextSelectedDocId(null, docs, false)).toBeNull();
+    // Initial hydration auto-selects first doc when available
+    expect(resolveNextSelectedDocId(null, docs, true)).toBe('doc-123');
+    // Keeps current selection if still present
+    expect(resolveNextSelectedDocId('doc-456', docs, false)).toBe('doc-456');
+    // Falls back to first doc if selected doc was removed
+    expect(resolveNextSelectedDocId('doc-removed', docs, false)).toBe('doc-123');
+    // Falls back to null when queue becomes empty
+    expect(resolveNextSelectedDocId('doc-123', [], false)).toBeNull();
   });
 });

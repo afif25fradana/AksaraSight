@@ -36,7 +36,3 @@ export async function saveExportDialog(
     ],
   });
 }
-
-export async function saveMarkdownDialog(docName: string): Promise<string | null> {
-  return saveExportDialog(docName, 'md');
-}

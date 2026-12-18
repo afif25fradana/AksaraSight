@@ -372,13 +372,12 @@ describe('App Tauri IPC Integration', () => {
     });
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Extraction Options' }));
-    fireEvent.click(screen.getByText('High Detail (150 DPI)'));
+    fireEvent.click(screen.getByRole('button', { name: '150 DPI' }));
 
     await waitFor(() => {
       expect(screen.getByText('Failed to update DPI: Disk write protected')).toBeInTheDocument();
     });
-    expect(screen.getByText('100 DPI')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '100 DPI' })).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('cleans up ToastContext timers on manual dismiss, eviction, and unmount', () => {
@@ -523,5 +522,116 @@ describe('App Tauri IPC Integration', () => {
 
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'stop_server')).toBe(false);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'start_server')).toBe(false);
+  });
+
+  it('carries lifted prompt mode from IntakeView to Result View, preserves explicit + New Intake View on queue updates, and restores focus after Lightbox Escape', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('get_settings', undefined);
+      expect(invokeMock).toHaveBeenCalledWith('list_documents', undefined);
+      expect(dragDropHandlers.size).toBeGreaterThan(0);
+    });
+
+    // Select Table mode in IntakeView before dropping a new file
+    fireEvent.click(screen.getByRole('button', { name: 'Table' }));
+    expect(screen.getByRole('button', { name: 'Table' })).toHaveAttribute('aria-pressed', 'true');
+
+    await act(async () => {
+      emitDragDropEvent({
+        type: 'drop',
+        paths: ['C:\\docs\\invoice.pdf'],
+        position: { x: 0, y: 0 },
+      });
+    });
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('register_documents', {
+        paths: ['C:\\docs\\invoice.pdf'],
+      });
+    });
+
+    // Backend queue-updated arrives with default promptMode 'text' and status 'Not extracted'
+    await act(async () => {
+      emitListenEvent('queue-updated', [
+        {
+          id: 'doc-99',
+          name: 'invoice.pdf',
+          path: 'C:\\docs\\invoice.pdf',
+          pages: 1,
+          processedPages: 0,
+          currentPage: 1,
+          size: '512 KB',
+          status: 'Not extracted',
+          statusNote: null,
+          extractedText: '',
+          pagesData: {},
+          promptMode: 'text',
+          queuePosition: null,
+        },
+      ]);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Extraction Options' })).toBeInTheDocument();
+    });
+
+    // Selected prompt mode must remain 'table' (Single Table Crop)
+    expect(screen.getByRole('button', { name: 'Extraction Options' })).toHaveTextContent(
+      'Single Table Crop'
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Extract Document' }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('enqueue_extraction', {
+        docId: 'doc-99',
+        promptMode: 'table',
+        dpi: 100,
+      });
+    });
+
+    // Open Lightbox and verify Escape closes dialog and restores focus to trigger
+    const lightboxTrigger = screen.getByRole('button', { name: 'Open preview lightbox' });
+    lightboxTrigger.focus();
+    fireEvent.click(lightboxTrigger);
+    expect(screen.getByRole('dialog', { name: /Document preview: invoice\.pdf/i })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: /Document preview: invoice\.pdf/i })).toBeNull();
+    expect(lightboxTrigger).toHaveFocus();
+
+    // Switching away from Workspace resets Lightbox so it does not reopen on return
+    fireEvent.click(lightboxTrigger);
+    expect(screen.getByRole('dialog', { name: /Document preview: invoice\.pdf/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    expect(screen.queryByRole('dialog', { name: /Document preview: invoice\.pdf/i })).toBeNull();
+    fireEvent.click(screen.getByText('invoice.pdf'));
+    expect(screen.getByRole('button', { name: 'Open preview lightbox' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /Document preview: invoice\.pdf/i })).toBeNull();
+
+    // Click + New to enter Intake View and emit queue-updated with existing docs
+    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    expect(screen.getByRole('button', { name: /Drop PDF or image files here/i })).toBeInTheDocument();
+
+    await act(async () => {
+      emitListenEvent('queue-updated', [
+        {
+          id: 'doc-99',
+          name: 'invoice.pdf',
+          path: 'C:\\docs\\invoice.pdf',
+          pages: 1,
+          processedPages: 1,
+          currentPage: 1,
+          size: '512 KB',
+          status: 'Done',
+          statusNote: null,
+          extractedText: '# Invoice',
+          pagesData: {},
+          promptMode: 'table',
+          queuePosition: null,
+        },
+      ]);
+    });
+
+    // Explicit Intake View must remain open
+    expect(screen.getByRole('button', { name: /Drop PDF or image files here/i })).toBeInTheDocument();
   });
 });

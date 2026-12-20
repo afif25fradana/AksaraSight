@@ -318,4 +318,43 @@ describe('SettingsView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
     expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ two_stage_layout: false }));
   });
+
+  it('invokes folder action tiles and omits legacy color tokens across default, progress, and dialog states', () => {
+    const onOpenDataFolder = vi.fn();
+    const onOpenLogsFolder = vi.fn();
+    const { container } = renderSettings({
+      onOpenDataFolder,
+      onOpenLogsFolder,
+      downloadSnapshot: {
+        runtime_installed: { cuda: true, vulkan: false, cpu: false },
+        active_backend: 'cuda',
+        vlm_installed: false,
+        layout_installed: false,
+        layout_corrupt: null,
+        active_downloads: {},
+      },
+      progressByTarget: {
+        vlm_model: {
+          target: 'vlm_model',
+          stage: 'Downloading PaddleOCR-VL',
+          current_file: 'PaddleOCR-VL-1.6-Q4_K_M.gguf',
+          bytes_downloaded: 524288,
+          total_bytes: 1048576,
+          percent: 50,
+          done: false,
+          error: null,
+        },
+      },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Data Folder' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Logs Folder' }));
+    expect(onOpenDataFolder).toHaveBeenCalledTimes(1);
+    expect(onOpenLogsFolder).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: /^Reinstall$/i }));
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    expect(container.innerHTML).not.toMatch(/#(?:202020|272727|2d2d2d|0091e6|60cdff|4cc2ff)/i);
+  });
 });

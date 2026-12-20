@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { TableRenderer } from './TableRenderer';
 import { FormulaRenderer } from './FormulaRenderer';
+import { renderInlineMath, tokenizeMathSpans } from './mathUtils';
 
 interface MarkdownRendererProps {
   content: string;
@@ -10,7 +11,7 @@ interface MarkdownRendererProps {
 }
 
 const LATEX_ENV_OR_CMD_RE =
-  /^\\(?:begin\{|\[|frac\b|sum\b|int\b|prod\b|sqrt\b|lim\b|alpha\b|beta\b|gamma\b|theta\b|lambda\b|sigma\b|omega\b|Delta\b|Sigma\b|Omega\b|mathbb\b|mathcal\b|mathrm\b|mathbf\b|left\b|right\b|text\b)/;
+  /^\\(?:begin\{|frac\b|sum\b|int\b|prod\b|sqrt\b|lim\b|alpha\b|beta\b|gamma\b|theta\b|lambda\b|sigma\b|omega\b|Delta\b|Sigma\b|Omega\b|mathbb\b|mathcal\b|mathrm\b|mathbf\b|left\b|right\b|text\b)/;
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   content,
@@ -40,7 +41,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     let htmlTableBuffer: string[] = [];
     let inHtmlTable = false;
     let mathBuffer: string[] = [];
-    let inMathBlock = false;
+    let mathBlockEndDelim: '$$' | '\\]' | null = null;
 
     const flushTable = (key: string) => {
       if (tableBuffer.length === 0) return;
@@ -62,22 +63,22 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
 
     const flushMathBlock = (key: string) => {
       if (mathBuffer.length === 0) {
-        inMathBlock = false;
+        mathBlockEndDelim = null;
         return;
       }
       elements.push(
         <FormulaRenderer key={key} latex={mathBuffer.join('\n')} variant={variant} />
       );
       mathBuffer = [];
-      inMathBlock = false;
+      mathBlockEndDelim = null;
     };
 
     lines.forEach((line, index) => {
       const trimmed = line.trim();
 
-      if (inMathBlock) {
+      if (mathBlockEndDelim !== null) {
         mathBuffer.push(line);
-        if (trimmed.endsWith('$$')) {
+        if (trimmed.endsWith(mathBlockEndDelim)) {
           flushMathBlock(`formula-${index}`);
         }
         return;
@@ -105,33 +106,36 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         flushTable(`table-${index}`);
       }
 
-      if (trimmed.startsWith('$$')) {
-        if (trimmed.endsWith('$$') && trimmed.length > 4) {
-          elements.push(
-            <FormulaRenderer key={`formula-${index}`} latex={trimmed} variant={variant} />
-          );
-        } else {
-          inMathBlock = true;
-          mathBuffer.push(line);
-        }
-        return;
-      }
-
       if (!trimmed) {
         elements.push(<div key={`empty-${index}`} className="h-2.5" />);
         return;
       }
 
+      const segments = tokenizeMathSpans(trimmed);
+
       if (
-        (trimmed.startsWith('\\[') && trimmed.endsWith('\\]') && trimmed.length > 4) ||
-        (!trimmed.startsWith('$$') &&
-          trimmed.startsWith('$') &&
-          trimmed.endsWith('$') &&
-          trimmed.length > 2) ||
-        LATEX_ENV_OR_CMD_RE.test(trimmed) ||
-        trimmed.includes('\\text{') ||
-        trimmed.includes('\\sum') ||
-        trimmed.includes('\\frac')
+        trimmed.startsWith('$$') &&
+        (trimmed.length === 2 || !trimmed.endsWith('$$')) &&
+        segments.every((seg) => seg.type === 'text')
+      ) {
+        mathBlockEndDelim = '$$';
+        mathBuffer.push(line);
+        return;
+      }
+
+      if (
+        trimmed.startsWith('\\[') &&
+        !trimmed.endsWith('\\]') &&
+        segments.every((seg) => seg.type === 'text')
+      ) {
+        mathBlockEndDelim = '\\]';
+        mathBuffer.push(line);
+        return;
+      }
+
+      if (
+        (segments.length === 1 && segments[0].type === 'math') ||
+        LATEX_ENV_OR_CMD_RE.test(trimmed)
       ) {
         elements.push(
           <FormulaRenderer key={`formula-${index}`} latex={trimmed} variant={variant} />
@@ -147,7 +151,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
               isPaper ? 'text-neutral-950' : 'text-[#F3F3F3]'
             } mt-3 mb-1`}
           >
-            {trimmed.replace('### ', '')}
+            {renderInlineMath(trimmed.replace('### ', ''))}
           </h4>
         );
       } else if (trimmed.startsWith('## ')) {
@@ -160,7 +164,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 : 'text-[#F3F3F3] border-white/[0.04]'
             } mt-3.5 mb-1.5 border-b pb-1`}
           >
-            {trimmed.replace('## ', '')}
+            {renderInlineMath(trimmed.replace('## ', ''))}
           </h3>
         );
       } else if (trimmed.startsWith('# ')) {
@@ -171,7 +175,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
               isPaper ? 'text-neutral-950' : 'text-[#F3F3F3]'
             } mt-4 mb-2`}
           >
-            {trimmed.replace('# ', '')}
+            {renderInlineMath(trimmed.replace('# ', ''))}
           </h2>
         );
       } else if (trimmed.startsWith('---')) {
@@ -189,7 +193,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
               isPaper ? 'text-neutral-800' : 'text-[#F3F3F3]'
             } mb-1`}
           >
-            {trimmed}
+            {renderInlineMath(trimmed)}
           </p>
         );
       }
@@ -201,7 +205,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     if (inHtmlTable || htmlTableBuffer.length > 0) {
       flushHtmlTable('html-table-end');
     }
-    if (inMathBlock || mathBuffer.length > 0) {
+    if (mathBlockEndDelim !== null || mathBuffer.length > 0) {
       flushMathBlock('formula-end');
     }
 

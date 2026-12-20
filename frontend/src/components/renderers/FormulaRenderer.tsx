@@ -1,7 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
-import katex from 'katex';
-import 'katex/dist/katex.min.css';
 import { Code, Eye, Check, Copy } from 'lucide-react';
+import { renderKatexToString, stripOuterMathDelimiters } from './mathUtils';
 
 interface FormulaRendererProps {
   latex: string;
@@ -28,33 +27,12 @@ export const FormulaRenderer: React.FC<FormulaRendererProps> = ({
     };
   }, []);
 
-  const cleanLatex = useMemo(() => {
-    let expr = latex.trim();
-    if (expr.startsWith('$$') && expr.endsWith('$$') && expr.length > 4) {
-      expr = expr.slice(2, -2).trim();
-    } else if (expr.startsWith('\\[') && expr.endsWith('\\]') && expr.length > 4) {
-      expr = expr.slice(2, -2).trim();
-    } else if (expr.startsWith('$') && expr.endsWith('$') && expr.length > 2) {
-      expr = expr.slice(1, -1).trim();
-    }
-    return expr;
-  }, [latex]);
+  const cleanLatex = useMemo(() => stripOuterMathDelimiters(latex), [latex]);
 
-  const renderedHtml = useMemo(() => {
-    try {
-      return katex.renderToString(cleanLatex, {
-        displayMode,
-        throwOnError: false,
-        strict: false,
-        trust: false,
-        maxSize: 10,
-        maxExpand: 1000,
-        output: 'htmlAndMathml',
-      });
-    } catch {
-      return null;
-    }
-  }, [cleanLatex, displayMode]);
+  const renderedHtml = useMemo(
+    () => renderKatexToString(cleanLatex, displayMode),
+    [cleanLatex, displayMode]
+  );
 
   const handleCopy = async () => {
     try {

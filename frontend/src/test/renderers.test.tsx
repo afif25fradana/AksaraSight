@@ -92,4 +92,127 @@ describe('OCR Output Renderers', () => {
       unmount();
     }
   });
+
+  it('strips \\(...\\) delimiters in FormulaRenderer and renders without KaTeX errors', () => {
+    const { container } = render(
+      <FormulaRenderer latex={'\\( l_{rate} = d_{\\text{model}}^{-0.5} \\)'} />
+    );
+    expect(container.querySelectorAll('.katex')).toHaveLength(1);
+    expect(container.querySelectorAll('.katex-error')).toHaveLength(0);
+    fireEvent.click(screen.getByTitle('View LaTeX Source'));
+    expect(screen.getByText('l_{rate} = d_{\\text{model}}^{-0.5}')).toBeInTheDocument();
+  });
+
+  it('renders prose paragraphs containing inline \\(...\\) math instead of a formula card', () => {
+    const footnote =
+      '\\(^{4}\\)To illustrate why the dot products get large, assume that the components of q and k are independent random variables with mean 0 and variance 1. Then their dot product, \\(q \\cdot k = \\sum_{i=1}^{d_k} q_i k_i \\), has mean 0 and variance \\(d_k\\).';
+    const { container } = render(<MarkdownRenderer content={footnote} />);
+    expect(screen.queryByText('Mathematical Formula')).toBeNull();
+    expect(container.querySelectorAll('p')).toHaveLength(1);
+    expect(container.querySelectorAll('.katex')).toHaveLength(3);
+    expect(container.querySelectorAll('.katex-error')).toHaveLength(0);
+  });
+
+  it('distinguishes standalone \\(...\\) formulas from multi-span prose paragraphs', () => {
+    const standalone = render(<MarkdownRenderer content={'\\(E = mc^2\\)'} />);
+    expect(screen.getByText('Mathematical Formula')).toBeInTheDocument();
+    expect(standalone.container.querySelectorAll('.katex')).toHaveLength(1);
+    expect(standalone.container.querySelectorAll('.katex-error')).toHaveLength(0);
+    standalone.unmount();
+
+    for (const line of ['\\(a\\) and \\(b\\)', '$x$ equals $y$']) {
+      const { container, unmount } = render(<MarkdownRenderer content={line} />);
+      expect(screen.queryByText('Mathematical Formula')).toBeNull();
+      expect(container.querySelectorAll('p')).toHaveLength(1);
+      expect(container.querySelectorAll('.katex')).toHaveLength(2);
+      expect(container.querySelectorAll('.katex-error')).toHaveLength(0);
+      unmount();
+    }
+  });
+
+  it('buffers multi-line \\[ ... \\] blocks into a single FormulaRenderer', () => {
+    const { container } = render(<MarkdownRenderer content={'\\[\n\\frac{a}{b}\n\\]'} />);
+    expect(screen.getAllByText('Mathematical Formula')).toHaveLength(1);
+    expect(container.querySelectorAll('.katex')).toHaveLength(1);
+    expect(container.querySelectorAll('.katex-error')).toHaveLength(0);
+  });
+
+  it('falls back to plain paragraphs for empty, unclosed, and escaped math delimiters', () => {
+    const cases = ['\\(\\)', '\\( x + 1', '\\\\(not math\\\\)', '\\$5 and \\$10'];
+    for (const text of cases) {
+      const { container, unmount } = render(<MarkdownRenderer content={text} />);
+      expect(screen.queryByText('Mathematical Formula')).toBeNull();
+      expect(container.querySelectorAll('p')).toHaveLength(1);
+      expect(container.querySelectorAll('.katex')).toHaveLength(0);
+      expect(container.querySelectorAll('.katex-error')).toHaveLength(0);
+      unmount();
+    }
+  });
+
+  it('renders inline math in headings without .katex-display and preserves currency text', () => {
+    const md = '## Loss \\(\\mathcal{L}\\) and \\[x^2\\]\n\nTotal is $10 and $20 (or $10-$20).';
+    const { container } = render(<MarkdownRenderer content={md} />);
+    const heading = container.querySelector('h3');
+    expect(heading).not.toBeNull();
+    expect(heading?.querySelectorAll('.katex')).toHaveLength(2);
+    expect(heading?.querySelectorAll('.katex-display')).toHaveLength(0);
+
+    const paragraph = container.querySelector('p');
+    expect(paragraph?.textContent).toBe('Total is $10 and $20 (or $10-$20).');
+    expect(paragraph?.querySelectorAll('.katex')).toHaveLength(0);
+  });
+
+  it('blocks XSS payloads in prose and KaTeX \\href links', () => {
+    const payload = '<img src=x onerror=alert(1)> \\(\\href{javascript:alert(1)}{click}\\)';
+    const { container } = render(<MarkdownRenderer content={payload} />);
+    expect(container.querySelectorAll('img')).toHaveLength(0);
+    expect(container.querySelectorAll('a')).toHaveLength(0);
+  });
+
+  it('renders inline math in TableRenderer without display mode, blocks XSS, and preserves plain CSV/TSV copy', () => {
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const html =
+      '<table><tbody><tr><td>Line 1 \\(d_k\\) $$y$$<br />Line 2 <img src=x onerror=alert(1)></td></tr></tbody></table>';
+    const { container } = render(<TableRenderer tableHtml={html} />);
+    const cell = container.querySelector('td');
+    expect(cell).not.toBeNull();
+    expect(cell?.className).toContain('whitespace-pre-line');
+    expect(cell?.querySelectorAll('.katex')).toHaveLength(2);
+    expect(cell?.querySelectorAll('.katex-display')).toHaveLength(0);
+    expect(container.querySelectorAll('img')).toHaveLength(0);
+
+    fireEvent.click(screen.getByTitle('Copy table as TSV (Excel/Sheets)'));
+    expect(writeTextMock).toHaveBeenCalledWith('Line 1 \\(d_k\\) $$y$$ Line 2');
+
+    fireEvent.click(screen.getByTitle('Copy table as CSV'));
+    expect(writeTextMock).toHaveBeenCalledWith('"Line 1 \\(d_k\\) $$y$$\nLine 2"');
+  });
+
+  it('does not swallow following lines after empty single-line \\[\\] or $$  $$ delimiters', () => {
+    for (const emptyDelim of ['\\[\\]', '$$  $$']) {
+      const { container, unmount } = render(
+        <MarkdownRenderer content={`${emptyDelim}\nFollowing paragraph.`} />
+      );
+      expect(screen.queryByText('Mathematical Formula')).toBeNull();
+      expect(screen.getByText('Following paragraph.').tagName).toBe('P');
+      expect(container.querySelectorAll('.katex')).toHaveLength(0);
+      unmount();
+    }
+  });
+
+  it('does not let an unclosed currency $ steal the second $ from an inline $$...$$ span', () => {
+    const { container } = render(<MarkdownRenderer content={'Cost $5 and $$x^2$$.'} />);
+    expect(screen.queryByText('Mathematical Formula')).toBeNull();
+    const paragraph = container.querySelector('p');
+    expect(paragraph).not.toBeNull();
+    expect(paragraph?.textContent).toContain('Cost $5 and ');
+    expect(paragraph?.querySelectorAll('.katex')).toHaveLength(1);
+    expect(paragraph?.querySelectorAll('.katex-display')).toHaveLength(0);
+    expect(paragraph?.querySelectorAll('.katex-error')).toHaveLength(0);
+  });
 });

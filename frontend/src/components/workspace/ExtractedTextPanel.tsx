@@ -155,6 +155,15 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
         document.status === 'Truncated' ||
         currentPage <= processedPages)
   );
+  const canTriggerFromEmptyState = Boolean(
+    isEngineOnline &&
+      !isEmptyState &&
+      !isTotalFailure &&
+      !isCurrentPageViewedProcessed &&
+      !isDocOwnerOfRunningJob &&
+      document?.status !== 'Processing' &&
+      document?.status !== 'Waiting'
+  );
 
   const currentTextContent = useMemo(() => {
     if (!document) return '';
@@ -227,79 +236,81 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
             onClose={() => setShowExtractionOptions(false)}
           />
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {!isEngineOnline ? (
-              <button
-                className="h-8 px-2.5 rounded-md text-white/35 cursor-not-allowed font-medium text-xs"
-                disabled
-                type="button"
-                aria-label="Extraction disabled because engine is offline"
-              >
-                Extract Document
-              </button>
-            ) : isEmptyState ? (
-              <button
-                className="h-8 px-2.5 text-white/35 rounded-md text-xs font-medium cursor-not-allowed"
-                disabled
-                type="button"
-                aria-label="Extraction disabled because no document is selected"
-              >
-                Extract Document
-              </button>
-            ) : isDocOwnerOfRunningJob ? (
-              <button
-                onClick={() => onCancelExtraction(document.id)}
-                className="h-8 px-2.5 bg-red-500/10 hover:bg-red-500/15 text-red-300 font-medium text-xs rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none transition-colors"
-                type="button"
-                aria-label="Cancel extraction"
-              >
-                <Ban className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Cancel extraction</span>
-              </button>
-            ) : document.status === 'Waiting' ? (
-              <div className="flex items-center gap-1">
-                <span className="h-8 px-2.5 bg-[#1E1E1E] text-[#E5E5E5] rounded-md text-xs font-medium flex items-center gap-1.5">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB]" />
-                  <span>Queued #{document.queuePosition || 1}</span>
-                </span>
+          {!canTriggerFromEmptyState && (
+            <div className="flex items-center gap-1.5 shrink-0">
+              {!isEngineOnline ? (
                 <button
+                  className="h-8 px-2.5 rounded-md text-white/35 cursor-not-allowed font-medium text-xs"
+                  disabled
                   type="button"
-                  onClick={() => onCancelExtraction(document.id)}
-                  className="h-8 px-2 text-white/55 hover:text-red-400 rounded-md text-xs font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
-                  aria-label="Cancel queued extraction"
+                  aria-label="Extraction disabled because engine is offline"
                 >
-                  Cancel
+                  Extract Document
                 </button>
-              </div>
-            ) : isAnotherJobRunning && document.status === 'Not extracted' ? (
-              <button
-                onClick={() => onRunDocumentExtraction(document.id, taskMode, selectedDpi)}
-                className="h-8 px-3 bg-[#2563EB] hover:bg-[#3B82F6] text-white font-medium text-xs rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
-                type="button"
-                aria-label="Add to Queue"
-              >
-                <ListPlus className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Add to Queue</span>
-              </button>
-            ) : (
-              <button
-                onClick={() => onRunDocumentExtraction(document.id, taskMode, selectedDpi)}
-                className={`h-8 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors ${
-                  hasExtractedContent
-                    ? 'text-[#E5E5E5] hover:bg-white/[0.06]'
-                    : 'bg-[#2563EB] hover:bg-[#3B82F6] text-white px-3'
-                }`}
-                type="button"
-                aria-label={hasExtractedContent ? 'Re-extract' : 'Extract Document'}
-              >
-                <ScanText
-                  className={`w-3.5 h-3.5 ${hasExtractedContent ? 'text-white/60' : ''}`}
-                  aria-hidden="true"
-                />
-                <span>{hasExtractedContent ? 'Re-extract' : 'Extract Document'}</span>
-              </button>
-            )}
-          </div>
+              ) : isEmptyState ? (
+                <button
+                  className="h-8 px-2.5 text-white/35 rounded-md text-xs font-medium cursor-not-allowed"
+                  disabled
+                  type="button"
+                  aria-label="Extraction disabled because no document is selected"
+                >
+                  Extract Document
+                </button>
+              ) : isDocOwnerOfRunningJob ? (
+                <button
+                  onClick={() => onCancelExtraction(document.id)}
+                  className="h-8 px-2.5 bg-red-500/10 hover:bg-red-500/15 text-red-300 font-medium text-xs rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-red-400 focus-visible:outline-none transition-colors"
+                  type="button"
+                  aria-label="Cancel extraction"
+                >
+                  <Ban className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Cancel extraction</span>
+                </button>
+              ) : document.status === 'Waiting' ? (
+                <div className="flex items-center gap-1">
+                  <span className="h-8 px-2.5 bg-[#1E1E1E] text-[#E5E5E5] rounded-md text-xs font-medium flex items-center gap-1.5">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB]" />
+                    <span>Queued #{document.queuePosition || 1}</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onCancelExtraction(document.id)}
+                    className="h-8 px-2 text-white/55 hover:text-red-400 rounded-md text-xs font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
+                    aria-label="Cancel queued extraction"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : isAnotherJobRunning && document.status === 'Not extracted' ? (
+                <button
+                  onClick={() => onRunDocumentExtraction(document.id, taskMode, selectedDpi)}
+                  className="h-8 px-3 bg-[#2563EB] hover:bg-[#3B82F6] text-white font-medium text-xs rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
+                  type="button"
+                  aria-label="Add to Queue"
+                >
+                  <ListPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Add to Queue</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => onRunDocumentExtraction(document.id, taskMode, selectedDpi)}
+                  className={`h-8 px-2.5 rounded-md text-xs font-medium flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors ${
+                    hasExtractedContent
+                      ? 'text-[#E5E5E5] hover:bg-white/[0.06]'
+                      : 'bg-[#2563EB] hover:bg-[#3B82F6] text-white px-3'
+                  }`}
+                  type="button"
+                  aria-label={hasExtractedContent ? 'Re-extract' : 'Extract Document'}
+                >
+                  <ScanText
+                    className={`w-3.5 h-3.5 ${hasExtractedContent ? 'text-white/60' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{hasExtractedContent ? 'Re-extract' : 'Extract Document'}</span>
+                </button>
+              )}
+            </div>
+          )}
 
           <button
             disabled={!canCopyCurrentPage}
@@ -485,8 +496,38 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
                     ? `Processing page ${Math.min(processedPages + 1, document.pages)} of ${document.pages}...`
                     : document.status === 'Waiting'
                       ? 'Waiting in queue...'
-                      : 'Click Extract Document to process this file.'}
+                      : isAnotherJobRunning && document.status === 'Not extracted'
+                        ? 'Another document is currently processing. Add this file to the queue.'
+                        : hasExtractedContent
+                          ? 'This page was not extracted yet. Re-extract to process the full document.'
+                          : 'Run OCR to extract text from this document.'}
                 </p>
+                {canTriggerFromEmptyState && (
+                  <button
+                    onClick={() => onRunDocumentExtraction(document.id, taskMode, selectedDpi)}
+                    className="mt-4 h-8 px-3.5 bg-[#2563EB] hover:bg-[#3B82F6] text-white font-medium text-[13px] rounded-md flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
+                    type="button"
+                    aria-label={
+                      isAnotherJobRunning && document.status === 'Not extracted'
+                        ? 'Add to Queue'
+                        : hasExtractedContent
+                          ? 'Re-extract'
+                          : 'Extract Document'
+                    }
+                  >
+                    {isAnotherJobRunning && document.status === 'Not extracted' ? (
+                      <>
+                        <ListPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Add to Queue</span>
+                      </>
+                    ) : (
+                      <>
+                        <ScanText className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>{hasExtractedContent ? 'Re-extract' : 'Extract Document'}</span>
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             ) : (
               <div className="flex-1 flex flex-col min-w-0">

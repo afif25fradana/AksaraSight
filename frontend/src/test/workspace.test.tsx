@@ -309,6 +309,8 @@ describe('Workspace Components', () => {
       pagesData: {},
     };
 
+    const onRunDocumentExtraction = vi.fn();
+
     const { rerender } = render(
       <ExtractedTextPanel
         document={notExtractedDoc}
@@ -319,13 +321,61 @@ describe('Workspace Components', () => {
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
         onExportDocument={vi.fn()}
-        onRunDocumentExtraction={vi.fn()}
+        onRunDocumentExtraction={onRunDocumentExtraction}
         onCancelExtraction={vi.fn()}
       />
     );
 
-    expect(screen.getByText('Click Extract Document to process this file.')).toBeInTheDocument();
+    expect(screen.getByText('Run OCR to extract text from this document.')).toBeInTheDocument();
     expect(screen.queryByText('Waiting in queue...')).toBeNull();
+    const emptyStateContainer = screen.getByText('Page 1 of 2 not processed yet').parentElement!;
+    expect(within(emptyStateContainer).getByRole('button', { name: 'Extract Document' })).toBeInTheDocument();
+    const extractButtons = screen.getAllByRole('button', { name: 'Extract Document' });
+    expect(extractButtons).toHaveLength(1);
+    fireEvent.click(extractButtons[0]);
+    expect(onRunDocumentExtraction).toHaveBeenCalledWith('doc-123', 'text', 100);
+
+    const partialUnprocessedPageDoc: DocumentItem = {
+      ...sampleDoc,
+      status: 'Not extracted',
+      processedPages: 1,
+      currentPage: 2,
+      extractedText: 'Page 1 content',
+      pagesData: {
+        1: {
+          pageNumber: 1,
+          text: 'Page 1 content',
+          status: 'SUCCESS',
+          isTruncated: false,
+          latency: 0.4,
+          tokens: 12,
+        },
+      },
+    };
+
+    rerender(
+      <ExtractedTextPanel
+        document={partialUnprocessedPageDoc}
+        runningJobDocId={null}
+        isEngineOnline={true}
+        selectedDpi={100}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportDocument={vi.fn()}
+        onRunDocumentExtraction={onRunDocumentExtraction}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+
+    expect(
+      screen.getByText('This page was not extracted yet. Re-extract to process the full document.')
+    ).toBeInTheDocument();
+    const reextractButtons = screen.getAllByRole('button', { name: 'Re-extract' });
+    expect(reextractButtons).toHaveLength(1);
+    expect(screen.queryByRole('button', { name: 'Extract Document' })).toBeNull();
+    fireEvent.click(reextractButtons[0]);
+    expect(onRunDocumentExtraction).toHaveBeenCalledTimes(2);
 
     const processingDoc: DocumentItem = {
       ...notExtractedDoc,
@@ -343,12 +393,13 @@ describe('Workspace Components', () => {
         onStartEngine={vi.fn()}
         onOpenSettings={vi.fn()}
         onExportDocument={vi.fn()}
-        onRunDocumentExtraction={vi.fn()}
+        onRunDocumentExtraction={onRunDocumentExtraction}
         onCancelExtraction={vi.fn()}
       />
     );
 
     expect(screen.getByText('Processing page 1 of 2...')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Extract Document' })).toBeNull();
 
     vi.spyOn(HTMLImageElement.prototype, 'complete', 'get').mockReturnValue(true);
     vi.spyOn(HTMLImageElement.prototype, 'naturalWidth', 'get').mockReturnValue(800);

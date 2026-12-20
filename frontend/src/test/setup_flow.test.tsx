@@ -220,6 +220,7 @@ describe('setTaskbarProgress (ipc/window.ts)', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -281,6 +282,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -778,5 +780,194 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
     await waitFor(() => {
       expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
     });
+  });
+
+  it('anchors baseline without resume spike, displays live speed in item row and aggregate bar, decays to 0 B/s on stall, and hides speed during verification', async () => {
+    setupDefaultMocks();
+
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /^download$/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+
+    vi.useFakeTimers();
+
+    const MB = 1024 * 1024;
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          bytes_downloaded: 100 * MB,
+          total_bytes: 200 * MB,
+          percent: 50,
+        })
+      );
+    });
+
+    expect(screen.getByText('100.00 MB / 200.00 MB')).toBeInTheDocument();
+    expect(screen.queryByText(/\/s/)).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          bytes_downloaded: 104 * MB,
+          total_bytes: 200 * MB,
+          percent: 52,
+        })
+      );
+    });
+
+    expect(screen.getByText('104.00 MB / 200.00 MB · 8.0 MB/s')).toBeInTheDocument();
+    expect(screen.getByText('8.0 MB/s · 17%')).toBeInTheDocument();
+
+    // Zero-byte duplicate event must not reset the 3000ms stall timer.
+    act(() => {
+      vi.advanceTimersByTime(1500);
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          bytes_downloaded: 104 * MB,
+          total_bytes: 200 * MB,
+          percent: 52,
+        })
+      );
+    });
+
+    expect(screen.getByText('104.00 MB / 200.00 MB · 8.0 MB/s')).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1500);
+    });
+
+    expect(screen.getByText('104.00 MB / 200.00 MB · 0 B/s')).toBeInTheDocument();
+    expect(screen.getByText('0 B/s · 17%')).toBeInTheDocument();
+
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          stage: 'Verifying llama-b11361-bin-win-cuda-12.4-x64.zip (SHA-256)...',
+          bytes_downloaded: 200 * MB,
+          total_bytes: 200 * MB,
+          percent: 100,
+        })
+      );
+    });
+
+    expect(screen.queryByText(/\/s/)).toBeNull();
+  });
+
+  it('re-anchors on current_file transition without speed spike and leaves zero timers on unmount', async () => {
+    setupDefaultMocks();
+
+    const { unmount } = render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /^download$/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+
+    vi.useFakeTimers();
+
+    const MB = 1024 * 1024;
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          current_file: 'part-1.bin',
+          bytes_downloaded: 0,
+          total_bytes: 100 * MB,
+          percent: 0,
+        })
+      );
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          current_file: 'part-1.bin',
+          bytes_downloaded: 4 * MB,
+          total_bytes: 100 * MB,
+          percent: 4,
+        })
+      );
+    });
+
+    expect(screen.getByText('4.00 MB / 100.00 MB · 8.0 MB/s')).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          current_file: 'part-2.bin',
+          bytes_downloaded: 50 * MB,
+          total_bytes: 100 * MB,
+          percent: 50,
+        })
+      );
+    });
+
+    expect(screen.getByText('50.00 MB / 100.00 MB')).toBeInTheDocument();
+    expect(screen.queryByText(/\/s/)).toBeNull();
+
+    unmount();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('displays live speed next to Working... without 0% when total_bytes is 0', async () => {
+    setupDefaultMocks();
+
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /^download$/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+
+    vi.useFakeTimers();
+
+    const MB = 1024 * 1024;
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          bytes_downloaded: 0,
+          total_bytes: 0,
+          percent: 0,
+        })
+      );
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          bytes_downloaded: 4 * MB,
+          total_bytes: 0,
+          percent: 0,
+        })
+      );
+    });
+
+    expect(screen.getByText('8.0 MB/s · Working...')).toBeInTheDocument();
+    expect(screen.getByText('4.00 MB · 8.0 MB/s')).toBeInTheDocument();
+    expect(screen.queryByText(/\b0%/)).toBeNull();
   });
 });

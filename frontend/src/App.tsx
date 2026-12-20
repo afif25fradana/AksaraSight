@@ -61,6 +61,7 @@ function AppContent() {
     progressByTarget,
     errorByTarget,
     startingByTarget,
+    speedByTarget,
     batchState,
     refreshStatus: refreshDownloads,
     startRuntimeDownload,
@@ -303,6 +304,7 @@ function AppContent() {
               progressByTarget={progressByTarget}
               errorByTarget={errorByTarget}
               startingByTarget={startingByTarget}
+              speedByTarget={speedByTarget}
               saveError={saveError}
               onClearSaveError={clearSaveError}
               isDetectingHardware={isDetectingHardware}
@@ -335,6 +337,7 @@ function AppContent() {
               progressByTarget={progressByTarget}
               errorByTarget={errorByTarget}
               startingByTarget={startingByTarget}
+              speedByTarget={speedByTarget}
               batchState={batchState}
               onDownloadAll={handleDownloadAllMissing}
               onCancelAll={cancelBatchDownload}

@@ -13,6 +13,11 @@ import {
   type BatchDownloadState,
 } from '../../hooks/useDownloads';
 import { ProgressBarStatus } from '../../ipc/window';
+import {
+  formatSpeed,
+  formatTransferProgress,
+  isNetworkDownloadStage,
+} from '../../utils/formatBytes';
 
 export interface SetupViewProps {
   settings: AppSettings;
@@ -21,6 +26,7 @@ export interface SetupViewProps {
   progressByTarget: Partial<Record<DownloadTarget, DownloadProgressEvent>>;
   errorByTarget: Partial<Record<DownloadTarget, string>>;
   startingByTarget: Partial<Record<DownloadTarget, boolean>>;
+  speedByTarget?: Partial<Record<DownloadTarget, number>>;
   batchState: BatchDownloadState;
   onDownloadAll: () => void;
   onCancelAll: () => void;
@@ -45,6 +51,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   progressByTarget,
   errorByTarget,
   startingByTarget,
+  speedByTarget = {},
   batchState,
   onDownloadAll,
   onCancelAll,
@@ -79,6 +86,14 @@ export const SetupView: React.FC<SetupViewProps> = ({
   );
   const activeStageText =
     activeEvents[0]?.stage ?? (isAnyDownloading ? 'Starting download...' : null);
+  const speedEntries = activeEvents.filter(
+    (ev) => isNetworkDownloadStage(ev.stage) && speedByTarget[ev.target] !== undefined
+  );
+  const hasAggregateSpeed = speedEntries.length > 0;
+  const aggregateSpeedBps = speedEntries.reduce(
+    (sum, ev) => sum + (speedByTarget[ev.target] ?? 0),
+    0
+  );
 
   const items: Array<{
     target: DownloadTarget;
@@ -162,9 +177,13 @@ export const SetupView: React.FC<SetupViewProps> = ({
               </span>
               <span className="font-mono tabular-nums text-[#A6A6A6] shrink-0">
                 {isIndeterminate
-                  ? 'Working...'
+                  ? hasAggregateSpeed
+                    ? `${formatSpeed(aggregateSpeedBps)} · Working...`
+                    : 'Working...'
                   : isAnyDownloading
-                    ? `${aggregatePercent}%`
+                    ? hasAggregateSpeed
+                      ? `${formatSpeed(aggregateSpeedBps)} · ${aggregatePercent}%`
+                      : `${aggregatePercent}%`
                     : '100%'}
               </span>
             </div>
@@ -202,6 +221,12 @@ export const SetupView: React.FC<SetupViewProps> = ({
             const errorMsg = errorByTarget[item.target];
             const isVerifying = Boolean(ev && /^Verifying\b/i.test(ev.stage));
             const itemPercent = ev ? Math.round(Math.min(100, Math.max(0, ev.percent))) : 0;
+            const itemSpeed =
+              ev && isNetworkDownloadStage(ev.stage) ? speedByTarget[item.target] : undefined;
+            const transferLabel =
+              isActive && ev
+                ? formatTransferProgress(ev.bytes_downloaded, ev.total_bytes, itemSpeed)
+                : null;
 
             return (
               <li key={item.target} className="p-3.5 flex flex-col gap-2">
@@ -258,15 +283,25 @@ export const SetupView: React.FC<SetupViewProps> = ({
                 </div>
 
                 {isActive && (
-                  <div className="h-1 w-full rounded-full bg-[#1E1E1E] overflow-hidden">
-                    <div
-                      className={`h-full rounded-full transition-all duration-150 ${
-                        isVerifying || isStarting
-                          ? 'w-1/3 bg-[#3B82F6] animate-pulse'
-                          : 'bg-[#2563EB]'
-                      }`}
-                      style={isVerifying || isStarting ? undefined : { width: `${itemPercent}%` }}
-                    />
+                  <div className="space-y-1.5">
+                    {transferLabel && ev && (
+                      <div className="flex items-center justify-between text-[11.5px] font-mono tabular-nums text-[#A6A6A6]">
+                        <span>{transferLabel}</span>
+                        <span>
+                          {isVerifying || isStarting || ev.total_bytes <= 0 ? '' : `${itemPercent}%`}
+                        </span>
+                      </div>
+                    )}
+                    <div className="h-1 w-full rounded-full bg-[#1E1E1E] overflow-hidden">
+                      <div
+                        className={`h-full rounded-full transition-all duration-150 ${
+                          isVerifying || isStarting
+                            ? 'w-1/3 bg-[#3B82F6] animate-pulse'
+                            : 'bg-[#2563EB]'
+                        }`}
+                        style={isVerifying || isStarting ? undefined : { width: `${itemPercent}%` }}
+                      />
+                    </div>
                   </div>
                 )}
 

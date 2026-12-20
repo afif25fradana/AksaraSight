@@ -22,6 +22,7 @@ import type {
   PromptMode,
 } from '../../types';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
+import { formatTransferProgress, isNetworkDownloadStage } from '../../utils/formatBytes';
 
 export interface SettingsViewProps {
   settings: AppSettings;
@@ -30,6 +31,7 @@ export interface SettingsViewProps {
   progressByTarget: Partial<Record<DownloadTarget, DownloadProgressEvent>>;
   errorByTarget?: Partial<Record<DownloadTarget, string>>;
   startingByTarget?: Partial<Record<DownloadTarget, boolean>>;
+  speedByTarget?: Partial<Record<DownloadTarget, number>>;
   saveError?: string | null;
   onClearSaveError?: () => void;
   isDetectingHardware?: boolean;
@@ -89,14 +91,6 @@ const PROMPT_MODE_OPTIONS: ReadonlyArray<{
   },
 ];
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
-  const value = bytes / Math.pow(1024, idx);
-  return idx === 0 ? `${Math.round(value)} B` : `${value.toFixed(2)} ${units[idx]}`;
-}
-
 function formatVramMb(vramMb: number): string {
   return `${(vramMb / 1024).toFixed(1)} GB VRAM`;
 }
@@ -110,6 +104,7 @@ interface ArtifactDownloadCardProps {
   corruptNotice?: string | null;
   error?: string;
   progress?: DownloadProgressEvent;
+  speedBps?: number;
   progressAriaLabel: string;
   target: DownloadTarget;
   onCancel: (target: DownloadTarget) => void;
@@ -126,6 +121,7 @@ const ArtifactDownloadCard: React.FC<ArtifactDownloadCardProps> = ({
   corruptNotice,
   error,
   progress,
+  speedBps,
   progressAriaLabel,
   target,
   onCancel,
@@ -137,10 +133,13 @@ const ArtifactDownloadCard: React.FC<ArtifactDownloadCardProps> = ({
     : 0;
   const roundedPercent = Math.round(clampedPercent);
   const stageLabel = progress ? progress.stage || progress.current_file || 'Downloading...' : '';
-  const progressMetrics =
-    progress && progress.total_bytes > 0
-      ? `${formatBytes(progress.bytes_downloaded)} / ${formatBytes(progress.total_bytes)} (${roundedPercent}%)`
-      : `${roundedPercent}%`;
+  const liveSpeedBps =
+    progress && !progress.done && isNetworkDownloadStage(progress.stage) ? speedBps : undefined;
+  const progressMetrics = progress
+    ? (formatTransferProgress(progress.bytes_downloaded, progress.total_bytes, liveSpeedBps, {
+        percent: roundedPercent,
+      }) ?? `${roundedPercent}%`)
+    : `${roundedPercent}%`;
 
   return (
     <div className="p-4 sm:p-5 space-y-3.5">
@@ -244,6 +243,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   progressByTarget,
   errorByTarget = {},
   startingByTarget = {},
+  speedByTarget = {},
   saveError = null,
   onClearSaveError,
   isDetectingHardware = false,
@@ -571,6 +571,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 }
                 error={errorByTarget.runtime}
                 progress={runtimeProg}
+                speedBps={speedByTarget.runtime}
                 progressAriaLabel="llama-server runtime download progress"
                 target="runtime"
                 onCancel={onCancelDownload}
@@ -666,6 +667,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 }
                 error={errorByTarget.vlm_model}
                 progress={vlmProg}
+                speedBps={speedByTarget.vlm_model}
                 progressAriaLabel="PaddleOCR-VL model download progress"
                 target="vlm_model"
                 onCancel={onCancelDownload}
@@ -757,6 +759,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 corruptNotice={layoutCorrupt}
                 error={errorByTarget.layout_model}
                 progress={layoutProg}
+                speedBps={speedByTarget.layout_model}
                 progressAriaLabel="PP-DocLayoutV3 ONNX download progress"
                 target="layout_model"
                 onCancel={onCancelDownload}

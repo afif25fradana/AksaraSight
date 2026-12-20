@@ -303,6 +303,67 @@ describe('SettingsView', () => {
     );
   });
 
+  it('renders live download speed, stalled 0 B/s, suppresses speed during verification, and formats unknown total_bytes', () => {
+    const vlmDownloading = {
+      target: 'vlm_model' as const,
+      stage: 'Downloading PaddleOCR-VL',
+      current_file: 'PaddleOCR-VL-1.6-Q4_K_M.gguf',
+      bytes_downloaded: 524288,
+      total_bytes: 1048576,
+      percent: 50,
+      done: false,
+      error: null,
+    };
+    const runtimeVerifying = {
+      target: 'runtime' as const,
+      stage: 'Verifying llama-server-b11361-cuda.zip (SHA-256)...',
+      current_file: 'llama-server-b11361-cuda.zip',
+      bytes_downloaded: 0,
+      total_bytes: 0,
+      percent: 100,
+      done: false,
+      error: null,
+    };
+
+    const { rerender, props } = renderSettings({
+      progressByTarget: {
+        vlm_model: vlmDownloading,
+        runtime: runtimeVerifying,
+      },
+      speedByTarget: {
+        vlm_model: 8.4 * 1024 * 1024,
+        runtime: 8.4 * 1024 * 1024,
+      },
+    });
+
+    expect(screen.getByText('512.00 KB / 1.00 MB (50%) · 8.4 MB/s')).toBeInTheDocument();
+    expect(screen.getAllByText(/8\.4 MB\/s/)).toHaveLength(1);
+
+    rerender(
+      <SettingsView
+        {...props}
+        progressByTarget={{ vlm_model: vlmDownloading }}
+        speedByTarget={{ vlm_model: 0 }}
+      />
+    );
+    expect(screen.getByText('512.00 KB / 1.00 MB (50%) · 0 B/s')).toBeInTheDocument();
+
+    rerender(
+      <SettingsView
+        {...props}
+        progressByTarget={{
+          vlm_model: {
+            ...vlmDownloading,
+            total_bytes: 0,
+            percent: 0,
+          },
+        }}
+        speedByTarget={{ vlm_model: 420 * 1024 }}
+      />
+    );
+    expect(screen.getByText('512.00 KB · 420 KB/s')).toBeInTheDocument();
+  });
+
   it('toggles Two-Stage Layout Detection switch and updates aria-checked', () => {
     const onSave = vi.fn().mockResolvedValue(true);
     renderSettings({ onSave });

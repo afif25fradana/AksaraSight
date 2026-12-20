@@ -15,6 +15,19 @@ import {
 import { onDownloadProgress } from '../ipc/events';
 import { ProgressBarStatus, setTaskbarProgress, type ProgressBarState } from '../ipc/window';
 import { useToastContext } from '../context/ToastContext';
+import { isNetworkDownloadStage } from '../utils/formatBytes';
+
+const SPEED_EMA_ALPHA = 0.35;
+const MIN_SPEED_SAMPLE_MS = 100;
+const STALL_DECAY_MS = 3000;
+
+interface SpeedTrackerEntry {
+  currentFile: string;
+  lastBytes: number;
+  lastSampleTime: number;
+  emaBps: number | null;
+  stallTimer: ReturnType<typeof setTimeout> | null;
+}
 
 export interface BatchDownloadState {
   active: boolean;
@@ -89,11 +102,13 @@ export function useDownloads() {
   const [startingByTarget, setStartingByTarget] = useState<
     Partial<Record<DownloadTarget, boolean>>
   >({});
+  const [speedByTarget, setSpeedByTarget] = useState<Partial<Record<DownloadTarget, number>>>({});
   const [batchState, setBatchState] = useState<BatchDownloadState>(EMPTY_BATCH_STATE);
   const { toast } = useToastContext();
   const mountedRef = useRef(true);
   const startingRef = useRef<Partial<Record<DownloadTarget, boolean>>>({});
   const progressByTargetRef = useRef<Partial<Record<DownloadTarget, DownloadProgressEvent>>>({});
+  const speedTrackerRef = useRef<Map<DownloadTarget, SpeedTrackerEntry>>(new Map());
   const batchRef = useRef<BatchControlRef>({
     active: false,
     total: 0,
@@ -115,6 +130,81 @@ export function useDownloads() {
       return next;
     });
   }, []);
+
+  const clearTargetSpeed = useCallback((target: DownloadTarget) => {
+    const entry = speedTrackerRef.current.get(target);
+    if (entry?.stallTimer != null) {
+      clearTimeout(entry.stallTimer);
+    }
+    speedTrackerRef.current.delete(target);
+    setSpeedByTarget((prev) => {
+      if (!(target in prev)) return prev;
+      const next = { ...prev };
+      delete next[target];
+      return next;
+    });
+  }, []);
+
+  const armStallTimer = useCallback((target: DownloadTarget): ReturnType<typeof setTimeout> => {
+    return setTimeout(() => {
+      if (!mountedRef.current) return;
+      const entry = speedTrackerRef.current.get(target);
+      if (!entry) return;
+      entry.emaBps = 0;
+      entry.stallTimer = null;
+      setSpeedByTarget((prev) => (prev[target] === 0 ? prev : { ...prev, [target]: 0 }));
+    }, STALL_DECAY_MS);
+  }, []);
+
+  const updateTargetSpeed = useCallback(
+    (ev: DownloadProgressEvent) => {
+      if (ev.done || !isNetworkDownloadStage(ev.stage)) {
+        clearTargetSpeed(ev.target);
+        return;
+      }
+
+      const now = Date.now();
+      const prev = speedTrackerRef.current.get(ev.target);
+      if (!prev || prev.currentFile !== ev.current_file || ev.bytes_downloaded < prev.lastBytes) {
+        if (prev?.stallTimer != null) {
+          clearTimeout(prev.stallTimer);
+        }
+        speedTrackerRef.current.set(ev.target, {
+          currentFile: ev.current_file,
+          lastBytes: ev.bytes_downloaded,
+          lastSampleTime: now,
+          emaBps: null,
+          stallTimer: armStallTimer(ev.target),
+        });
+        setSpeedByTarget((prevSpeeds) => {
+          if (!(ev.target in prevSpeeds)) return prevSpeeds;
+          const next = { ...prevSpeeds };
+          delete next[ev.target];
+          return next;
+        });
+        return;
+      }
+
+      const deltaBytes = ev.bytes_downloaded - prev.lastBytes;
+      const dtMs = now - prev.lastSampleTime;
+      if (deltaBytes > 0 && dtMs >= MIN_SPEED_SAMPLE_MS) {
+        const instantBps = (deltaBytes * 1000) / dtMs;
+        const nextEma =
+          prev.emaBps === null || prev.emaBps === 0
+            ? instantBps
+            : SPEED_EMA_ALPHA * instantBps + (1 - SPEED_EMA_ALPHA) * prev.emaBps;
+        if (prev.stallTimer != null) {
+          clearTimeout(prev.stallTimer);
+        }
+        prev.lastBytes = ev.bytes_downloaded;
+        prev.lastSampleTime = now;
+        prev.emaBps = nextEma;
+        prev.stallTimer = armStallTimer(ev.target);
+        setSpeedByTarget((prevSpeeds) => ({ ...prevSpeeds, [ev.target]: nextEma }));
+      }
+    },
+    [clearTargetSpeed, armStallTimer]
+  );
 
   const setTargetError = useCallback((target: DownloadTarget, message: string) => {
     setErrorByTarget((prev) => ({ ...prev, [target]: message }));
@@ -286,6 +376,7 @@ export function useDownloads() {
     onDownloadProgress((ev) => {
       if (disposed) return;
       setTargetStarting(ev.target, false);
+      updateTargetSpeed(ev);
       if (ev.done) {
         setProgressByTarget((prev) => {
           const next = { ...prev };
@@ -350,6 +441,12 @@ export function useDownloads() {
     return () => {
       disposed = true;
       mountedRef.current = false;
+      for (const entry of speedTrackerRef.current.values()) {
+        if (entry.stallTimer != null) {
+          clearTimeout(entry.stallTimer);
+        }
+      }
+      speedTrackerRef.current.clear();
       unlisten?.();
     };
   }, [
@@ -358,6 +455,7 @@ export function useDownloads() {
     clearTargetError,
     setTargetError,
     setTargetStarting,
+    updateTargetSpeed,
     resetBatchSync,
     launchBatchTarget,
   ]);
@@ -383,13 +481,14 @@ export function useDownloads() {
     async (target: DownloadTarget) => {
       setTargetStarting(target, false);
       clearTargetError(target);
+      clearTargetSpeed(target);
       try {
         await cancelDownload(target);
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       }
     },
-    [toast, clearTargetError, setTargetStarting]
+    [toast, clearTargetError, clearTargetSpeed, setTargetStarting]
   );
 
   const cancelBatchDownload = useCallback(async () => {
@@ -409,6 +508,9 @@ export function useDownloads() {
     // Clear batch queue and state synchronously before IPC cancel so trailing done events cannot advance the queue.
     resetBatchSync();
     if (targetsToCancel.size > 0) {
+      for (const target of targetsToCancel) {
+        clearTargetSpeed(target);
+      }
       setProgressByTarget((prev) => {
         const next = { ...prev };
         for (const target of targetsToCancel) {
@@ -421,7 +523,7 @@ export function useDownloads() {
     await Promise.allSettled(
       Array.from(targetsToCancel).map((target) => handleCancelDownload(target))
     );
-  }, [resetBatchSync, handleCancelDownload]);
+  }, [resetBatchSync, clearTargetSpeed, handleCancelDownload]);
 
   return {
     snapshot,
@@ -429,6 +531,7 @@ export function useDownloads() {
     progressByTarget,
     errorByTarget,
     startingByTarget,
+    speedByTarget,
     batchState,
     refreshStatus,
     startRuntimeDownload,

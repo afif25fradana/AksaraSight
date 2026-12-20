@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import { Sidebar } from '../components/workspace/Sidebar';
 import { IntakeView } from '../components/workspace/IntakeView';
 import { DocumentPreviewPanel } from '../components/workspace/DocumentPreviewPanel';
@@ -131,8 +131,14 @@ describe('Workspace Components', () => {
     expect(container.querySelector('.max-w-\\[560px\\]')).toBeNull();
   });
 
-  it('renders ExtractedTextPanel with only Formatted Preview and Raw Markdown tabs and Export menu for .docx and .md', () => {
-    const onExport = vi.fn();
+  it('opens ExportModal via dialog trigger, auto-closes on document or job change, and keeps toolbar quick Copy intact', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    const writeTextMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
     const { rerender } = render(
       <ExtractedTextPanel
         document={sampleDoc}
@@ -153,53 +159,35 @@ describe('Workspace Components', () => {
     expect(screen.queryByRole('tab', { name: /JSON/i })).toBeNull();
     expect(screen.queryByRole('button', { name: /Export \.md/i })).toBeNull();
 
+    // Toolbar quick Copy button remains intact
+    const toolbarCopyBtn = screen.getByRole('button', { name: 'Copy' });
+    fireEvent.click(toolbarCopyBtn);
+    await waitFor(() => {
+      expect(writeTextMock).toHaveBeenCalledWith(sampleDoc.pagesData[1].text);
+      expect(screen.getByRole('button', { name: 'Copied to clipboard' })).toBeInTheDocument();
+    });
+
     const exportTrigger = screen.getByRole('button', { name: /^Export$/i });
-    expect(exportTrigger).toHaveAttribute('aria-haspopup', 'menu');
-    expect(exportTrigger).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(exportTrigger).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(screen.queryByRole('dialog')).toBeNull();
 
+    // Open and close ExportModal via Escape
+    exportTrigger.focus();
     fireEvent.click(exportTrigger);
-    expect(exportTrigger).toHaveAttribute('aria-expanded', 'true');
-    const menu = screen.getByRole('menu');
-    const items = within(menu).getAllByRole('menuitem');
-    expect(items).toHaveLength(2);
-    expect(items[0]).toHaveTextContent('Word Document (.docx)');
-    expect(items[1]).toHaveTextContent('Markdown (.md)');
-
-    items[0].focus();
-    fireEvent.keyDown(items[0], { key: 'ArrowDown' });
-    expect(items[1]).toHaveFocus();
-    fireEvent.keyDown(items[1], { key: 'ArrowDown' });
-    expect(items[0]).toHaveFocus();
-    fireEvent.keyDown(items[0], { key: 'ArrowUp' });
-    expect(items[1]).toHaveFocus();
-    fireEvent.keyDown(items[1], { key: 'Home' });
-    expect(items[0]).toHaveFocus();
-    fireEvent.keyDown(items[0], { key: 'End' });
-    expect(items[1]).toHaveFocus();
-
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
     fireEvent.keyDown(window, { key: 'Escape' });
-    expect(screen.queryByRole('menu')).toBeNull();
-    expect(exportTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByRole('dialog')).toBeNull();
     expect(exportTrigger).toHaveFocus();
 
+    // Open and close via Close button
     fireEvent.click(exportTrigger);
-    expect(screen.getByRole('menu')).toBeInTheDocument();
-    fireEvent.mouseDown(document.body);
-    expect(screen.queryByRole('menu')).toBeNull();
+    const dialog = screen.getByRole('dialog');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close export dialog' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
 
+    // Auto-close on document.id change
     fireEvent.click(exportTrigger);
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Word Document (.docx)' }));
-    expect(onExport).toHaveBeenCalledWith(sampleDoc, 'docx');
-    expect(screen.queryByRole('menu')).toBeNull();
-
-    fireEvent.click(exportTrigger);
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Markdown (.md)' }));
-    expect(onExport).toHaveBeenCalledWith(sampleDoc, 'md');
-    expect(screen.queryByRole('menu')).toBeNull();
-
-    fireEvent.click(exportTrigger);
-    expect(screen.getByRole('menu')).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
     const otherDoc: DocumentItem = { ...sampleDoc, id: 'doc-456', name: 'other.pdf' };
     rerender(
       <ExtractedTextPanel
@@ -215,10 +203,11 @@ describe('Workspace Components', () => {
         onCancelExtraction={vi.fn()}
       />
     );
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
 
+    // Auto-close when runningJobDocId switches to active document
     fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
-    expect(screen.getByRole('menu')).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
     rerender(
       <ExtractedTextPanel
         document={otherDoc}
@@ -233,7 +222,7 @@ describe('Workspace Components', () => {
         onCancelExtraction={vi.fn()}
       />
     );
-    expect(screen.queryByRole('menu')).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('shows blank/failed page states without falling back to full document text', () => {

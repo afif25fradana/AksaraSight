@@ -165,15 +165,15 @@ describe('App Tauri IPC Integration', () => {
       });
     });
 
-    // Simulate backend queue-updated with Done document
+    // Simulate backend queue-updated with 2-page Done document
     await act(async () => {
       emitListenEvent('queue-updated', [
         {
           id: 'doc-99',
           name: 'invoice.pdf',
           path: 'C:\\docs\\invoice.pdf',
-          pages: 1,
-          processedPages: 1,
+          pages: 2,
+          processedPages: 2,
           currentPage: 1,
           size: '512 KB',
           status: 'Done',
@@ -189,6 +189,15 @@ describe('App Tauri IPC Integration', () => {
               latency: 0.3,
               tokens: 15,
             },
+            2: {
+              pageNumber: 2,
+              text: '# Receipt\n\nPaid in full',
+              isTruncated: false,
+              error: null,
+              status: 'SUCCESS',
+              latency: 0.3,
+              tokens: 12,
+            },
           },
           promptMode: 'text',
           queuePosition: null,
@@ -200,27 +209,11 @@ describe('App Tauri IPC Integration', () => {
       expect(screen.getByText('Invoice')).toBeInTheDocument();
     });
 
-    saveDialogMock.mockResolvedValueOnce('C:\\exports\\invoice.md');
-    fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Markdown (.md)' }));
-
-    await waitFor(() => {
-      expect(saveDialogMock).toHaveBeenCalledWith({
-        title: 'Export Markdown',
-        defaultPath: 'invoice.md',
-        filters: [{ name: 'Markdown Document', extensions: ['md'] }],
-      });
-      expect(invokeMock).toHaveBeenCalledWith('export_document', {
-        docId: 'doc-99',
-        format: 'md',
-        destPath: 'C:\\exports\\invoice.md',
-      });
-      expect(screen.getByText('Exported Markdown to C:\\exports\\invoice.md')).toBeInTheDocument();
-    });
-
+    // Default .docx export omits pageNumber and includePageBreaks keys
     saveDialogMock.mockResolvedValueOnce('C:\\exports\\invoice.docx');
     fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Word Document (.docx)' }));
+    const docxDialog = screen.getByRole('dialog');
+    fireEvent.click(within(docxDialog).getByRole('button', { name: 'Save' }));
 
     await waitFor(() => {
       expect(saveDialogMock).toHaveBeenCalledWith({
@@ -236,20 +229,51 @@ describe('App Tauri IPC Integration', () => {
       expect(
         screen.getByText('Exported Word document to C:\\exports\\invoice.docx')
       ).toBeInTheDocument();
+      expect(screen.queryByRole('dialog')).toBeNull();
     });
 
+    // Scoped .md export forwards pageNumber and includePageBreaks: false
+    saveDialogMock.mockResolvedValueOnce('C:\\exports\\invoice.md');
+    fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
+    const mdDialog = screen.getByRole('dialog');
+    fireEvent.click(within(mdDialog).getByRole('radio', { name: /Markdown/i }));
+    fireEvent.click(within(mdDialog).getByRole('switch', { name: 'Page breaks' }));
+    fireEvent.click(within(mdDialog).getByRole('button', { name: 'Page 1' }));
+    fireEvent.click(within(mdDialog).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(saveDialogMock).toHaveBeenCalledWith({
+        title: 'Export Markdown',
+        defaultPath: 'invoice.md',
+        filters: [{ name: 'Markdown Document', extensions: ['md'] }],
+      });
+      expect(invokeMock).toHaveBeenCalledWith('export_document', {
+        docId: 'doc-99',
+        format: 'md',
+        destPath: 'C:\\exports\\invoice.md',
+        pageNumber: 1,
+        includePageBreaks: false,
+      });
+      expect(screen.getByText('Exported Markdown to C:\\exports\\invoice.md')).toBeInTheDocument();
+      expect(screen.queryByRole('dialog')).toBeNull();
+    });
+
+    // Save As cancel (null) skips invoke and keeps modal open
     const exportCountBeforeCancel = invokeMock.mock.calls.filter(
       ([cmd]) => cmd === 'export_document'
     ).length;
     saveDialogMock.mockResolvedValueOnce(null);
     fireEvent.click(screen.getByRole('button', { name: /^Export$/i }));
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Word Document (.docx)' }));
+    const cancelDialog = screen.getByRole('dialog');
+    fireEvent.click(within(cancelDialog).getByRole('button', { name: 'Save' }));
+
     await waitFor(() => {
       expect(saveDialogMock).toHaveBeenCalledTimes(3);
     });
     expect(
       invokeMock.mock.calls.filter(([cmd]) => cmd === 'export_document')
     ).toHaveLength(exportCountBeforeCancel);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
   });
 
   it('cleans up async Tauri listeners under StrictMode without duplicating drag-drop', async () => {

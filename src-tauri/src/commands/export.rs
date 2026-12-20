@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::commands::AppState;
-use crate::ocr::docx_export::generate_docx_bytes;
+use crate::ocr::docx_export::generate_docx_bytes_with_options;
 use crate::ocr::formatter::{sanitize_filename_stem, write_bytes_atomic, write_markdown_atomic};
 use crate::ocr::queue::DocumentRegistry;
 
@@ -29,12 +29,40 @@ pub fn strip_export_extension(file_name: &str, format: ExportFormat) -> &str {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportOptions {
+    pub page_number: Option<u32>,
+    pub include_page_breaks: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            page_number: None,
+            include_page_breaks: true,
+        }
+    }
+}
+
 pub fn export_document_inner(
     registry: &DocumentRegistry,
     doc_id: &str,
     format: ExportFormat,
     dest_path: &Path,
 ) -> Result<PathBuf, String> {
+    export_document_with_options(registry, doc_id, format, dest_path, ExportOptions::default())
+}
+
+pub fn export_document_with_options(
+    registry: &DocumentRegistry,
+    doc_id: &str,
+    format: ExportFormat,
+    dest_path: &Path,
+    options: ExportOptions,
+) -> Result<PathBuf, String> {
+    if options.page_number == Some(0) {
+        return Err("Page number must be >= 1".to_string());
+    }
     let raw_str = dest_path.to_string_lossy();
     if dest_path.as_os_str().is_empty() || raw_str.trim().is_empty() {
         return Err("Destination path cannot be empty".to_string());
@@ -62,7 +90,7 @@ pub fn export_document_inner(
     match format {
         ExportFormat::Md => {
             let (_name, markdown) = registry
-                .get_export_markdown(doc_id)
+                .get_export_markdown_scoped(doc_id, options.page_number, options.include_page_breaks)
                 .ok_or_else(|| format!("Document '{doc_id}' not found"))?;
             if markdown.trim().is_empty() {
                 return Err("No extracted text available to export".to_string());
@@ -72,13 +100,18 @@ pub fn export_document_inner(
         }
         ExportFormat::Docx => {
             let (_name, pages, notice) = registry
-                .get_export_pages(doc_id)
+                .get_export_pages_scoped(doc_id, options.page_number)
                 .ok_or_else(|| format!("Document '{doc_id}' not found"))?;
             if pages.is_empty() {
                 return Err("No extracted text available to export".to_string());
             }
-            let bytes = generate_docx_bytes(&pages, notice.as_deref(), None)
-                .map_err(|e| format!("Failed to generate Word document: {e}"))?;
+            let bytes = generate_docx_bytes_with_options(
+                &pages,
+                notice.as_deref(),
+                None,
+                options.include_page_breaks,
+            )
+            .map_err(|e| format!("Failed to generate Word document: {e}"))?;
             write_bytes_atomic(&sanitized_path, &bytes)
                 .map_err(|e| format!("Failed to write Word document: {e}"))?;
         }
@@ -92,11 +125,26 @@ pub async fn export_document(
     doc_id: String,
     format: ExportFormat,
     dest_path: String,
+    page_number: Option<u32>,
+    include_page_breaks: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    if page_number == Some(0) {
+        return Err("Page number must be >= 1".to_string());
+    }
+    let options = ExportOptions {
+        page_number,
+        include_page_breaks: include_page_breaks.unwrap_or(true),
+    };
     let registry = Arc::clone(&state.registry);
     tokio::task::spawn_blocking(move || {
-        let written = export_document_inner(&registry, &doc_id, format, Path::new(&dest_path))?;
+        let written = export_document_with_options(
+            &registry,
+            &doc_id,
+            format,
+            Path::new(&dest_path),
+            options,
+        )?;
         Ok(written.to_string_lossy().to_string())
     })
     .await
@@ -290,6 +338,166 @@ mod tests {
             let err =
                 export_document_inner(&registry, "doc-1", ExportFormat::Md, invalid).unwrap_err();
             assert!(!err.is_empty());
+        }
+    }
+
+    #[test]
+    fn export_document_with_options_supports_scoped_pages_page_breaks_and_validation() {
+        use std::io::Read;
+        use zip::ZipArchive;
+
+        let dir = tempdir().unwrap();
+        let registry = DocumentRegistry::new();
+
+        let mut pages_data = HashMap::new();
+        pages_data.insert(
+            1,
+            PageResult {
+                page_num: 1,
+                markdown: "Alpha page".to_string(),
+                latency: 0.2,
+                status: JobStatus::Success,
+                error: None,
+                truncated: false,
+                tokens: Some(10),
+            },
+        );
+        pages_data.insert(
+            2,
+            PageResult {
+                page_num: 2,
+                markdown: "Beta page".to_string(),
+                latency: 0.2,
+                status: JobStatus::Success,
+                error: None,
+                truncated: false,
+                tokens: Some(10),
+            },
+        );
+        pages_data.insert(
+            3,
+            PageResult {
+                page_num: 3,
+                markdown: "Failed page".to_string(),
+                latency: 0.2,
+                status: JobStatus::Failed,
+                error: Some("ocr error".to_string()),
+                truncated: false,
+                tokens: None,
+            },
+        );
+        registry.insert(StoredDocument {
+            id: "doc-multi".to_string(),
+            name: "multi.pdf".to_string(),
+            path: PathBuf::from(r"C:\docs\multi.pdf"),
+            page_count: 3,
+            size_label: "2.0 KB".to_string(),
+            status: QueueDocStatus::Truncated,
+            status_note: Some("Page 3 failed".to_string()),
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data,
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        });
+
+        let read_docx_xml = |path: &Path| -> String {
+            let bytes = std::fs::read(path).unwrap();
+            let mut archive = ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+            let mut file = archive.by_name("word/document.xml").unwrap();
+            let mut xml = String::new();
+            file.read_to_string(&mut xml).unwrap();
+            xml
+        };
+
+        let md_scoped = export_document_with_options(
+            &registry,
+            "doc-multi",
+            ExportFormat::Md,
+            &dir.path().join("page2.md"),
+            ExportOptions {
+                page_number: Some(2),
+                include_page_breaks: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&md_scoped).unwrap(), "Beta page");
+
+        let md_no_breaks = export_document_with_options(
+            &registry,
+            "doc-multi",
+            ExportFormat::Md,
+            &dir.path().join("all_no_breaks.md"),
+            ExportOptions {
+                page_number: None,
+                include_page_breaks: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&md_no_breaks).unwrap(),
+            "Alpha page\n\nBeta page"
+        );
+
+        let docx_no_breaks = export_document_with_options(
+            &registry,
+            "doc-multi",
+            ExportFormat::Docx,
+            &dir.path().join("all_no_breaks.docx"),
+            ExportOptions {
+                page_number: None,
+                include_page_breaks: false,
+            },
+        )
+        .unwrap();
+        let xml_no_breaks = read_docx_xml(&docx_no_breaks);
+        assert!(xml_no_breaks.contains("Alpha page"));
+        assert!(xml_no_breaks.contains("Beta page"));
+        assert!(!xml_no_breaks.contains("<w:br w:type=\"page\"/>"));
+
+        let docx_scoped = export_document_with_options(
+            &registry,
+            "doc-multi",
+            ExportFormat::Docx,
+            &dir.path().join("page2.docx"),
+            ExportOptions {
+                page_number: Some(2),
+                include_page_breaks: true,
+            },
+        )
+        .unwrap();
+        let xml_scoped = read_docx_xml(&docx_scoped);
+        assert!(xml_scoped.contains("Beta page"));
+        assert!(!xml_scoped.contains("Alpha page"));
+        assert!(!xml_scoped.contains("<w:br w:type=\"page\"/>"));
+        assert!(!xml_scoped.contains("Page 3 failed"));
+
+        for fmt in [ExportFormat::Md, ExportFormat::Docx] {
+            let zero_err = export_document_with_options(
+                &registry,
+                "doc-multi",
+                fmt,
+                &dir.path().join("zero"),
+                ExportOptions {
+                    page_number: Some(0),
+                    include_page_breaks: true,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(zero_err, "Page number must be >= 1");
+
+            let failed_page_err = export_document_with_options(
+                &registry,
+                "doc-multi",
+                fmt,
+                &dir.path().join("failed_page"),
+                ExportOptions {
+                    page_number: Some(3),
+                    include_page_breaks: true,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(failed_page_err, "No extracted text available to export");
         }
     }
 }

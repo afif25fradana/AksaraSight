@@ -118,10 +118,29 @@ export function cancelExtraction(docId: string): Promise<boolean> {
   return invoke<boolean>('cancel_extraction', { docId });
 }
 
+export interface ExportDocumentOptions {
+  pageNumber?: number;
+  includePageBreaks?: boolean;
+}
+
 export function exportDocument(
   docId: string,
   format: ExportFormat,
-  destPath: string
+  destPath: string,
+  options?: ExportDocumentOptions
 ): Promise<string> {
-  return invoke<string>('export_document', { docId, format, destPath });
+  const payload: {
+    docId: string;
+    format: ExportFormat;
+    destPath: string;
+    pageNumber?: number;
+    includePageBreaks?: boolean;
+  } = { docId, format, destPath };
+  if (options?.pageNumber !== undefined) {
+    payload.pageNumber = options.pageNumber;
+  }
+  if (options?.includePageBreaks !== undefined) {
+    payload.includePageBreaks = options.includePageBreaks;
+  }
+  return invoke<string>('export_document', payload);
 }

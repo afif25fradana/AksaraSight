@@ -19,6 +19,7 @@ export interface TableRendererProps {
   tableHtml?: string;
   markdownRows?: string[];
   className?: string;
+  variant?: 'dark' | 'paper';
 }
 
 const MAX_TABLE_SPAN = 64;
@@ -183,6 +184,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   tableHtml,
   markdownRows,
   className = '',
+  variant = 'dark',
 }) => {
   const [copyStatus, setCopyStatus] = useState<'csv' | 'tsv' | null>(null);
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -243,6 +245,66 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
 
   if (headerRows.length === 0 && bodyRows.length === 0) {
     return null;
+  }
+
+  if (variant === 'paper') {
+    return (
+      <div
+        className={`my-3 overflow-x-auto rounded-md border border-neutral-300 bg-white ${className}`}
+      >
+        <table className="w-full text-left border-collapse text-[12px]">
+          {headerRows.length > 0 && (
+            <thead>
+              {headerRows.map((row, rIdx) => (
+                <tr
+                  key={`hrow-${rIdx}`}
+                  className="bg-neutral-100 border-b border-neutral-300 text-neutral-900 font-semibold"
+                >
+                  {row.cells.map((cell, cIdx) => (
+                    <th
+                      key={`hcell-${cIdx}`}
+                      colSpan={cell.colSpan}
+                      rowSpan={cell.rowSpan}
+                      scope="col"
+                      style={{ textAlign: cell.textAlign }}
+                      className={`px-3 py-2 border-r border-neutral-200 last:border-r-0 whitespace-pre-line ${cell.alignClass}`}
+                    >
+                      {cell.text}
+                    </th>
+                  ))}
+                </tr>
+              ))}
+            </thead>
+          )}
+
+          {bodyRows.length > 0 && (
+            <tbody className="divide-y divide-neutral-200">
+              {bodyRows.map((row, rIdx) => (
+                <tr key={`brow-${rIdx}`} className="bg-white even:bg-neutral-50/70">
+                  {row.cells.map((cell, cIdx) => {
+                    const CellTag = cell.isHeader ? 'th' : 'td';
+                    return (
+                      <CellTag
+                        key={`bcell-${cIdx}`}
+                        colSpan={cell.colSpan}
+                        rowSpan={cell.rowSpan}
+                        {...(cell.isHeader ? { scope: 'row' } : {})}
+                        style={{ textAlign: cell.textAlign }}
+                        className={`px-3 py-2 border-r border-neutral-200 last:border-r-0 text-neutral-800 whitespace-pre-line ${
+                          cell.isHeader ? 'font-semibold' : ''
+                        } ${cell.alignClass}`}
+                      >
+                        {cell.text}
+                      </CellTag>
+                    );
+                  })}
+                </tr>
+              ))}
+            </tbody>
+          )}
+        </table>
+      </div>
+    );
   }
 
   return (

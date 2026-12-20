@@ -7,12 +7,14 @@ interface FormulaRendererProps {
   latex: string;
   displayMode?: boolean;
   className?: string;
+  variant?: 'dark' | 'paper';
 }
 
 export const FormulaRenderer: React.FC<FormulaRendererProps> = ({
   latex,
   displayMode = true,
   className = '',
+  variant = 'dark',
 }) => {
   const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -64,6 +66,23 @@ export const FormulaRenderer: React.FC<FormulaRendererProps> = ({
       console.warn('Failed to copy LaTeX:', err);
     }
   };
+
+  if (variant === 'paper') {
+    return (
+      <div className={`my-2 text-neutral-900 ${className}`}>
+        {!renderedHtml ? (
+          <pre className="p-2 rounded bg-neutral-100 text-neutral-800 font-mono text-xs border border-neutral-200 overflow-x-auto whitespace-pre-wrap select-text">
+            {cleanLatex}
+          </pre>
+        ) : (
+          <div
+            className="overflow-x-auto py-1 select-text"
+            dangerouslySetInnerHTML={{ __html: renderedHtml }}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div

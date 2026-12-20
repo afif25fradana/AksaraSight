@@ -40,7 +40,22 @@ pub fn generate_docx_bytes(
     notice: Option<&str>,
     doc_error: Option<&str>,
 ) -> Result<Vec<u8>, DocxExportError> {
-    generate_docx_bytes_with_limits(pages, notice, doc_error, MAX_HTML_TABLE_ROWS)
+    generate_docx_bytes_with_options(pages, notice, doc_error, true)
+}
+
+pub fn generate_docx_bytes_with_options(
+    pages: &[ExportPage],
+    notice: Option<&str>,
+    doc_error: Option<&str>,
+    include_page_breaks: bool,
+) -> Result<Vec<u8>, DocxExportError> {
+    generate_docx_bytes_with_limits(
+        pages,
+        notice,
+        doc_error,
+        MAX_HTML_TABLE_ROWS,
+        include_page_breaks,
+    )
 }
 
 fn generate_docx_bytes_with_limits(
@@ -48,8 +63,15 @@ fn generate_docx_bytes_with_limits(
     notice: Option<&str>,
     doc_error: Option<&str>,
     max_html_table_rows: usize,
+    include_page_breaks: bool,
 ) -> Result<Vec<u8>, DocxExportError> {
-    let document_xml = build_document_xml(pages, notice, doc_error, max_html_table_rows)?;
+    let document_xml = build_document_xml(
+        pages,
+        notice,
+        doc_error,
+        max_html_table_rows,
+        include_page_breaks,
+    )?;
     let mut buf = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut buf);
@@ -1596,6 +1618,7 @@ fn build_document_xml(
     notice: Option<&str>,
     doc_error: Option<&str>,
     max_html_table_rows: usize,
+    include_page_breaks: bool,
 ) -> Result<Vec<u8>, std::io::Error> {
     let mut w = Writer::new(Vec::new());
     w.write_event(XmlEvent::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
@@ -1669,7 +1692,7 @@ fn build_document_xml(
         for (page_idx, page) in valid_pages.iter().enumerate() {
             let mut renderer = MdDocxRenderer::new(max_html_table_rows);
             renderer.render_markdown(&mut w, &page.markdown)?;
-            if page_idx + 1 < total {
+            if include_page_breaks && page_idx + 1 < total {
                 write_para(&mut w, &ParaSpec::default(), &[InlinePiece::PageBreak])?;
             }
         }
@@ -2883,7 +2906,8 @@ mod tests {
     fn test_html_table_row_count_clamping() {
         let rows_html: String = (0..25).map(|i| format!("<tr><td>Row {i}</td></tr>\n")).collect();
         let html = format!("<table>\n{rows_html}</table>");
-        let bytes = generate_docx_bytes_with_limits(&[page(1, &html)], None, None, 5).unwrap();
+        let bytes =
+            generate_docx_bytes_with_limits(&[page(1, &html)], None, None, 5, true).unwrap();
         let doc = parse_docx_bytes(&bytes);
         assert_eq!(doc.tables.len(), 1);
         assert_eq!(doc.tables[0].rows.len(), 5);
@@ -3047,7 +3071,8 @@ mod tests {
             })
             .collect();
         let html = format!("<table>{rows}</table>");
-        let bytes = generate_docx_bytes_with_limits(&[page(1, &html)], None, None, 3).unwrap();
+        let bytes =
+            generate_docx_bytes_with_limits(&[page(1, &html)], None, None, 3, true).unwrap();
         let doc = parse_docx_bytes(&bytes);
         assert!(doc.paragraphs.iter().any(|p| {
             p.text()
@@ -3330,5 +3355,48 @@ mod tests {
                 "cell {idx} should map to justify ('both')"
             );
         }
+    }
+
+    #[test]
+    fn test_generate_docx_bytes_with_options_toggles_page_breaks() {
+        let pages = vec![page(1, "First page"), page(2, "Second page")];
+
+        let with_breaks = generate_docx_bytes_with_options(&pages, None, None, true).unwrap();
+        let doc_with = parse_docx_bytes(&with_breaks);
+        assert!(doc_with.raw_document_xml.contains("<w:br w:type=\"page\"/>"));
+        assert!(
+            doc_with
+                .paragraphs
+                .iter()
+                .any(|p| p.runs.iter().any(|r| r.has_page_break))
+        );
+        assert!(doc_with.paragraphs.iter().any(|p| p.text() == "First page"));
+        assert!(doc_with.paragraphs.iter().any(|p| p.text() == "Second page"));
+
+        let without_breaks = generate_docx_bytes_with_options(&pages, None, None, false).unwrap();
+        let doc_without = parse_docx_bytes(&without_breaks);
+        assert!(
+            !doc_without
+                .raw_document_xml
+                .contains("<w:br w:type=\"page\"/>")
+        );
+        assert!(
+            !doc_without
+                .paragraphs
+                .iter()
+                .any(|p| p.runs.iter().any(|r| r.has_page_break))
+        );
+        assert!(
+            doc_without
+                .paragraphs
+                .iter()
+                .any(|p| p.text() == "First page")
+        );
+        assert!(
+            doc_without
+                .paragraphs
+                .iter()
+                .any(|p| p.text() == "Second page")
+        );
     }
 }

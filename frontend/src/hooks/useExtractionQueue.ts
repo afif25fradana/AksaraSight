@@ -9,6 +9,7 @@ import {
   listDocuments,
   registerDocuments,
   removeDocument,
+  type ExportDocumentOptions,
 } from '../ipc/commands';
 import {
   onDocumentsRejected,
@@ -251,15 +252,21 @@ export function useExtractionQueue(selectedDpi: number) {
   }, [toast]);
 
   const handleExportDocument = useCallback(
-    async (doc: DocumentItem, format: ExportFormat) => {
+    async (
+      doc: DocumentItem,
+      format: ExportFormat,
+      options?: ExportDocumentOptions
+    ): Promise<boolean> => {
       try {
         const destPath = await saveExportDialog(doc.name, format);
-        if (!destPath) return;
-        const writtenPath = await exportDocument(doc.id, format, destPath);
+        if (!destPath) return false;
+        const writtenPath = await exportDocument(doc.id, format, destPath, options);
         const label = format === 'docx' ? 'Word document' : 'Markdown';
         toast.success(`Exported ${label} to ${writtenPath}`);
+        return true;
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
+        return false;
       }
     },
     [toast]

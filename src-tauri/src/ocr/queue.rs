@@ -379,9 +379,40 @@ impl DocumentRegistry {
     }
 
     pub fn get_export_markdown(&self, doc_id: &str) -> Option<(String, String)> {
+        self.get_export_markdown_scoped(doc_id, None, true)
+    }
+
+    pub fn get_export_markdown_scoped(
+        &self,
+        doc_id: &str,
+        page_number: Option<u32>,
+        include_page_breaks: bool,
+    ) -> Option<(String, String)> {
         let inner = self.inner.lock().expect("queue lock");
         let d = inner.docs.iter().find(|d| d.id == doc_id)?;
-        Some((d.name.clone(), d.to_dto().extracted_text))
+        let mut sorted: Vec<&PageResult> = d
+            .pages_data
+            .values()
+            .filter(|p| {
+                matches!(p.status, JobStatus::Success | JobStatus::Partial)
+                    && !p.markdown.trim().is_empty()
+                    && page_number.is_none_or(|n| p.page_num == n)
+            })
+            .collect();
+        sorted.sort_by_key(|p| p.page_num);
+
+        let separator = if include_page_breaks {
+            "\n\n---\n\n"
+        } else {
+            "\n\n"
+        };
+        let markdown = sorted
+            .into_iter()
+            .map(|p| p.markdown.as_str())
+            .collect::<Vec<_>>()
+            .join(separator);
+
+        Some((d.name.clone(), markdown))
     }
 
     /// Returns `(doc_name, sorted_valid_pages, partial_notice)` for `.docx` export.
@@ -391,6 +422,14 @@ impl DocumentRegistry {
         &self,
         doc_id: &str,
     ) -> Option<(String, Vec<ExportPage>, Option<String>)> {
+        self.get_export_pages_scoped(doc_id, None)
+    }
+
+    pub fn get_export_pages_scoped(
+        &self,
+        doc_id: &str,
+        page_number: Option<u32>,
+    ) -> Option<(String, Vec<ExportPage>, Option<String>)> {
         let inner = self.inner.lock().expect("queue lock");
         let d = inner.docs.iter().find(|d| d.id == doc_id)?;
         let mut sorted: Vec<&PageResult> = d
@@ -399,9 +438,30 @@ impl DocumentRegistry {
             .filter(|p| {
                 matches!(p.status, JobStatus::Success | JobStatus::Partial)
                     && !p.markdown.trim().is_empty()
+                    && page_number.is_none_or(|n| p.page_num == n)
             })
             .collect();
         sorted.sort_by_key(|p| p.page_num);
+
+        let notice = match page_number {
+            None => {
+                if matches!(d.status, QueueDocStatus::Truncated | QueueDocStatus::Failed) {
+                    d.status_note.clone()
+                } else {
+                    None
+                }
+            }
+            Some(_) => {
+                if sorted
+                    .iter()
+                    .any(|p| p.status == JobStatus::Partial || p.truncated)
+                {
+                    d.status_note.clone()
+                } else {
+                    None
+                }
+            }
+        };
 
         let pages = sorted
             .into_iter()
@@ -411,12 +471,6 @@ impl DocumentRegistry {
                 status: p.status,
             })
             .collect();
-
-        let notice = if matches!(d.status, QueueDocStatus::Truncated | QueueDocStatus::Failed) {
-            d.status_note.clone()
-        } else {
-            None
-        };
 
         Some((d.name.clone(), pages, notice))
     }
@@ -805,5 +859,200 @@ mod tests {
             notice_failed.as_deref(),
             Some("Extraction failed on page 4")
         );
+    }
+
+    #[test]
+    fn get_export_markdown_scoped_filters_page_and_toggles_separator() {
+        let reg = DocumentRegistry::new();
+        assert!(reg.get_export_markdown_scoped("missing", Some(1), true).is_none());
+
+        let mut pages = HashMap::new();
+        pages.insert(
+            2,
+            PageResult {
+                page_num: 2,
+                markdown: "Page two".into(),
+                latency: 0.1,
+                status: JobStatus::Success,
+                error: None,
+                truncated: false,
+                tokens: None,
+            },
+        );
+        pages.insert(
+            1,
+            PageResult {
+                page_num: 1,
+                markdown: "Page one".into(),
+                latency: 0.1,
+                status: JobStatus::Partial,
+                error: None,
+                truncated: true,
+                tokens: None,
+            },
+        );
+        pages.insert(
+            3,
+            PageResult {
+                page_num: 3,
+                markdown: "Ignored failed".into(),
+                latency: 0.1,
+                status: JobStatus::Failed,
+                error: Some("err".into()),
+                truncated: false,
+                tokens: None,
+            },
+        );
+        pages.insert(
+            4,
+            PageResult {
+                page_num: 4,
+                markdown: "   \n ".into(),
+                latency: 0.1,
+                status: JobStatus::Success,
+                error: None,
+                truncated: false,
+                tokens: None,
+            },
+        );
+
+        reg.insert(StoredDocument {
+            id: "doc-md".into(),
+            name: "multi.pdf".into(),
+            path: PathBuf::from(r"C:\docs\multi.pdf"),
+            page_count: 4,
+            size_label: "1.0 MB".into(),
+            status: QueueDocStatus::Truncated,
+            status_note: Some("Truncated".into()),
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: pages,
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        });
+
+        let (name_all, md_breaks) = reg
+            .get_export_markdown_scoped("doc-md", None, true)
+            .unwrap();
+        assert_eq!(name_all, "multi.pdf");
+        assert_eq!(md_breaks, "Page one\n\n---\n\nPage two");
+
+        let (_, md_no_breaks) = reg
+            .get_export_markdown_scoped("doc-md", None, false)
+            .unwrap();
+        assert_eq!(md_no_breaks, "Page one\n\nPage two");
+
+        let (_, md_page_2) = reg
+            .get_export_markdown_scoped("doc-md", Some(2), true)
+            .unwrap();
+        assert_eq!(md_page_2, "Page two");
+
+        let (_, md_page_3) = reg
+            .get_export_markdown_scoped("doc-md", Some(3), false)
+            .unwrap();
+        assert_eq!(md_page_3, "");
+    }
+
+    #[test]
+    fn get_export_pages_scoped_filters_page_and_scopes_notice_to_selected_page() {
+        let reg = DocumentRegistry::new();
+        assert!(reg.get_export_pages_scoped("missing", Some(1)).is_none());
+
+        let mut pages = HashMap::new();
+        pages.insert(
+            1,
+            PageResult {
+                page_num: 1,
+                markdown: "Page 1 partial".into(),
+                latency: 0.1,
+                status: JobStatus::Partial,
+                error: None,
+                truncated: true,
+                tokens: None,
+            },
+        );
+        pages.insert(
+            2,
+            PageResult {
+                page_num: 2,
+                markdown: "Page 2 clean".into(),
+                latency: 0.1,
+                status: JobStatus::Success,
+                error: None,
+                truncated: false,
+                tokens: None,
+            },
+        );
+        pages.insert(
+            3,
+            PageResult {
+                page_num: 3,
+                markdown: "Page 3 failed".into(),
+                latency: 0.1,
+                status: JobStatus::Failed,
+                error: Some("err".into()),
+                truncated: false,
+                tokens: None,
+            },
+        );
+        pages.insert(
+            4,
+            PageResult {
+                page_num: 4,
+                markdown: "Page 4 truncated".into(),
+                latency: 0.1,
+                status: JobStatus::Success,
+                error: None,
+                truncated: true,
+                tokens: None,
+            },
+        );
+
+        reg.insert(StoredDocument {
+            id: "doc-trunc".into(),
+            name: "trunc.pdf".into(),
+            path: PathBuf::from(r"C:\docs\trunc.pdf"),
+            page_count: 4,
+            size_label: "1.0 MB".into(),
+            status: QueueDocStatus::Truncated,
+            status_note: Some("Truncated at limit".into()),
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: pages,
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        });
+
+        let (_, clean_pages, clean_notice) = reg
+            .get_export_pages_scoped("doc-trunc", Some(2))
+            .unwrap();
+        assert_eq!(
+            clean_pages,
+            vec![ExportPage {
+                page_num: 2,
+                markdown: "Page 2 clean".into(),
+                status: JobStatus::Success,
+            }]
+        );
+        assert_eq!(clean_notice, None);
+
+        let (_, partial_pages, partial_notice) = reg
+            .get_export_pages_scoped("doc-trunc", Some(1))
+            .unwrap();
+        assert_eq!(partial_pages.len(), 1);
+        assert_eq!(partial_pages[0].page_num, 1);
+        assert_eq!(partial_notice.as_deref(), Some("Truncated at limit"));
+
+        let (_, trunc_flag_pages, trunc_flag_notice) = reg
+            .get_export_pages_scoped("doc-trunc", Some(4))
+            .unwrap();
+        assert_eq!(trunc_flag_pages.len(), 1);
+        assert_eq!(trunc_flag_notice.as_deref(), Some("Truncated at limit"));
+
+        let (_, failed_pages, failed_notice) = reg
+            .get_export_pages_scoped("doc-trunc", Some(3))
+            .unwrap();
+        assert!(failed_pages.is_empty());
+        assert_eq!(failed_notice, None);
     }
 }

@@ -396,6 +396,7 @@ fn convert_otsl_segment(seg: &str) -> String {
     }
 
     let num_rows = rows.len();
+    let min_orig_cols = rows.iter().map(Vec::len).min().unwrap_or(0);
     let num_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
     for row in &mut rows {
         while row.len() < num_cols {
@@ -464,7 +465,9 @@ fn convert_otsl_segment(seg: &str) -> String {
     }
 
     let mut effective_cols = num_cols;
-    while effective_cols > 1 && (0..num_rows).all(|r| grid_text[r][effective_cols - 1].is_empty()) {
+    while effective_cols > min_orig_cols.max(1)
+        && (0..num_rows).all(|r| grid_text[r][effective_cols - 1].is_empty())
+    {
         effective_cols -= 1;
     }
 
@@ -716,12 +719,23 @@ mod tests {
     }
 
     #[test]
+    fn convert_otsl_preserves_consistent_trailing_empty_columns() {
+        let otsl = "<fcel>Row1A<fcel>Row1B<ecel><nl><fcel>Row2A<fcel>Row2B<ecel><nl>";
+        let html = convert_otsl_to_html(otsl);
+        assert_eq!(html.matches("<td>").count(), 6);
+        assert!(html.contains("  <tr>\n    <td>Row1A</td>\n    <td>Row1B</td>\n    <td></td>\n  </tr>"));
+        assert!(html.contains("  <tr>\n    <td>Row2A</td>\n    <td>Row2B</td>\n    <td></td>\n  </tr>"));
+    }
+
+    #[test]
     fn convert_otsl_trims_trailing_empty_columns_preserving_colspan_tails() {
         let trim = "<fcel>A<fcel>B<ecel><ecel><nl><fcel>1<fcel>2<ecel><nl>";
         let html_trim = convert_otsl_to_html(trim);
-        assert_eq!(html_trim.matches("<td>").count(), 4);
+        assert_eq!(html_trim.matches("<td>").count(), 6);
+        assert!(html_trim.contains("  <tr>\n    <td>A</td>\n    <td>B</td>\n    <td></td>\n  </tr>"));
+        assert!(html_trim.contains("  <tr>\n    <td>1</td>\n    <td>2</td>\n    <td></td>\n  </tr>"));
 
-        let span_tail = "<fcel>SpanTitle<lcel><lcel><ecel><nl><fcel>1<fcel>2<ecel><ecel><nl>";
+        let span_tail = "<fcel>SpanTitle<lcel><lcel><ecel><nl><fcel>1<fcel>2<nl>";
         let html_span = convert_otsl_to_html(span_tail);
         assert!(html_span.contains(r#"<td colspan="3">SpanTitle</td>"#));
         assert!(html_span.contains("  <tr>\n    <td>1</td>\n    <td>2</td>\n    <td></td>\n  </tr>"));

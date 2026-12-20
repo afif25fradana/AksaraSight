@@ -46,7 +46,11 @@
       "nsis": {
         "installMode": "currentUser",
         "compression": "lzma",
-        "installerHooks": "nsis/installer-hooks.nsh"
+        "installerHooks": "nsis/installer-hooks.nsh",
+        "languages": ["English"],
+        "customLanguageFiles": {
+          "English": "nsis/English.nsh"
+        }
       }
     }
   }

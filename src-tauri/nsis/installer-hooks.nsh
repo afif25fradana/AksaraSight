@@ -51,3 +51,19 @@
 
   !undef _AKSARA_VCREDIST_UID
 !macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    SetShellVarContext current
+    RMDir /r "$LOCALAPPDATA\AksaraSight\models"
+    RMDir /r "$LOCALAPPDATA\AksaraSight\runtimes"
+    RMDir /r "$LOCALAPPDATA\AksaraSight\logs"
+    SetOutPath "$TEMP"
+    RMDir "$LOCALAPPDATA\AksaraSight"
+    RMDir "$INSTDIR"
+    Delete "$APPDATA\AksaraSight\settings.json"
+    Delete "$APPDATA\AksaraSight\settings.json.tmp"
+    RMDir "$APPDATA\AksaraSight"
+  ${EndIf}
+!macroend

@@ -76,4 +76,20 @@ describe('OCR Output Renderers', () => {
     expect(ruleEl?.getAttribute('style')).toContain('10em');
     expect(ruleEl?.getAttribute('style')).not.toContain('500em');
   });
+
+  it('applies min-w-[3rem] to trailing empty table cells in dark and paper variants', () => {
+    const html =
+      '<table><thead><tr><th>Col A</th><th>Col B</th><th></th></tr></thead><tbody><tr><td>1</td><td>2</td><td></td></tr></tbody></table>';
+
+    for (const variant of ['dark', 'paper'] as const) {
+      const { container, unmount } = render(<TableRenderer tableHtml={html} variant={variant} />);
+      const headerCells = container.querySelectorAll('thead th');
+      const bodyCells = container.querySelectorAll('tbody td');
+      expect(headerCells).toHaveLength(3);
+      expect(bodyCells).toHaveLength(3);
+      expect(headerCells[2].className).toContain('min-w-[3rem]');
+      expect(bodyCells[2].className).toContain('min-w-[3rem]');
+      unmount();
+    }
+  });
 });

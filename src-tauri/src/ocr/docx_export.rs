@@ -967,22 +967,14 @@ fn render_parsed_html_table(
         return Ok(());
     }
 
-    let mut non_empty_end_col = 0usize;
     let mut total_rows = 0usize;
     let mut max_placed_end_col = 0usize;
-    for &(r, col, cell, rowspan, colspan) in &placements {
+    for &(r, col, _, rowspan, colspan) in &placements {
         total_rows = total_rows.max(r + rowspan);
         max_placed_end_col = max_placed_end_col.max(col + colspan);
-        if !cell.text.trim().is_empty() {
-            non_empty_end_col = non_empty_end_col.max(col + colspan);
-        }
     }
 
-    let max_cols = if non_empty_end_col > 0 {
-        non_empty_end_col.max(1)
-    } else {
-        max_placed_end_col
-    };
+    let max_cols = max_placed_end_col;
     if total_rows == 0 || max_cols == 0 {
         return Ok(());
     }
@@ -3127,18 +3119,22 @@ mod tests {
         assert_eq!(g[1][0], "Wide");
     }
 
-    // 40. test_html_table_trims_trailing_all_empty_columns_preserves_colspan_tail
+    // 40. test_html_table_preserves_trailing_empty_columns_and_colspan_tail
     #[test]
-    fn test_html_table_trims_trailing_all_empty_columns_preserves_colspan_tail() {
-        let html_trim = "<table>\n\
-                         <tr><td>A</td><td>B</td><td></td><td></td></tr>\n\
-                         <tr><td>1</td><td>2</td><td></td><td></td></tr>\n\
-                         </table>";
-        let doc_trim =
-            parse_docx_bytes(&generate_docx_bytes(&[page(1, html_trim)], None, None).unwrap());
-        assert_eq!(doc_trim.tables[0].col_count(), 2);
-        assert_eq!(doc_trim.tables[0].grid_texts()[0], vec!["A", "B"]);
-        assert_eq!(doc_trim.tables[0].grid_texts()[1], vec!["1", "2"]);
+    fn test_html_table_preserves_trailing_empty_columns_and_colspan_tail() {
+        let html_headerless = "<table>\n\
+                               <tr><td>A</td><td>B</td><td></td></tr>\n\
+                               <tr><td>1</td><td>2</td><td></td></tr>\n\
+                               </table>";
+        let doc = parse_docx_bytes(
+            &generate_docx_bytes(&[page(1, html_headerless)], None, None).unwrap(),
+        );
+        assert_eq!(doc.raw_document_xml.matches("<w:gridCol ").count(), 3);
+        assert_eq!(doc.tables[0].col_count(), 3);
+        assert_eq!(doc.tables[0].rows[0].cells.len(), 3);
+        assert_eq!(doc.tables[0].rows[1].cells.len(), 3);
+        assert_eq!(doc.tables[0].grid_texts()[0], vec!["A", "B", ""]);
+        assert_eq!(doc.tables[0].grid_texts()[1], vec!["1", "2", ""]);
 
         let html_span = "<table>\n\
                          <tr><td colspan=\"4\">Wide Header</td><td></td></tr>\n\
@@ -3146,9 +3142,21 @@ mod tests {
                          </table>";
         let doc_span =
             parse_docx_bytes(&generate_docx_bytes(&[page(1, html_span)], None, None).unwrap());
-        assert_eq!(doc_span.tables[0].col_count(), 4);
+        assert_eq!(doc_span.tables[0].col_count(), 5);
         assert_eq!(doc_span.tables[0].grid_texts()[0][0], "Wide Header");
         assert_eq!(doc_span.tables[0].grid_texts()[0][3], "Wide Header");
+        assert_eq!(doc_span.tables[0].grid_texts()[0][4], "");
+
+        let excess_empty_cells = "<td></td>".repeat(MAX_WORD_TABLE_COLUMNS + 4);
+        let html_clamped = format!("<table><tr><td>A</td>{excess_empty_cells}</tr></table>");
+        let doc_clamped = parse_docx_bytes(
+            &generate_docx_bytes(&[page(1, &html_clamped)], None, None).unwrap(),
+        );
+        assert_eq!(
+            doc_clamped.raw_document_xml.matches("<w:gridCol ").count(),
+            MAX_WORD_TABLE_COLUMNS
+        );
+        assert_eq!(doc_clamped.tables[0].col_count(), MAX_WORD_TABLE_COLUMNS);
     }
 
     // 41. test_html_table_extractor_preserves_empty_tr_when_active_rowspan_spans_into_it

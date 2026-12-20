@@ -267,7 +267,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
                       rowSpan={cell.rowSpan}
                       scope="col"
                       style={{ textAlign: cell.textAlign }}
-                      className={`px-3 py-2 border-r border-neutral-200 last:border-r-0 whitespace-pre-line ${cell.alignClass}`}
+                      className={`min-w-[3rem] px-3 py-2 border-r border-neutral-200 last:border-r-0 whitespace-pre-line ${cell.alignClass}`}
                     >
                       {cell.text}
                     </th>
@@ -290,7 +290,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
                         rowSpan={cell.rowSpan}
                         {...(cell.isHeader ? { scope: 'row' } : {})}
                         style={{ textAlign: cell.textAlign }}
-                        className={`px-3 py-2 border-r border-neutral-200 last:border-r-0 text-neutral-800 whitespace-pre-line ${
+                        className={`min-w-[3rem] px-3 py-2 border-r border-neutral-200 last:border-r-0 text-neutral-800 whitespace-pre-line ${
                           cell.isHeader ? 'font-semibold' : ''
                         } ${cell.alignClass}`}
                       >
@@ -373,7 +373,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
                     rowSpan={cell.rowSpan}
                     scope="col"
                     style={{ textAlign: cell.textAlign }}
-                    className={`px-3 py-2 border-r border-white/[0.04] last:border-r-0 whitespace-pre-line ${cell.alignClass}`}
+                    className={`min-w-[3rem] px-3 py-2 border-r border-white/[0.04] last:border-r-0 whitespace-pre-line ${cell.alignClass}`}
                   >
                     {cell.text}
                   </th>
@@ -401,7 +401,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
                       rowSpan={cell.rowSpan}
                       {...(cell.isHeader ? { scope: 'row' } : {})}
                       style={{ textAlign: cell.textAlign }}
-                      className={`px-3 py-2 border-r border-white/[0.04] last:border-r-0 text-[#F3F3F3] whitespace-pre-line ${
+                      className={`min-w-[3rem] px-3 py-2 border-r border-white/[0.04] last:border-r-0 text-[#F3F3F3] whitespace-pre-line ${
                         cell.isHeader ? 'font-semibold' : ''
                       } ${cell.alignClass}`}
                     >

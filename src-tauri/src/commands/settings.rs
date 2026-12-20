@@ -47,6 +47,69 @@ pub(crate) fn apply_first_run_backend(
     true
 }
 
+pub(crate) async fn resolve_first_run_backend_with<F, S>(
+    settings: &std::sync::Mutex<AppSettings>,
+    settings_persisted: &std::sync::Mutex<bool>,
+    hardware_cache: &tokio::sync::Mutex<Option<HardwareHint>>,
+    detector: F,
+    saver: S,
+) -> Result<BackendKind, String>
+where
+    F: FnOnce() -> HardwareHint + Send + 'static,
+    S: FnOnce(AppSettings) + Send + 'static,
+{
+    let needs_first_run = !*settings_persisted
+        .lock()
+        .map_err(|_| "Settings lock poisoned".to_string())?;
+
+    if needs_first_run {
+        let recommended = resolve_hardware_hint_with(hardware_cache, false, detector)
+            .await
+            .map(|h| h.recommended_backend)
+            .unwrap_or(BackendKind::Cpu);
+
+        let maybe_to_save = {
+            let mut s_guard = settings
+                .lock()
+                .map_err(|_| "Settings lock poisoned".to_string())?;
+            let mut p_guard = settings_persisted
+                .lock()
+                .map_err(|_| "Settings lock poisoned".to_string())?;
+            if apply_first_run_backend(&mut s_guard, &mut p_guard, recommended) {
+                Some(s_guard.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(to_save) = maybe_to_save
+            && let Err(err) = tokio::task::spawn_blocking(move || saver(to_save)).await
+        {
+            tracing::warn!("Failed to join first-run settings save task: {err}");
+        }
+    }
+
+    Ok(settings
+        .lock()
+        .map_err(|_| "Settings lock poisoned".to_string())?
+        .backend)
+}
+
+pub(crate) async fn ensure_first_run_backend(state: &AppState) -> Result<BackendKind, String> {
+    resolve_first_run_backend_with(
+        &state.settings,
+        &state.settings_persisted,
+        &state.cached_hardware_hint,
+        crate::hardware::detect_hardware_default,
+        |to_save| {
+            if let Err(err) = to_save.save_atomic(&settings_file_path()) {
+                tracing::warn!("Failed to persist first-run settings: {err}");
+            }
+        },
+    )
+    .await
+}
+
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     if let Some(err) = state
@@ -60,43 +123,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, Str
         ));
     }
 
-    let needs_first_run = !*state
-        .settings_persisted
-        .lock()
-        .map_err(|_| "Settings lock poisoned".to_string())?;
-
-    if needs_first_run {
-        let recommended = resolve_hardware_hint(&state, false)
-            .await
-            .map(|h| h.recommended_backend)
-            .unwrap_or(BackendKind::Cpu);
-
-        let maybe_to_save = {
-            let mut s_guard = state
-                .settings
-                .lock()
-                .map_err(|_| "Settings lock poisoned".to_string())?;
-            let mut p_guard = state
-                .settings_persisted
-                .lock()
-                .map_err(|_| "Settings lock poisoned".to_string())?;
-            if apply_first_run_backend(&mut s_guard, &mut p_guard, recommended) {
-                Some(s_guard.clone())
-            } else {
-                None
-            }
-        };
-
-        if let Some(to_save) = maybe_to_save {
-            match tokio::task::spawn_blocking(move || to_save.save_atomic(&settings_file_path()))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => tracing::warn!("Failed to persist first-run settings: {err}"),
-                Err(err) => tracing::warn!("Failed to join first-run settings save task: {err}"),
-            }
-        }
-    }
+    ensure_first_run_backend(&state).await?;
 
     let guard = state
         .settings
@@ -242,5 +269,103 @@ mod tests {
         assert_eq!(h3.recommended_backend, BackendKind::Cuda);
         assert_eq!(h3.vram_mb, Some(8192));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn resolve_first_run_backend_deduplicates_concurrent_callers_and_returns_detected_cuda() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let settings = Mutex::new(AppSettings::default());
+        let persisted = Mutex::new(false);
+        let cache = tokio::sync::Mutex::new(None);
+        let detect_calls = Arc::new(AtomicUsize::new(0));
+        let save_calls = Arc::new(AtomicUsize::new(0));
+
+        let make_detector = |counter: Arc<AtomicUsize>| {
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                HardwareHint {
+                    gpu_name: Some("RTX 3050".into()),
+                    vram_mb: Some(8192),
+                    driver_version: Some("560.94".into()),
+                    cuda_supported: true,
+                    recommended_backend: BackendKind::Cuda,
+                }
+            }
+        };
+        let make_saver = |counter: Arc<AtomicUsize>| {
+            move |_saved: AppSettings| {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+
+        let (b1, b2) = tokio::join!(
+            resolve_first_run_backend_with(
+                &settings,
+                &persisted,
+                &cache,
+                make_detector(Arc::clone(&detect_calls)),
+                make_saver(Arc::clone(&save_calls)),
+            ),
+            resolve_first_run_backend_with(
+                &settings,
+                &persisted,
+                &cache,
+                make_detector(Arc::clone(&detect_calls)),
+                make_saver(Arc::clone(&save_calls)),
+            ),
+        );
+
+        assert_eq!(b1.unwrap(), BackendKind::Cuda);
+        assert_eq!(b2.unwrap(), BackendKind::Cuda);
+        assert_eq!(settings.lock().unwrap().backend, BackendKind::Cuda);
+        assert!(*persisted.lock().unwrap());
+        assert_eq!(detect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(save_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_first_run_backend_respects_persisted_settings_without_redetecting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let settings = Mutex::new(AppSettings {
+            backend: BackendKind::Cpu,
+            ..Default::default()
+        });
+        let persisted = Mutex::new(true);
+        let cache = tokio::sync::Mutex::new(None);
+        let detect_calls = Arc::new(AtomicUsize::new(0));
+        let save_calls = Arc::new(AtomicUsize::new(0));
+
+        let d = Arc::clone(&detect_calls);
+        let s = Arc::clone(&save_calls);
+        let backend = resolve_first_run_backend_with(
+            &settings,
+            &persisted,
+            &cache,
+            move || {
+                d.fetch_add(1, Ordering::SeqCst);
+                HardwareHint {
+                    gpu_name: Some("RTX 3050".into()),
+                    vram_mb: Some(8192),
+                    driver_version: Some("560.94".into()),
+                    cuda_supported: true,
+                    recommended_backend: BackendKind::Cuda,
+                }
+            },
+            move |_saved| {
+                s.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(backend, BackendKind::Cpu);
+        assert_eq!(detect_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(save_calls.load(Ordering::SeqCst), 0);
     }
 }

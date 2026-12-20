@@ -55,7 +55,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   onContinueToWorkspace,
   onOpenSettings,
 }) => {
-  const activeBackend: BackendKind = downloadSnapshot?.active_backend ?? settings.backend;
+  const activeBackend: BackendKind = settings.backend;
   const runtimeReady = Boolean(downloadSnapshot?.runtime_installed[activeBackend]);
   const vlmReady = Boolean(downloadSnapshot?.vlm_installed);
   const layoutReady = Boolean(downloadSnapshot?.layout_installed && !downloadSnapshot?.layout_corrupt);

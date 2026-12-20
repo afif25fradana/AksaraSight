@@ -259,11 +259,7 @@ impl Drop for DownloadSlotGuard {
 
 #[tauri::command]
 pub async fn get_download_status(state: State<'_, AppState>) -> Result<DownloadSnapshot, String> {
-    let active_backend = state
-        .settings
-        .lock()
-        .map_err(|_| "Settings lock poisoned".to_string())?
-        .backend;
+    let active_backend = crate::commands::settings::ensure_first_run_backend(&state).await?;
     let active_downloads = state
         .downloads
         .lock()

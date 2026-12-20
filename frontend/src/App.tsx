@@ -71,26 +71,30 @@ function AppContent() {
     handleCancelDownload,
   } = useDownloads();
 
+  const activeBackend = isSettingsLoading
+    ? (downloadSnapshot?.active_backend ?? settings.backend)
+    : settings.backend;
   const isMissingRequiredArtifacts = Boolean(
     downloadSnapshot &&
-      (!downloadSnapshot.runtime_installed[downloadSnapshot.active_backend] ||
+      (!downloadSnapshot.runtime_installed[activeBackend] ||
         !downloadSnapshot.vlm_installed)
   );
+  const isInitialStatusLoading = isDownloadsInitialLoading || isSettingsLoading;
   const [showSetup, setShowSetup] = useState(false);
   const hasAutoRoutedSetupRef = useRef(false);
 
   useEffect(() => {
-    if (isDownloadsInitialLoading || hasAutoRoutedSetupRef.current) return;
+    if (isInitialStatusLoading || hasAutoRoutedSetupRef.current) return;
     hasAutoRoutedSetupRef.current = true;
     if (isMissingRequiredArtifacts) {
       setShowSetup(true);
     }
-  }, [isDownloadsInitialLoading, isMissingRequiredArtifacts]);
+  }, [isInitialStatusLoading, isMissingRequiredArtifacts]);
 
   const isSetupVisible =
     showSetup ||
     (!hasAutoRoutedSetupRef.current &&
-      !isDownloadsInitialLoading &&
+      !isInitialStatusLoading &&
       isMissingRequiredArtifacts);
 
   const {
@@ -151,7 +155,7 @@ function AppContent() {
   }, []);
 
   const handleDownloadAllMissing = useCallback(() => {
-    const targetBackend = downloadSnapshot?.active_backend ?? settings.backend;
+    const targetBackend = activeBackend;
     const missing: DownloadTarget[] = [];
     if (!downloadSnapshot?.runtime_installed[targetBackend]) {
       missing.push('runtime');
@@ -165,7 +169,7 @@ function AppContent() {
     if (missing.length > 0) {
       startBatchDownload(missing, targetBackend);
     }
-  }, [downloadSnapshot, settings.backend, startBatchDownload]);
+  }, [activeBackend, downloadSnapshot, startBatchDownload]);
 
   const handleToggleSidebar = useCallback(() => {
     setIsSidebarCollapsed((prev) => !prev);
@@ -313,7 +317,7 @@ function AppContent() {
               onOpenLogsFolder={handleOpenLogs}
             />
           </div>
-        ) : isDownloadsInitialLoading ? (
+        ) : isInitialStatusLoading ? (
           <div
             id="view-loading"
             aria-busy="true"

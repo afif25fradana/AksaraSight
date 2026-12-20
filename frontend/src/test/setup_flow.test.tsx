@@ -611,4 +611,172 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
       expect(screen.getByRole('region', { name: /model setup/i })).toBeInTheDocument();
     });
   });
+
+  it('waits for get_settings and uses resolved CUDA backend even if get_download_status returned stale cpu', async () => {
+    let resolveSettings!: (settings: Record<string, unknown>) => void;
+    const pendingSettings = new Promise<Record<string, unknown>>((resolve) => {
+      resolveSettings = resolve;
+    });
+
+    invokeMock.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'get_settings':
+          return pendingSettings;
+        case 'detect_hardware_default':
+          return Promise.resolve({
+            gpu_name: 'RTX 3050',
+            vram_mb: 8192,
+            driver_version: '560.94',
+            cuda_supported: true,
+            recommended_backend: 'cuda',
+          });
+        case 'get_download_status':
+          return Promise.resolve(makeSnapshot({ active_backend: 'cpu' }));
+        case 'get_server_status':
+          return Promise.resolve({
+            status: 'OFFLINE',
+            message: 'Offline',
+            endpoint: 'http://127.0.0.1:8080/v1',
+            pid: null,
+            recent_logs: [],
+          });
+        case 'list_documents':
+          return Promise.resolve([]);
+        case 'download_runtime':
+        case 'download_vlm_model':
+        case 'download_layout_model':
+          return Promise.resolve();
+        default:
+          return Promise.resolve();
+      }
+    });
+
+    render(<App />);
+
+    // While get_settings is pending, SetupView must not flash stale CPU build.
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole('region', { name: /model setup/i })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveSettings({
+        backend: 'cuda',
+        dpi: 150,
+        prompt_mode: 'text',
+        two_stage_layout: true,
+        port: 8080,
+        max_tokens: 4096,
+        max_image_dimension: 2048,
+        timeout_secs: 60,
+        max_retries: 2,
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /model setup/i })).toBeInTheDocument();
+    });
+    expect(screen.getByText('CUDA build')).toBeInTheDocument();
+    expect(screen.queryByText('CPU build')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^download$/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+  });
+
+  it('updates missing-artifact detection and SetupView immediately after switching backend in Settings', async () => {
+    const staleCpuSnapshot = makeSnapshot({
+      active_backend: 'cpu',
+      runtime_installed: { cuda: false, vulkan: false, cpu: true },
+      vlm_installed: true,
+      layout_installed: true,
+    });
+
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
+      switch (cmd) {
+        case 'get_settings':
+          return Promise.resolve({
+            backend: 'cpu',
+            dpi: 150,
+            prompt_mode: 'text',
+            two_stage_layout: true,
+            port: 8080,
+            max_tokens: 4096,
+            max_image_dimension: 2048,
+            timeout_secs: 60,
+            max_retries: 2,
+          });
+        case 'save_settings': {
+          const payload = args as { settings: Record<string, unknown> };
+          return Promise.resolve(payload.settings);
+        }
+        case 'detect_hardware_default':
+          return Promise.resolve({
+            gpu_name: 'RTX 3050',
+            vram_mb: 8192,
+            driver_version: '560.94',
+            cuda_supported: true,
+            recommended_backend: 'cuda',
+          });
+        case 'get_download_status':
+          return Promise.resolve(staleCpuSnapshot);
+        case 'get_server_status':
+          return Promise.resolve({
+            status: 'OFFLINE',
+            message: 'Offline',
+            endpoint: 'http://127.0.0.1:8080/v1',
+            pid: null,
+            recent_logs: [],
+          });
+        case 'list_documents':
+          return Promise.resolve([]);
+        case 'download_runtime':
+          return Promise.resolve();
+        default:
+          return Promise.resolve();
+      }
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /document intake/i })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('button', { name: /open model setup/i })).not.toBeInTheDocument();
+
+    // Switch to Settings, pick CUDA, save, and return to Workspace.
+    fireEvent.click(screen.getByRole('button', { name: /^settings$/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/settings view/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('radio', { name: /cuda/i }));
+    fireEvent.click(screen.getByRole('button', { name: /save settings/i }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        'save_settings',
+        expect.objectContaining({
+          settings: expect.objectContaining({ backend: 'cuda' }),
+        })
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+
+    // Even with staleCpuSnapshot.active_backend === 'cpu', missing CUDA runtime must surface immediately.
+    const reopenBtn = await screen.findByRole('button', { name: /open model setup/i });
+    fireEvent.click(reopenBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /model setup/i })).toBeInTheDocument();
+    });
+    expect(screen.getByText('CUDA build')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^download$/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+  });
 });

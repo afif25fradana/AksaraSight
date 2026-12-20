@@ -614,6 +614,32 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
     });
   });
 
+  it('dismisses SetupView even if Skip is clicked before the initial auto-route effect flushes', async () => {
+    setupDefaultMocks();
+
+    const { container } = render(<App />);
+    let clicked = false;
+    const observer = new MutationObserver(() => {
+      if (clicked) return;
+      const skipBtn = screen.queryByRole('button', { name: /skip/i });
+      if (skipBtn) {
+        clicked = true;
+        observer.disconnect();
+        fireEvent.click(skipBtn);
+      }
+    });
+    observer.observe(container, { childList: true, subtree: true });
+
+    try {
+      await waitFor(() => {
+        expect(clicked).toBe(true);
+        expect(screen.getByRole('region', { name: /document intake/i })).toBeInTheDocument();
+      });
+    } finally {
+      observer.disconnect();
+    }
+  });
+
   it('waits for get_settings and uses resolved CUDA backend even if get_download_status returned stale cpu', async () => {
     let resolveSettings!: (settings: Record<string, unknown>) => void;
     const pendingSettings = new Promise<Record<string, unknown>>((resolve) => {

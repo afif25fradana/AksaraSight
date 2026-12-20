@@ -81,22 +81,18 @@ function AppContent() {
         !downloadSnapshot.vlm_installed)
   );
   const isInitialStatusLoading = isDownloadsInitialLoading || isSettingsLoading;
-  const [showSetup, setShowSetup] = useState(false);
-  const hasAutoRoutedSetupRef = useRef(false);
+  const [setupMode, setSetupMode] = useState<'auto' | 'open' | 'dismissed'>('auto');
 
   useEffect(() => {
-    if (isInitialStatusLoading || hasAutoRoutedSetupRef.current) return;
-    hasAutoRoutedSetupRef.current = true;
-    if (isMissingRequiredArtifacts) {
-      setShowSetup(true);
-    }
+    if (isInitialStatusLoading) return;
+    setSetupMode((prev) =>
+      prev === 'auto' ? (isMissingRequiredArtifacts ? 'open' : 'dismissed') : prev
+    );
   }, [isInitialStatusLoading, isMissingRequiredArtifacts]);
 
   const isSetupVisible =
-    showSetup ||
-    (!hasAutoRoutedSetupRef.current &&
-      !isInitialStatusLoading &&
-      isMissingRequiredArtifacts);
+    setupMode === 'open' ||
+    (setupMode === 'auto' && !isInitialStatusLoading && isMissingRequiredArtifacts);
 
   const {
     documents,
@@ -133,7 +129,7 @@ function AppContent() {
 
   const handleTabChange = useCallback(
     (nextTab: SidebarTab) => {
-      setShowSetup(false);
+      setSetupMode('dismissed');
       setCurrentTab(nextTab);
       if (nextTab !== 'workspace') {
         setPreviewMode((prev) => (prev === 'lightbox' ? 'card' : prev));
@@ -147,11 +143,11 @@ function AppContent() {
 
   const handleOpenSetup = useCallback(() => {
     setCurrentTab('workspace');
-    setShowSetup(true);
+    setSetupMode('open');
   }, []);
 
   const handleContinueToWorkspace = useCallback(() => {
-    setShowSetup(false);
+    setSetupMode('dismissed');
     setCurrentTab('workspace');
   }, []);
 
@@ -177,7 +173,7 @@ function AppContent() {
   }, []);
 
   const handleNewDocument = useCallback(() => {
-    setShowSetup(false);
+    setSetupMode('dismissed');
     setSelectedDocId(null);
     setPreviewMode('card');
     setCurrentTab('workspace');
@@ -190,7 +186,7 @@ function AppContent() {
         hasSeededPromptModeRef.current = true;
         setSelectedPromptMode(target.promptMode);
       }
-      setShowSetup(false);
+      setSetupMode('dismissed');
       setSelectedDocId(id);
       setCurrentTab('workspace');
     },

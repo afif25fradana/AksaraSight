@@ -5,6 +5,7 @@ import { IntakeView } from './components/workspace/IntakeView';
 import { DocumentPreviewPanel } from './components/workspace/DocumentPreviewPanel';
 import { ExtractedTextPanel } from './components/workspace/ExtractedTextPanel';
 import { SettingsView } from './components/settings/SettingsView';
+import { SetupView } from './components/setup/SetupView';
 import { ToastContainer } from './components/common/ToastContainer';
 import { ToastProvider, useToastContext } from './context/ToastContext';
 import { useSettings } from './hooks/useSettings';
@@ -13,7 +14,7 @@ import { useServerStatus } from './hooks/useServerStatus';
 import { useExtractionQueue } from './hooks/useExtractionQueue';
 import { useFocusTrap } from './hooks/useFocusTrap';
 import { openDataFolder, openLogsFolder } from './ipc/commands';
-import type { PromptMode } from './types';
+import type { DownloadTarget, PromptMode } from './types';
 
 type PreviewMode = 'card' | 'split' | 'lightbox';
 
@@ -56,15 +57,41 @@ function AppContent() {
 
   const {
     snapshot: downloadSnapshot,
+    isInitialLoading: isDownloadsInitialLoading,
     progressByTarget,
     errorByTarget,
     startingByTarget,
+    batchState,
     refreshStatus: refreshDownloads,
     startRuntimeDownload,
     startVlmDownload,
     startLayoutDownload,
+    startBatchDownload,
+    cancelBatchDownload,
     handleCancelDownload,
   } = useDownloads();
+
+  const isMissingRequiredArtifacts = Boolean(
+    downloadSnapshot &&
+      (!downloadSnapshot.runtime_installed[downloadSnapshot.active_backend] ||
+        !downloadSnapshot.vlm_installed)
+  );
+  const [showSetup, setShowSetup] = useState(false);
+  const hasAutoRoutedSetupRef = useRef(false);
+
+  useEffect(() => {
+    if (isDownloadsInitialLoading || hasAutoRoutedSetupRef.current) return;
+    hasAutoRoutedSetupRef.current = true;
+    if (isMissingRequiredArtifacts) {
+      setShowSetup(true);
+    }
+  }, [isDownloadsInitialLoading, isMissingRequiredArtifacts]);
+
+  const isSetupVisible =
+    showSetup ||
+    (!hasAutoRoutedSetupRef.current &&
+      !isDownloadsInitialLoading &&
+      isMissingRequiredArtifacts);
 
   const {
     documents,
@@ -101,6 +128,7 @@ function AppContent() {
 
   const handleTabChange = useCallback(
     (nextTab: SidebarTab) => {
+      setShowSetup(false);
       setCurrentTab(nextTab);
       if (nextTab !== 'workspace') {
         setPreviewMode((prev) => (prev === 'lightbox' ? 'card' : prev));
@@ -112,11 +140,39 @@ function AppContent() {
     [refreshDownloads]
   );
 
+  const handleOpenSetup = useCallback(() => {
+    setCurrentTab('workspace');
+    setShowSetup(true);
+  }, []);
+
+  const handleContinueToWorkspace = useCallback(() => {
+    setShowSetup(false);
+    setCurrentTab('workspace');
+  }, []);
+
+  const handleDownloadAllMissing = useCallback(() => {
+    const targetBackend = downloadSnapshot?.active_backend ?? settings.backend;
+    const missing: DownloadTarget[] = [];
+    if (!downloadSnapshot?.runtime_installed[targetBackend]) {
+      missing.push('runtime');
+    }
+    if (!downloadSnapshot?.vlm_installed) {
+      missing.push('vlm_model');
+    }
+    if (!downloadSnapshot?.layout_installed || downloadSnapshot?.layout_corrupt) {
+      missing.push('layout_model');
+    }
+    if (missing.length > 0) {
+      startBatchDownload(missing, targetBackend);
+    }
+  }, [downloadSnapshot, settings.backend, startBatchDownload]);
+
   const handleToggleSidebar = useCallback(() => {
     setIsSidebarCollapsed((prev) => !prev);
   }, []);
 
   const handleNewDocument = useCallback(() => {
+    setShowSetup(false);
     setSelectedDocId(null);
     setPreviewMode('card');
     setCurrentTab('workspace');
@@ -129,6 +185,7 @@ function AppContent() {
         hasSeededPromptModeRef.current = true;
         setSelectedPromptMode(target.promptMode);
       }
+      setShowSetup(false);
       setSelectedDocId(id);
       setCurrentTab('workspace');
     },
@@ -256,6 +313,35 @@ function AppContent() {
               onOpenLogsFolder={handleOpenLogs}
             />
           </div>
+        ) : isDownloadsInitialLoading ? (
+          <div
+            id="view-loading"
+            aria-busy="true"
+            className="flex-1 min-w-0 min-h-0 bg-[#171717]"
+          />
+        ) : isSetupVisible ? (
+          <div
+            id="view-setup"
+            className="relative z-10 flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col animate-fade-in"
+          >
+            <SetupView
+              settings={settings}
+              hardwareHint={hardwareHint}
+              downloadSnapshot={downloadSnapshot}
+              progressByTarget={progressByTarget}
+              errorByTarget={errorByTarget}
+              startingByTarget={startingByTarget}
+              batchState={batchState}
+              onDownloadAll={handleDownloadAllMissing}
+              onCancelAll={cancelBatchDownload}
+              onDownloadRuntime={startRuntimeDownload}
+              onDownloadVlm={startVlmDownload}
+              onDownloadLayout={startLayoutDownload}
+              onCancelDownload={handleCancelDownload}
+              onContinueToWorkspace={handleContinueToWorkspace}
+              onOpenSettings={handleOpenSettings}
+            />
+          </div>
         ) : (
           <div
             id="view-workspace"
@@ -269,6 +355,8 @@ function AppContent() {
                 isDragOver={isDragOver}
                 isEngineOnline={isEngineOnline}
                 isTransitioning={isTransitioning || serverStatus?.status === 'STARTING'}
+                isMissingRequiredArtifacts={isMissingRequiredArtifacts}
+                onOpenSetup={handleOpenSetup}
                 onPromptModeChange={handlePromptModeChange}
                 onDpiChange={handleDpiChange}
                 onOpenFilesDialog={handleOpenFilesDialog}
@@ -299,6 +387,8 @@ function AppContent() {
                     runningJobDocId={runningJobDocId}
                     isEngineOnline={isEngineOnline}
                     isTransitioning={isTransitioning || serverStatus?.status === 'STARTING'}
+                    isMissingRequiredArtifacts={isMissingRequiredArtifacts}
+                    onOpenSetup={handleOpenSetup}
                     selectedDpi={settings.dpi}
                     promptMode={selectedPromptMode}
                     onPromptModeChange={handlePromptModeChange}
@@ -319,6 +409,8 @@ function AppContent() {
                   runningJobDocId={runningJobDocId}
                   isEngineOnline={isEngineOnline}
                   isTransitioning={isTransitioning || serverStatus?.status === 'STARTING'}
+                  isMissingRequiredArtifacts={isMissingRequiredArtifacts}
+                  onOpenSetup={handleOpenSetup}
                   selectedDpi={settings.dpi}
                   promptMode={selectedPromptMode}
                   onPromptModeChange={handlePromptModeChange}

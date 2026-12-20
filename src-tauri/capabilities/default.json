@@ -6,6 +6,7 @@
   "permissions": [
     "core:default",
     "core:event:default",
+    "core:window:allow-set-progress-bar",
     "dialog:allow-open",
     "dialog:allow-save",
     "opener:allow-open-path"

@@ -30,6 +30,8 @@ export interface ExtractedTextPanelProps {
   runningJobDocId: string | null;
   isEngineOnline: boolean;
   isTransitioning?: boolean;
+  isMissingRequiredArtifacts?: boolean;
+  onOpenSetup?: () => void;
   selectedDpi: number;
   promptMode?: PromptMode;
   onPromptModeChange?: (mode: PromptMode) => void;
@@ -55,6 +57,8 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
   runningJobDocId,
   isEngineOnline,
   isTransitioning = false,
+  isMissingRequiredArtifacts = false,
+  onOpenSetup,
   selectedDpi,
   promptMode,
   onPromptModeChange,
@@ -463,32 +467,53 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
                 <div className="w-full max-w-sm rounded-xl bg-[#121212] border border-white/[0.06] p-5 flex flex-col items-start gap-4">
                   <div className="space-y-1.5">
                     <div className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-red-400 shrink-0" />
-                      <p className="text-sm font-semibold text-[#F3F3F3]">Local Engine Offline</p>
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          isMissingRequiredArtifacts && onOpenSetup ? 'bg-amber-400' : 'bg-red-400'
+                        }`}
+                      />
+                      <p className="text-sm font-semibold text-[#F3F3F3]">
+                        {isMissingRequiredArtifacts && onOpenSetup
+                          ? 'Model Setup Required'
+                          : 'Local Engine Offline'}
+                      </p>
                     </div>
                     <p className="text-[13px] text-white/60 leading-relaxed">
-                      The local llama-server backend is not currently running. Start the engine to run document OCR.
+                      {isMissingRequiredArtifacts && onOpenSetup
+                        ? 'Required OCR runtime or model weights are not installed. Complete setup before starting the local engine.'
+                        : 'The local llama-server backend is not currently running. Start the engine to run document OCR.'}
                     </p>
                   </div>
                   <div className="flex items-center gap-2 pt-1">
-                    <button
-                      onClick={onStartEngine}
-                      disabled={isTransitioning}
-                      className="h-8 bg-[#2563EB] hover:bg-[#3B82F6] text-white font-medium px-3.5 rounded-md flex items-center gap-1.5 text-[13px] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
-                      type="button"
-                    >
-                      {isTransitioning ? (
-                        <>
-                          <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
-                          <span>Starting...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
-                          <span>Start Engine</span>
-                        </>
-                      )}
-                    </button>
+                    {isMissingRequiredArtifacts && onOpenSetup ? (
+                      <button
+                        onClick={onOpenSetup}
+                        className="h-8 bg-[#2563EB] hover:bg-[#3B82F6] text-white font-medium px-3.5 rounded-md flex items-center gap-1.5 text-[13px] cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
+                        type="button"
+                      >
+                        <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Open Model Setup</span>
+                      </button>
+                    ) : (
+                      <button
+                        onClick={onStartEngine}
+                        disabled={isTransitioning}
+                        className="h-8 bg-[#2563EB] hover:bg-[#3B82F6] text-white font-medium px-3.5 rounded-md flex items-center gap-1.5 text-[13px] cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
+                        type="button"
+                      >
+                        {isTransitioning ? (
+                          <>
+                            <RefreshCw className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                            <span>Starting...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                            <span>Start Engine</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                     <button
                       onClick={onOpenSettings}
                       className="h-8 hover:bg-white/[0.06] text-[#E5E5E5] font-medium px-3 rounded-md text-[13px] cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"

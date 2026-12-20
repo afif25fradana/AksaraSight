@@ -361,7 +361,8 @@ describe('App Tauri IPC Integration', () => {
       expect(invokeMock).toHaveBeenCalledWith('get_download_status', undefined);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    const nav = screen.getByRole('navigation', { name: 'Application Navigation' });
+    fireEvent.click(within(nav).getByRole('button', { name: 'Settings' }));
 
     await waitFor(() => {
       const progressbar = screen.getByRole('progressbar', {
@@ -442,7 +443,8 @@ describe('App Tauri IPC Integration', () => {
       expect(invokeMock).toHaveBeenCalledWith('get_download_status', undefined);
     });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    const nav = screen.getByRole('navigation', { name: 'Application Navigation' });
+    fireEvent.click(within(nav).getByRole('button', { name: 'Settings' }));
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Re-detect/i })).toBeInTheDocument();
@@ -534,7 +536,7 @@ describe('App Tauri IPC Integration', () => {
     });
 
     // Select Table mode in IntakeView before dropping a new file
-    fireEvent.click(screen.getByRole('button', { name: 'Table' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Table' }));
     expect(screen.getByRole('button', { name: 'Table' })).toHaveAttribute('aria-pressed', 'true');
 
     await act(async () => {
@@ -601,7 +603,8 @@ describe('App Tauri IPC Integration', () => {
     // Switching away from Workspace resets Lightbox so it does not reopen on return
     fireEvent.click(lightboxTrigger);
     expect(screen.getByRole('dialog', { name: /Document preview: invoice\.pdf/i })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    const nav = screen.getByRole('navigation', { name: 'Application Navigation' });
+    fireEvent.click(within(nav).getByRole('button', { name: 'Settings' }));
     expect(screen.queryByRole('dialog', { name: /Document preview: invoice\.pdf/i })).toBeNull();
     fireEvent.click(screen.getByText('invoice.pdf'));
     expect(screen.getByRole('button', { name: 'Open preview lightbox' })).toBeInTheDocument();
@@ -633,5 +636,65 @@ describe('App Tauri IPC Integration', () => {
 
     // Explicit Intake View must remain open
     expect(screen.getByRole('button', { name: /Drop PDF or image files here/i })).toBeInTheDocument();
+  });
+
+  it('routes directly from startup loading to SetupView without flashing IntakeView when required artifacts are missing', async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === 'get_download_status') {
+        return Promise.resolve({
+          runtime_installed: { cuda: false, vulkan: false, cpu: false },
+          active_backend: 'cuda',
+          vlm_installed: false,
+          layout_installed: false,
+          layout_corrupt: null,
+          active_downloads: {},
+        });
+      }
+      return baseImpl(cmd, args);
+    });
+
+    let workspaceFlashed = false;
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (
+          record.type === 'attributes' &&
+          record.target instanceof HTMLElement &&
+          record.target.id === 'view-workspace'
+        ) {
+          workspaceFlashed = true;
+        }
+        for (const node of record.addedNodes) {
+          if (
+            node instanceof HTMLElement &&
+            (node.id === 'view-workspace' || node.querySelector('#view-workspace') !== null)
+          ) {
+            workspaceFlashed = true;
+          }
+        }
+      }
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    observer.observe(host, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['id'],
+    });
+
+    try {
+      render(<App />, { container: host });
+
+      await waitFor(() => {
+        expect(host.querySelector('#view-setup')).not.toBeNull();
+      });
+
+      expect(workspaceFlashed).toBe(false);
+    } finally {
+      observer.disconnect();
+      host.remove();
+    }
   });
 });

@@ -8,6 +8,8 @@ export interface IntakeViewProps {
   isDragOver?: boolean;
   isEngineOnline: boolean;
   isTransitioning?: boolean;
+  isMissingRequiredArtifacts?: boolean;
+  onOpenSetup?: () => void;
   onPromptModeChange: (mode: PromptMode) => void;
   onDpiChange: (dpi: number) => void;
   onOpenFilesDialog: () => void;
@@ -28,6 +30,8 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
   isDragOver = false,
   isEngineOnline,
   isTransitioning = false,
+  isMissingRequiredArtifacts = false,
+  onOpenSetup,
   onPromptModeChange,
   onDpiChange,
   onOpenFilesDialog,
@@ -129,21 +133,35 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
         </div>
 
         {!isEngineOnline && (
-          <p className="text-[12.5px] text-white/55 flex items-center gap-2 text-center">
-            <span className="w-1.5 h-1.5 rounded-full bg-red-400/90 shrink-0" aria-hidden="true" />
-            <span>Local OCR engine is offline.</span>
-            <button
-              type="button"
-              onClick={onStartEngine}
-              disabled={isTransitioning}
-              className="text-[#E5E5E5] hover:text-white underline underline-offset-2 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 rounded-sm"
-            >
-              {isTransitioning && (
-                <RefreshCw className="w-3 h-3 animate-spin" aria-hidden="true" />
-              )}
-              <span>{isTransitioning ? 'Starting...' : 'Start Engine'}</span>
-            </button>
-          </p>
+          isMissingRequiredArtifacts && onOpenSetup ? (
+            <p className="text-[12.5px] text-white/55 flex items-center gap-2 text-center">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-400/90 shrink-0" aria-hidden="true" />
+              <span>Required OCR runtime or model weights are not installed.</span>
+              <button
+                type="button"
+                onClick={onOpenSetup}
+                className="text-[#E5E5E5] hover:text-white underline underline-offset-2 font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 rounded-sm"
+              >
+                <span>Open Model Setup</span>
+              </button>
+            </p>
+          ) : (
+            <p className="text-[12.5px] text-white/55 flex items-center gap-2 text-center">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-400/90 shrink-0" aria-hidden="true" />
+              <span>Local OCR engine is offline.</span>
+              <button
+                type="button"
+                onClick={onStartEngine}
+                disabled={isTransitioning}
+                className="text-[#E5E5E5] hover:text-white underline underline-offset-2 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 rounded-sm"
+              >
+                {isTransitioning && (
+                  <RefreshCw className="w-3 h-3 animate-spin" aria-hidden="true" />
+                )}
+                <span>{isTransitioning ? 'Starting...' : 'Start Engine'}</span>
+              </button>
+            </p>
+          )
         )}
       </div>
     </section>

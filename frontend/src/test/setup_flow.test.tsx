@@ -1,0 +1,614 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import App from '../App';
+import { computeTaskbarProgressState } from '../hooks/useDownloads';
+import { ProgressBarStatus, setTaskbarProgress } from '../ipc/window';
+import type { DownloadProgressEvent, DownloadSnapshot } from '../types';
+
+const invokeMock = vi.fn();
+const isTauriMock = vi.fn(() => true);
+const setProgressBarMock = vi.fn<(state: unknown) => Promise<void>>(async () => {});
+const listenHandlers: Record<string, Set<(ev: { payload: unknown }) => void>> = {};
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
+  isTauri: () => isTauriMock(),
+}));
+
+vi.mock('@tauri-apps/api/window', () => ({
+  ProgressBarStatus: {
+    None: 'none',
+    Normal: 'normal',
+    Indeterminate: 'indeterminate',
+    Paused: 'paused',
+    Error: 'error',
+  },
+  getCurrentWindow: () => ({
+    setProgressBar: (state: unknown) => setProgressBarMock(state),
+  }),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (event: string, cb: (ev: { payload: unknown }) => void) => {
+    if (!listenHandlers[event]) {
+      listenHandlers[event] = new Set();
+    }
+    listenHandlers[event].add(cb);
+    return () => {
+      listenHandlers[event]?.delete(cb);
+    };
+  }),
+}));
+
+vi.mock('@tauri-apps/api/webviewWindow', () => ({
+  getCurrentWebviewWindow: () => ({
+    onDragDropEvent: async () => () => {},
+  }),
+}));
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: vi.fn(),
+  save: vi.fn(),
+}));
+
+function emitListenEvent(event: string, payload: unknown) {
+  listenHandlers[event]?.forEach((cb) => cb({ payload }));
+}
+
+function makeSnapshot(overrides: Partial<DownloadSnapshot> = {}): DownloadSnapshot {
+  return {
+    runtime_installed: { cuda: false, vulkan: false, cpu: false },
+    active_backend: 'cuda',
+    vlm_installed: false,
+    layout_installed: false,
+    layout_corrupt: null,
+    active_downloads: {},
+    ...overrides,
+  };
+}
+
+function makeProgress(overrides: Partial<DownloadProgressEvent> = {}): DownloadProgressEvent {
+  return {
+    target: 'runtime',
+    stage: 'Downloading llama-b11361-bin-win-cuda-12.4-x64.zip',
+    current_file: 'llama-b11361-bin-win-cuda-12.4-x64.zip',
+    bytes_downloaded: 500,
+    total_bytes: 1000,
+    percent: 50,
+    done: false,
+    error: null,
+    ...overrides,
+  };
+}
+
+function setupDefaultMocks(options?: {
+  downloadStatus?: () => Promise<DownloadSnapshot>;
+  serverStatus?: 'OFFLINE' | 'READY';
+}) {
+  const statusFn = options?.downloadStatus ?? (() => Promise.resolve(makeSnapshot()));
+  const serverState = options?.serverStatus ?? 'OFFLINE';
+
+  invokeMock.mockImplementation((cmd: string) => {
+    switch (cmd) {
+      case 'get_settings':
+        return Promise.resolve({
+          backend: 'cuda',
+          dpi: 150,
+          prompt_mode: 'text',
+          two_stage_layout: true,
+          port: 8080,
+          max_tokens: 4096,
+          max_image_dimension: 2048,
+          timeout_secs: 60,
+          max_retries: 2,
+        });
+      case 'detect_hardware_default':
+        return Promise.resolve({
+          gpu_name: 'RTX 4070',
+          vram_mb: 12288,
+          driver_version: '560.94',
+          cuda_supported: true,
+          recommended_backend: 'cuda',
+        });
+      case 'get_download_status':
+        return statusFn();
+      case 'get_server_status':
+        return Promise.resolve({
+          status: serverState,
+          message: serverState === 'READY' ? 'Ready' : 'Offline',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: serverState === 'READY' ? 1010 : null,
+          recent_logs: [],
+        });
+      case 'list_documents':
+        return Promise.resolve([]);
+      case 'download_runtime':
+      case 'download_vlm_model':
+      case 'download_layout_model':
+        return Promise.resolve();
+      case 'cancel_download':
+        return Promise.resolve(true);
+      default:
+        return Promise.resolve();
+    }
+  });
+}
+
+describe('computeTaskbarProgressState', () => {
+  it('returns None when no downloads are active', () => {
+    expect(computeTaskbarProgressState({}, { active: false, total: 0, completed: 0 })).toEqual({
+      status: ProgressBarStatus.None,
+    });
+  });
+
+  it('returns Indeterminate during SHA-256 verification or unknown size at 0%', () => {
+    expect(
+      computeTaskbarProgressState(
+        {
+          vlm_model: makeProgress({
+            target: 'vlm_model',
+            stage: 'Verifying PaddleOCR-VL-1.6-GGUF.gguf (SHA-256)...',
+            bytes_downloaded: 1000,
+            total_bytes: 1000,
+            percent: 100,
+          }),
+        },
+        { active: true, total: 3, completed: 1 }
+      )
+    ).toEqual({ status: ProgressBarStatus.Indeterminate });
+
+    expect(
+      computeTaskbarProgressState(
+        {
+          runtime: makeProgress({
+            target: 'runtime',
+            stage: 'Starting download...',
+            bytes_downloaded: 0,
+            total_bytes: 0,
+            percent: 0,
+          }),
+        },
+        { active: false, total: 0, completed: 0 }
+      )
+    ).toEqual({ status: ProgressBarStatus.Indeterminate });
+  });
+
+  it('computes monotonic integer 0..100 progress during sequential batch', () => {
+    const state = computeTaskbarProgressState(
+      {
+        vlm_model: makeProgress({
+          target: 'vlm_model',
+          bytes_downloaded: 504,
+          total_bytes: 1000,
+          percent: 50.4,
+        }),
+      },
+      { active: true, total: 3, completed: 1 }
+    );
+    expect(state).toEqual({
+      status: ProgressBarStatus.Normal,
+      progress: 50,
+    });
+    expect(Number.isInteger(state.progress)).toBe(true);
+  });
+
+  it('computes weighted byte ratio or arithmetic mean for standalone downloads', () => {
+    const weighted = computeTaskbarProgressState(
+      {
+        runtime: makeProgress({ target: 'runtime', bytes_downloaded: 100, total_bytes: 200, percent: 50 }),
+        vlm_model: makeProgress({ target: 'vlm_model', bytes_downloaded: 200, total_bytes: 800, percent: 25 }),
+      },
+      { active: false, total: 0, completed: 0 }
+    );
+    expect(weighted).toEqual({ status: ProgressBarStatus.Normal, progress: 30 });
+
+    const meanFallback = computeTaskbarProgressState(
+      {
+        runtime: makeProgress({ target: 'runtime', bytes_downloaded: 0, total_bytes: 0, percent: 40 }),
+        vlm_model: makeProgress({ target: 'vlm_model', bytes_downloaded: 80, total_bytes: 100, percent: 80 }),
+      },
+      { active: false, total: 0, completed: 0 }
+    );
+    expect(meanFallback).toEqual({ status: ProgressBarStatus.Normal, progress: 60 });
+  });
+});
+
+describe('setTaskbarProgress (ipc/window.ts)', () => {
+  beforeEach(() => {
+    isTauriMock.mockReset();
+    setProgressBarMock.mockReset();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('no-ops cleanly when isTauri() is false', async () => {
+    isTauriMock.mockReturnValue(false);
+    await setTaskbarProgress({ status: ProgressBarStatus.Normal, progress: 50 });
+    expect(setProgressBarMock).not.toHaveBeenCalled();
+  });
+
+  it('clamps and rounds progress to integer 0..100 and omits undefined progress', async () => {
+    isTauriMock.mockReturnValue(true);
+    await setTaskbarProgress({ status: ProgressBarStatus.Normal, progress: 42.7 });
+    expect(setProgressBarMock).toHaveBeenLastCalledWith({
+      status: ProgressBarStatus.Normal,
+      progress: 43,
+    });
+
+    await setTaskbarProgress({ status: ProgressBarStatus.Normal, progress: 140 });
+    expect(setProgressBarMock).toHaveBeenLastCalledWith({
+      status: ProgressBarStatus.Normal,
+      progress: 100,
+    });
+
+    await setTaskbarProgress({ status: ProgressBarStatus.Normal, progress: -12 });
+    expect(setProgressBarMock).toHaveBeenLastCalledWith({
+      status: ProgressBarStatus.Normal,
+      progress: 0,
+    });
+
+    await setTaskbarProgress({ status: ProgressBarStatus.None });
+    expect(setProgressBarMock).toHaveBeenLastCalledWith({
+      status: ProgressBarStatus.None,
+    });
+    const lastArg = setProgressBarMock.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect('progress' in lastArg).toBe(false);
+  });
+
+  it('logs console.warn instead of throwing when setProgressBar rejects', async () => {
+    isTauriMock.mockReturnValue(true);
+    const err = new Error('taskbar IPC failed');
+    setProgressBarMock.mockRejectedValueOnce(err);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    await expect(
+      setTaskbarProgress({ status: ProgressBarStatus.Indeterminate })
+    ).resolves.toBeUndefined();
+    expect(warnSpy).toHaveBeenCalledWith('[taskbar] setProgressBar failed:', err);
+  });
+});
+
+describe('First-Run Model Setup & Taskbar Progress Integration', () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    isTauriMock.mockReset();
+    isTauriMock.mockReturnValue(true);
+    setProgressBarMock.mockReset();
+    setProgressBarMock.mockResolvedValue(undefined);
+    for (const k of Object.keys(listenHandlers)) delete listenHandlers[k];
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('prevents startup flash while get_download_status is pending, then auto-opens Setup with zero auto-download', async () => {
+    let resolveStatus!: (snap: DownloadSnapshot) => void;
+    const pendingStatus = new Promise<DownloadSnapshot>((resolve) => {
+      resolveStatus = resolve;
+    });
+    setupDefaultMocks({ downloadStatus: () => pendingStatus });
+
+    render(<App />);
+
+    expect(screen.queryByRole('region', { name: /model setup/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /document intake/i })).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveStatus(makeSnapshot());
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /model setup/i })).toBeInTheDocument();
+    });
+
+    const downloadCalls = invokeMock.mock.calls.filter(([cmd]) =>
+      ['download_runtime', 'download_vlm_model', 'download_layout_model'].includes(String(cmd))
+    );
+    expect(downloadCalls).toHaveLength(0);
+  });
+
+  it('skips straight to Workspace when required artifacts are already installed', async () => {
+    setupDefaultMocks({
+      downloadStatus: () =>
+        Promise.resolve(
+          makeSnapshot({
+            runtime_installed: { cuda: true, vulkan: false, cpu: false },
+            vlm_installed: true,
+            layout_installed: false,
+          })
+        ),
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /document intake/i })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('region', { name: /model setup/i })).not.toBeInTheDocument();
+  });
+
+  it('fails open to Workspace with warning toast if get_download_status rejects', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    setupDefaultMocks({
+      downloadStatus: () => Promise.reject(new Error('IPC status unavailable')),
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /document intake/i })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('region', { name: /model setup/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/could not check installed models/i)).toBeInTheDocument();
+    warnSpy.mockRestore();
+  });
+
+  it('runs sequential batch download (runtime -> vlm_model -> layout_model) and syncs taskbar progress', async () => {
+    let currentSnap = makeSnapshot();
+    setupDefaultMocks({ downloadStatus: () => Promise.resolve(currentSnap) });
+
+    render(<App />);
+
+    const downloadBtn = await screen.findByRole('button', { name: /download/i });
+    fireEvent.click(downloadBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith('download_vlm_model', undefined);
+    expect(invokeMock).not.toHaveBeenCalledWith('download_layout_model', undefined);
+
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'runtime', bytes_downloaded: 600, total_bytes: 1000, percent: 60 })
+      );
+    });
+
+    await waitFor(() => {
+      expect(setProgressBarMock).toHaveBeenLastCalledWith({
+        status: ProgressBarStatus.Normal,
+        progress: 20,
+      });
+    });
+
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          stage: 'Verifying llama-b11361-bin-win-cuda-12.4-x64.zip (SHA-256)...',
+          bytes_downloaded: 1000,
+          total_bytes: 1000,
+          percent: 100,
+        })
+      );
+    });
+
+    await waitFor(() => {
+      expect(setProgressBarMock).toHaveBeenLastCalledWith({
+        status: ProgressBarStatus.Indeterminate,
+      });
+    });
+
+    currentSnap = makeSnapshot({ runtime_installed: { cuda: true, vulkan: false, cpu: false } });
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'runtime', stage: 'Completed', percent: 100, done: true })
+      );
+    });
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_vlm_model', undefined);
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith('download_layout_model', undefined);
+
+    currentSnap = makeSnapshot({
+      runtime_installed: { cuda: true, vulkan: false, cpu: false },
+      vlm_installed: true,
+    });
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'vlm_model', stage: 'Completed', percent: 100, done: true })
+      );
+    });
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_layout_model', undefined);
+    });
+
+    currentSnap = makeSnapshot({
+      runtime_installed: { cuda: true, vulkan: false, cpu: false },
+      vlm_installed: true,
+      layout_installed: true,
+    });
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'layout_model', stage: 'Completed', percent: 100, done: true })
+      );
+    });
+
+    await waitFor(() => {
+      expect(setProgressBarMock).toHaveBeenLastCalledWith({
+        status: ProgressBarStatus.None,
+      });
+    });
+
+    const continueBtn = await screen.findByRole('button', { name: /continue to workspace/i });
+    fireEvent.click(continueBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /document intake/i })).toBeInTheDocument();
+    });
+  });
+
+  it('cancels active batch synchronously so a trailing done: true cannot start the next target and clears taskbar', async () => {
+    setupDefaultMocks();
+
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /download/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'runtime', bytes_downloaded: 300, total_bytes: 1000, percent: 30 })
+      );
+    });
+
+    const cancelBtn = await screen.findByRole('button', { name: /^cancel$/i });
+    fireEvent.click(cancelBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('cancel_download', { target: 'runtime' });
+    });
+
+    // Trailing done: true without error must NOT trigger vlm_model
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'runtime', stage: 'Completed', percent: 100, done: true })
+      );
+    });
+
+    await waitFor(() => {
+      expect(setProgressBarMock).toHaveBeenLastCalledWith({
+        status: ProgressBarStatus.None,
+      });
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith('download_vlm_model', undefined);
+  });
+
+  it('cancels safely during startingRef window before first download-progress event arrives', async () => {
+    setupDefaultMocks();
+
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /download/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+
+    // Cancel immediately while runtime is still in startingRef window (no progress event yet)
+    const cancelBtn = await screen.findByRole('button', { name: /^cancel$/i });
+    fireEvent.click(cancelBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('cancel_download', { target: 'runtime' });
+    });
+
+    // Trailing done: true from cancelled start must not advance batch
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'runtime', stage: 'Completed', percent: 100, done: true })
+      );
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^download$/i })).toBeInTheDocument();
+    });
+    expect(setProgressBarMock).not.toHaveBeenCalled();
+    expect(invokeMock).not.toHaveBeenCalledWith('download_vlm_model', undefined);
+  });
+
+  it('halts batch on download error and clears taskbar to None', async () => {
+    setupDefaultMocks();
+
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /download/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'runtime', bytes_downloaded: 200, total_bytes: 1000, percent: 20 })
+      );
+    });
+
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'runtime',
+          stage: 'Failed',
+          percent: 20,
+          done: true,
+          error: 'Network timeout while fetching runtime',
+        })
+      );
+    });
+
+    await waitFor(() => {
+      expect(setProgressBarMock).toHaveBeenLastCalledWith({
+        status: ProgressBarStatus.None,
+      });
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith('download_vlm_model', undefined);
+  });
+
+  it('clears taskbar to None on unmount during active download', async () => {
+    setupDefaultMocks();
+
+    const { unmount } = render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /download/i }));
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+    });
+
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({ target: 'runtime', bytes_downloaded: 450, total_bytes: 1000, percent: 45 })
+      );
+    });
+
+    await waitFor(() => {
+      expect(setProgressBarMock).toHaveBeenLastCalledWith({
+        status: ProgressBarStatus.Normal,
+        progress: 15,
+      });
+    });
+
+    unmount();
+
+    await waitFor(() => {
+      expect(setProgressBarMock).toHaveBeenLastCalledWith({
+        status: ProgressBarStatus.None,
+      });
+    });
+  });
+
+  it('allows Skip to Workspace, shows Open Model Setup re-entry link, and returns to SetupView', async () => {
+    setupDefaultMocks();
+
+    render(<App />);
+
+    const skipBtn = await screen.findByRole('button', { name: /skip/i });
+    fireEvent.click(skipBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /document intake/i })).toBeInTheDocument();
+    });
+
+    const reopenBtn = await screen.findByRole('button', { name: /open model setup/i });
+    fireEvent.click(reopenBtn);
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /model setup/i })).toBeInTheDocument();
+    });
+  });
+});

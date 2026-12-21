@@ -93,6 +93,7 @@ fn text_response(status: StatusCode, body: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
         .body(body.as_bytes().to_vec())
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
@@ -329,5 +330,32 @@ mod tests {
         assert!(sem.available_permits() < PREVIEW_CONCURRENCY_LIMIT);
         drop(permit);
         assert!(sem.available_permits() <= PREVIEW_CONCURRENCY_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn error_responses_include_cache_control_no_store() {
+        let direct = text_response(StatusCode::INTERNAL_SERVER_ERROR, "failure");
+        assert_eq!(
+            direct
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let registry = Arc::new(DocumentRegistry::new());
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("http://aksara.localhost/preview/missing-doc/1")
+            .body(Vec::new())
+            .unwrap();
+        let resp = handle_preview_request(&req, registry).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
     }
 }

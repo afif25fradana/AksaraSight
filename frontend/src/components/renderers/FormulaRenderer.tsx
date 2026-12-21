@@ -79,16 +79,16 @@ export const FormulaRenderer: React.FC<FormulaRendererProps> = ({
 
   return (
     <div
-      className={`my-2 p-3 rounded-lg bg-[#272727] border border-white/[0.04] font-sans text-[13px] text-[#F3F3F3] relative group ${className}`}
+      className={`my-2 p-3 rounded-lg bg-[#171717] border border-white/[0.06] font-sans text-[13px] text-[#F3F3F3] relative group ${className}`}
     >
-      <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-white/[0.04] text-2xs uppercase tracking-wider font-semibold text-[#60CDFF] select-none">
+      <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-white/[0.06] text-2xs uppercase tracking-wider font-semibold text-[#93C5FD] select-none">
         <span>Mathematical Formula</span>
 
         <div className="flex items-center gap-1 normal-case tracking-normal">
           <button
             type="button"
             onClick={handleCopy}
-            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] transition-colors cursor-pointer"
+            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
             title="Copy LaTeX source"
           >
             {copied ? (
@@ -107,7 +107,7 @@ export const FormulaRenderer: React.FC<FormulaRendererProps> = ({
           <button
             type="button"
             onClick={() => setShowRaw(!showRaw)}
-            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] transition-colors cursor-pointer"
+            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
             title={showRaw ? 'Render Math' : 'View LaTeX Source'}
           >
             {showRaw ? (
@@ -126,7 +126,7 @@ export const FormulaRenderer: React.FC<FormulaRendererProps> = ({
       </div>
 
       {showRaw || !renderedHtml ? (
-        <pre className="p-2 rounded-md bg-[#202020] text-[#60CDFF] font-mono text-xs overflow-x-auto whitespace-pre-wrap select-text border border-white/[0.04]">
+        <pre className="p-2 rounded-md bg-[#121212] text-[#93C5FD] font-mono text-xs overflow-x-auto whitespace-pre-wrap select-text border border-white/[0.06]">
           {cleanLatex}
         </pre>
       ) : (

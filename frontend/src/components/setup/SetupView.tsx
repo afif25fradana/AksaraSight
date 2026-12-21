@@ -13,6 +13,7 @@ import {
   type BatchDownloadState,
 } from '../../hooks/useDownloads';
 import { ProgressBarStatus } from '../../ipc/window';
+import { PINNED_ARTIFACTS } from '../../constants/artifacts';
 import {
   formatSpeed,
   formatTransferProgress,
@@ -106,7 +107,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
   }> = [
     {
       target: 'runtime',
-      title: 'llama-server Runtime (b11361)',
+      title: PINNED_ARTIFACTS.runtime.label,
       sizeLabel: `${formatBackendLabel(activeBackend)} build`,
       required: true,
       ready: runtimeReady,
@@ -115,8 +116,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
     },
     {
       target: 'vlm_model',
-      title: 'PaddleOCR-VL-1.6-GGUF + mmproj',
-      sizeLabel: '1.69 GB',
+      title: PINNED_ARTIFACTS.vlm.setupTitle,
+      sizeLabel: PINNED_ARTIFACTS.vlm.sizeLabel,
       required: true,
       ready: vlmReady,
       corruptReason: null,
@@ -124,8 +125,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
     },
     {
       target: 'layout_model',
-      title: 'PP-DocLayoutV3 ONNX',
-      sizeLabel: '124.5 MB',
+      title: PINNED_ARTIFACTS.layout.title,
+      sizeLabel: PINNED_ARTIFACTS.layout.sizeLabel,
       required: false,
       ready: layoutReady,
       corruptReason: layoutCorrupt,

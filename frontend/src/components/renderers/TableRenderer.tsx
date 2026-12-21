@@ -281,7 +281,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
   const borderCellClass = isPaper ? 'border-neutral-200' : 'border-white/[0.04]';
   const headerRowClass = isPaper
     ? 'bg-neutral-100 border-b border-neutral-300 text-neutral-900 font-semibold'
-    : 'bg-[#2D2D2D] border-b border-white/[0.06] text-[#F3F3F3] font-semibold';
+    : 'bg-[#1E1E1E] border-b border-white/[0.06] text-[#F3F3F3] font-semibold';
   const bodyDividerClass = isPaper ? 'divide-neutral-200' : 'divide-white/[0.04]';
   const bodyTextClass = isPaper ? 'text-neutral-800' : 'text-[#F3F3F3]';
 
@@ -317,7 +317,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
                 isPaper
                   ? 'bg-white even:bg-neutral-50/70'
                   : `${
-                      rIdx % 2 === 0 ? 'bg-[#272727]' : 'bg-[#232323]'
+                      rIdx % 2 === 0 ? 'bg-[#171717]' : 'bg-[#121212]'
                     } hover:bg-white/[0.03] transition-colors duration-100`
               }
             >
@@ -357,11 +357,11 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
 
   return (
     <div
-      className={`my-3 overflow-x-auto rounded-lg border border-white/[0.04] shadow-xs bg-[#272727] ${className}`}
+      className={`my-3 overflow-x-auto rounded-lg border border-white/[0.06] shadow-xs bg-[#171717] ${className}`}
     >
-      <div className="flex items-center justify-between px-3 py-1.5 border-b border-white/[0.04] bg-[#2D2D2D] select-none">
+      <div className="flex items-center justify-between px-3 py-1.5 border-b border-white/[0.06] bg-[#1E1E1E] select-none">
         <div className="flex items-center gap-1.5 text-2xs font-semibold uppercase tracking-wider text-[#A6A6A6]">
-          <FileSpreadsheet className="w-3.5 h-3.5 text-[#60CDFF]" aria-hidden="true" />
+          <FileSpreadsheet className="w-3.5 h-3.5 text-[#93C5FD]" aria-hidden="true" />
           <span>Structured Table</span>
         </div>
 
@@ -369,7 +369,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
           <button
             type="button"
             onClick={() => handleCopy('csv')}
-            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer"
+            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
             title="Copy table as CSV"
           >
             {copyStatus === 'csv' ? (
@@ -388,7 +388,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
           <button
             type="button"
             onClick={() => handleCopy('tsv')}
-            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer"
+            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
             title="Copy table as TSV (Excel/Sheets)"
           >
             {copyStatus === 'tsv' ? (

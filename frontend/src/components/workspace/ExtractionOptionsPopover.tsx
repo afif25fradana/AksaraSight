@@ -166,7 +166,7 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
 
       {isOpen && (
         <div
-          className="absolute left-0 top-9 w-[290px] bg-[#2b2b2b] rounded-lg border border-white/10 shadow-[0_8px_16px_rgba(0,0,0,0.36)] py-1.5 z-30 text-[13px] origin-top-left animate-dropdown"
+          className="absolute left-0 top-9 w-[290px] bg-[#1E1E1E] rounded-lg border border-white/10 shadow-[0_8px_16px_rgba(0,0,0,0.36)] py-1.5 z-30 text-[13px] origin-top-left animate-dropdown"
           role="dialog"
           aria-modal="false"
           aria-label="Extraction Options"

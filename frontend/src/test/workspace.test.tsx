@@ -7,10 +7,33 @@ import { DocumentPreviewPanel } from '../components/workspace/DocumentPreviewPan
 import { ExtractedTextPanel } from '../components/workspace/ExtractedTextPanel';
 import { ExtractionOptionsPopover } from '../components/workspace/ExtractionOptionsPopover';
 import { ToastContainer } from '../components/common/ToastContainer';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { ToastProvider, useOptionalToast, useToastContext } from '../context/ToastContext';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { resolveNextSelectedDocId } from '../hooks/useExtractionQueue';
+import App from '../App';
 import type { DocumentItem } from '../types';
+
+const tauriInvokeMock = vi.fn();
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: (cmd: string, args?: unknown) => tauriInvokeMock(cmd, args),
+}));
+
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async () => () => {}),
+}));
+
+vi.mock('@tauri-apps/api/webviewWindow', () => ({
+  getCurrentWebviewWindow: () => ({
+    onDragDropEvent: async () => () => {},
+  }),
+}));
+
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: vi.fn(),
+  save: vi.fn(),
+}));
 
 const sampleDoc: DocumentItem = {
   id: 'doc-123',
@@ -93,7 +116,8 @@ describe('Workspace Components', () => {
     expect(screen.getByRole('button', { name: '200 DPI' })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  it('renders DocumentPreviewPanel with aksara.localhost URL, variants, and Retry without mutating URL', () => {
+  it('renders DocumentPreviewPanel with aksara.localhost URL, variants, cache-busting Retry, and console.warn on error', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const onPageChange = vi.fn();
     const { rerender, container } = render(
       <DocumentPreviewPanel document={sampleDoc} onPageChange={onPageChange} />
@@ -103,12 +127,13 @@ describe('Workspace Components', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     expect(onPageChange).toHaveBeenCalledWith(2);
 
-    // Simulate image error and Retry remount
+    // Simulate image error and Retry cache-busting URL
     fireEvent.error(img);
+    expect(warnSpy).toHaveBeenCalled();
     expect(screen.getByText('Preview raster could not be loaded.')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     const retriedImg = screen.getByAltText('archive.pdf page 1') as HTMLImageElement;
-    expect(retriedImg.src).toBe('http://aksara.localhost/preview/doc-123/1?dpi=100');
+    expect(retriedImg.src).toBe('http://aksara.localhost/preview/doc-123/1?dpi=100&retry=1');
 
     // Compact variant hides zoom controls and exposes headerActions
     rerender(
@@ -131,6 +156,39 @@ describe('Workspace Components', () => {
       />
     );
     expect(container.querySelector('.max-w-\\[560px\\]')).toBeNull();
+  });
+
+  it('uses layout-width zoom sizing without transform scale and enforces Zoom Out/In disabled bounds', () => {
+    const { container } = render(
+      <DocumentPreviewPanel document={sampleDoc} onPageChange={vi.fn()} />
+    );
+
+    const zoomOutBtn = screen.getByRole('button', { name: 'Zoom out' });
+    const zoomInBtn = screen.getByRole('button', { name: 'Zoom in' });
+
+    expect(zoomOutBtn).toBeEnabled();
+    expect(zoomInBtn).toBeEnabled();
+
+    fireEvent.click(zoomInBtn);
+    const zoomWrapper = container.querySelector('[style*="width: 125%"]') as HTMLElement | null;
+    expect(zoomWrapper).not.toBeNull();
+    expect(zoomWrapper?.style.transform).toBe('');
+    expect(zoomWrapper?.className).toContain('mx-auto');
+
+    // Step up to 200% bound
+    fireEvent.click(zoomInBtn);
+    fireEvent.click(zoomInBtn);
+    fireEvent.click(zoomInBtn);
+    expect(screen.getByLabelText('Current zoom level 200%')).toBeInTheDocument();
+    expect(zoomInBtn).toBeDisabled();
+
+    // Reset to Fit then step down to 50% bound
+    fireEvent.click(screen.getByRole('button', { name: 'Fit' }));
+    expect(zoomInBtn).toBeEnabled();
+    fireEvent.click(zoomOutBtn);
+    fireEvent.click(zoomOutBtn);
+    expect(screen.getByLabelText('Current zoom level 50%')).toBeInTheDocument();
+    expect(zoomOutBtn).toBeDisabled();
   });
 
   it('opens ExportModal via dialog trigger, auto-closes on document or job change, and keeps toolbar quick Copy intact', async () => {
@@ -1155,5 +1213,104 @@ describe('Workspace Components', () => {
 
     expect(screen.getByText('Unrelated notification')).toBeInTheDocument();
     expect(panelRenderSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders ErrorBoundary fallback UI on child throw and recovers on Retry Component', () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let shouldThrow = true;
+
+    function FaultyChild() {
+      if (shouldThrow) {
+        throw new Error('Synthetic render crash');
+      }
+      return <div>Recovered workspace</div>;
+    }
+
+    render(
+      <ErrorBoundary>
+        <FaultyChild />
+      </ErrorBoundary>
+    );
+
+    expect(screen.getByRole('heading', { name: 'Something went wrong' })).toBeInTheDocument();
+    expect(screen.getByText('Synthetic render crash')).toBeInTheDocument();
+    expect(errorSpy).toHaveBeenCalled();
+
+    shouldThrow = false;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry Component' }));
+    expect(screen.getByText('Recovered workspace')).toBeInTheDocument();
+  });
+
+  it('guards App Lightbox against drag-release onto backdrop and marks background landmarks inert', async () => {
+    tauriInvokeMock.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'get_settings':
+          return Promise.resolve({
+            backend: 'cuda',
+            dpi: 100,
+            prompt_mode: 'text',
+            two_stage_layout: true,
+            port: 8080,
+            max_tokens: 4096,
+            max_image_dimension: 2048,
+            timeout_secs: 60,
+            max_retries: 2,
+          });
+        case 'detect_hardware_default':
+          return Promise.resolve({
+            gpu_name: 'RTX 4070',
+            vram_mb: 12288,
+            driver_version: '560.94',
+            cuda_supported: true,
+            recommended_backend: 'cuda',
+          });
+        case 'get_download_status':
+          return Promise.resolve({
+            runtime_installed: { cuda: true, vulkan: false, cpu: false },
+            active_backend: 'cuda',
+            vlm_installed: true,
+            layout_installed: true,
+            layout_corrupt: null,
+            active_downloads: {},
+          });
+        case 'get_server_status':
+          return Promise.resolve({
+            status: 'READY',
+            message: 'Ready',
+            endpoint: 'http://127.0.0.1:8080/v1',
+            pid: 1234,
+            recent_logs: [],
+          });
+        case 'list_documents':
+          return Promise.resolve([
+            {
+              ...sampleDoc,
+              id: 'doc-lb-1',
+              name: 'lightbox.pdf',
+              path: 'C:\\docs\\lightbox.pdf',
+            },
+          ]);
+        default:
+          return Promise.resolve(null);
+      }
+    });
+
+    render(<App />);
+
+    const openLightboxBtn = await screen.findByRole('button', { name: 'Open preview lightbox' });
+    fireEvent.click(openLightboxBtn);
+
+    const dialog = screen.getByRole('dialog', { name: /Document preview: lightbox\.pdf/i });
+    const mainLandmark = document.getElementById('main-content');
+    expect(mainLandmark?.closest('[inert]') ?? (mainLandmark?.hasAttribute('inert') ? mainLandmark : null)).not.toBeNull();
+
+    const backdrop = dialog.parentElement as HTMLElement;
+    fireEvent.mouseDown(dialog);
+    fireEvent.click(backdrop);
+    expect(screen.getByRole('dialog', { name: /Document preview: lightbox\.pdf/i })).toBeInTheDocument();
+
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(screen.queryByRole('dialog', { name: /Document preview: lightbox\.pdf/i })).toBeNull();
   });
 });

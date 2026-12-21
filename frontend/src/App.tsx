@@ -142,6 +142,7 @@ function AppContent() {
   const isLightboxOpen =
     currentTab === 'workspace' && selectedDocument !== null && previewMode === 'lightbox';
   const lightboxRef = useFocusTrap<HTMLDivElement>(isLightboxOpen, closeLightbox);
+  const lightboxBackdropMouseDownRef = useRef(false);
 
   useEffect(() => {
     if (selectedDocument === null && previewMode !== 'card') {
@@ -353,18 +354,19 @@ function AppContent() {
 
   return (
     <div className="bg-[#171717] text-[#F3F3F3] antialiased h-screen overflow-hidden flex flex-row font-sans text-[14px] select-text relative">
-      <a
-        href="#main-content"
-        onClick={(e) => {
-          e.preventDefault();
-          document.getElementById('main-content')?.focus();
-        }}
-        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-40 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#2563EB] focus:text-white focus:font-semibold focus:text-[13px] focus:shadow-xs focus:outline-none focus:ring-2 focus:ring-[#3B82F6]/60"
-      >
-        Skip to main content
-      </a>
+      <div className="flex flex-row flex-1 min-w-0 min-h-0" inert={isLightboxOpen}>
+        <a
+          href="#main-content"
+          onClick={(e) => {
+            e.preventDefault();
+            document.getElementById('main-content')?.focus();
+          }}
+          className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-40 focus:px-3 focus:py-1.5 focus:rounded-md focus:bg-[#2563EB] focus:text-white focus:font-semibold focus:text-[13px] focus:shadow-xs focus:outline-none focus:ring-2 focus:ring-[#3B82F6]/60"
+        >
+          Skip to main content
+        </a>
 
-      <MemoizedSidebar
+        <MemoizedSidebar
         activeTab={currentTab}
         isCollapsed={isSidebarCollapsed}
         documents={documents}
@@ -527,12 +529,20 @@ function AppContent() {
           </div>
         )}
       </main>
+      </div>
 
       {isLightboxOpen && selectedDocument && (
         <div
           className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 animate-modal-backdrop"
+          onMouseDown={(e) => {
+            lightboxBackdropMouseDownRef.current = e.target === e.currentTarget;
+          }}
           onClick={(e) => {
-            if (e.target === e.currentTarget) closeLightbox();
+            const startedOnBackdrop = lightboxBackdropMouseDownRef.current;
+            lightboxBackdropMouseDownRef.current = false;
+            if (startedOnBackdrop && e.target === e.currentTarget) {
+              closeLightbox();
+            }
           }}
         >
           <div

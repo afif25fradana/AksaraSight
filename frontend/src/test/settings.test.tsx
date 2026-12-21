@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import indexHtmlRaw from '../../index.html?raw';
+import indexCssRaw from '../index.css?raw';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { SettingsView, type SettingsViewProps } from '../components/settings/SettingsView';
 import type { AppSettings } from '../types';
@@ -427,5 +429,151 @@ describe('SettingsView', () => {
 
     expect(screen.queryByText('Detecting local hardware...')).toBeNull();
     expect(screen.getByText(/NVML probe unavailable/i)).toBeInTheDocument();
+  });
+
+  it('portals Reinstall alertdialog to document.body and ignores drag-release from dialog onto backdrop', () => {
+    const { container } = renderSettings({
+      downloadSnapshot: {
+        runtime_installed: { cuda: true, vulkan: false, cpu: false },
+        active_backend: 'cuda',
+        vlm_installed: false,
+        layout_installed: false,
+        layout_corrupt: null,
+        active_downloads: {},
+      },
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^Reinstall$/i }));
+    const dialog = screen.getByRole('alertdialog');
+    expect(document.body.contains(dialog)).toBe(true);
+    expect(container.contains(dialog)).toBe(false);
+
+    const backdrop = dialog.parentElement as HTMLElement;
+    // Simulate drag starting inside dialog and releasing on backdrop
+    fireEvent.mouseDown(dialog);
+    fireEvent.click(backdrop);
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    // True click starting and ending on backdrop closes the dialog
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('preserves dirty draft across async settings prop updates and guards Save against synchronous double-submit', async () => {
+    let resolveSave!: (ok: boolean) => void;
+    const onSave = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+
+    const { rerender, props } = renderSettings({ onSave });
+
+    fireEvent.click(screen.getByRole('button', { name: '150 DPI' }));
+    expect(screen.getByRole('button', { name: '150 DPI' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Asynchronous settings prop refresh arrives while user has unsaved edits
+    rerender(
+      <SettingsView
+        {...props}
+        settings={{
+          ...baseSettings,
+          timeout_secs: 90,
+        }}
+      />
+    );
+
+    expect(screen.getByRole('button', { name: '150 DPI' })).toHaveAttribute('aria-pressed', 'true');
+    const saveBtn = screen.getByRole('button', { name: 'Save Settings' });
+    expect(saveBtn).toBeEnabled();
+
+    // Synchronous double-click before re-render must only submit once
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+    expect(onSave).toHaveBeenCalledTimes(1);
+
+    resolveSave(true);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Saved!/i })).toBeInTheDocument();
+    });
+  });
+
+  it('supports roving radiogroup Arrow-key navigation, uses h3 artifact headings, and gates hardware ping on detection', () => {
+    const { container, rerender, props } = renderSettings({ isDetectingHardware: false });
+
+    // Idle hardware banner must not animate-ping when not actively detecting
+    expect(container.querySelector('.animate-ping')).toBeNull();
+
+    rerender(<SettingsView {...props} isDetectingHardware={true} />);
+    expect(container.querySelector('.animate-ping')).not.toBeNull();
+
+    // Artifact cards use h3 under h2 section headings (no h2 -> h4 skip)
+    const runtimeHeading = screen.getByRole('heading', {
+      name: 'Managed llama-server Runtime (b11361)',
+    });
+    expect(runtimeHeading.tagName).toBe('H3');
+
+    // Compute Backend roving radiogroup navigation
+    const backendGroup = screen.getByRole('radiogroup', { name: 'Compute Backend' });
+    const backendRadios = within(backendGroup).getAllByRole('radio');
+    expect(backendRadios[0]).toHaveAttribute('tabindex', '0');
+    expect(backendRadios[1]).toHaveAttribute('tabindex', '-1');
+
+    backendRadios[0].focus();
+    fireEvent.keyDown(backendRadios[0], { key: 'ArrowRight' });
+    expect(backendRadios[1]).toHaveFocus();
+    expect(backendRadios[1]).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.keyDown(backendRadios[1], { key: 'ArrowDown' });
+    expect(backendRadios[2]).toHaveFocus();
+    expect(backendRadios[2]).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.keyDown(backendRadios[2], { key: 'ArrowLeft' });
+    expect(backendRadios[1]).toHaveFocus();
+    expect(backendRadios[1]).toHaveAttribute('aria-checked', 'true');
+
+    // Default Prompt Mode roving radiogroup navigation
+    const promptGroup = screen.getByRole('radiogroup', { name: 'Default Prompt Mode' });
+    const promptRadios = within(promptGroup).getAllByRole('radio');
+    expect(promptRadios[0]).toHaveAttribute('tabindex', '0');
+    expect(promptRadios[1]).toHaveAttribute('tabindex', '-1');
+
+    promptRadios[0].focus();
+    fireEvent.keyDown(promptRadios[0], { key: 'ArrowRight' });
+    expect(promptRadios[1]).toHaveFocus();
+    expect(promptRadios[1]).toHaveAttribute('aria-checked', 'true');
+
+    fireEvent.keyDown(promptRadios[1], { key: 'ArrowUp' });
+    expect(promptRadios[0]).toHaveFocus();
+    expect(promptRadios[0]).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('contains zero legacy Fluent hex tokens across index.html, index.css, and all src/components files', () => {
+    const legacyHexPattern = /#(?:202020|272727|2b2b2b|2d2d2d|232323|60cdff|4cc2ff|0091e6)\b/i;
+    const componentSources = import.meta.glob<string>('../components/**/*.{ts,tsx}', {
+      query: '?raw',
+      import: 'default',
+      eager: true,
+    });
+
+    const entries: Array<[string, string]> = [
+      ['index.html', indexHtmlRaw],
+      ['src/index.css', indexCssRaw],
+      ...Object.entries(componentSources),
+    ];
+
+    expect(entries.length).toBeGreaterThan(10);
+
+    const violations: string[] = [];
+    for (const [fileLabel, content] of entries) {
+      const match = content.match(legacyHexPattern);
+      if (match) {
+        violations.push(`${fileLabel}: ${match[0]}`);
+      }
+    }
+
+    expect(violations).toEqual([]);
   });
 });

@@ -39,12 +39,27 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
     } else {
       setImageLoaded(false);
     }
-  }, [document?.id, document?.currentPage, document?.previewImageUrl]);
+  }, [document?.id, document?.currentPage, document?.previewImageUrl, variant]);
+
+  const effectivePreviewUrl =
+    document?.previewImageUrl && retryNonce > 0
+      ? `${document.previewImageUrl}${document.previewImageUrl.includes('?') ? '&' : '?'}retry=${retryNonce}`
+      : document?.previewImageUrl;
 
   const handleRetryImage = () => {
     setImageLoadError(false);
     setImageLoaded(false);
     setRetryNonce((prev) => prev + 1);
+  };
+
+  const handleImageError = () => {
+    console.warn('Preview image failed to load:', {
+      docId: document?.id,
+      page: document?.currentPage || 1,
+      url: effectivePreviewUrl,
+      retryNonce,
+    });
+    setImageLoadError(true);
   };
 
   if (!document) {
@@ -97,7 +112,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
         </div>
 
         <div className="p-2.5 flex flex-col items-center justify-center bg-[#121212]">
-          {document.previewImageUrl && !imageLoadError ? (
+          {effectivePreviewUrl && !imageLoadError ? (
             <div className="w-full rounded-lg flex justify-center min-h-[180px] relative overflow-hidden">
               {!imageLoaded && (
                 <div
@@ -110,13 +125,13 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               <img
                 key={retryNonce}
                 ref={imgRef}
-                src={document.previewImageUrl}
+                src={effectivePreviewUrl}
                 alt={`${document.name} page ${currentPage}`}
                 className={`max-w-full max-h-[300px] h-auto object-contain rounded-lg transition-opacity duration-200 ease-tactile ${
                   imageLoaded ? 'opacity-100' : 'opacity-0'
                 }`}
                 onLoad={() => setImageLoaded(true)}
-                onError={() => setImageLoadError(true)}
+                onError={handleImageError}
               />
             </div>
           ) : (
@@ -222,8 +237,9 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
         <div className="flex items-center gap-1">
           <div className="inline-flex items-center rounded-lg p-0.5 bg-[#1E1E1E] border border-white/[0.06]">
             <button
+              disabled={zoomLevel <= 50}
               onClick={() => setZoomLevel((prev) => Math.max(prev - 25, 50))}
-              className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+              className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               title="Zoom out"
               aria-label="Zoom out"
               type="button"
@@ -237,8 +253,9 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               {zoomLevel}%
             </span>
             <button
+              disabled={zoomLevel >= 200}
               onClick={() => setZoomLevel((prev) => Math.min(prev + 25, 200))}
-              className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+              className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               title="Zoom in"
               aria-label="Zoom in"
               type="button"
@@ -262,15 +279,15 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
         </div>
       </div>
 
-      <div className="flex-1 p-4 bg-[#121212] overflow-auto flex justify-center items-start min-h-0">
+      <div className="flex-1 p-4 bg-[#121212] overflow-auto min-h-0">
         <div
-          style={{ transform: `scale(${zoomLevel / 100})`, transformOrigin: 'top center' }}
-          className="transition-transform duration-150 w-full flex justify-center"
+          style={{ width: `${zoomLevel}%` }}
+          className="mx-auto transition-[width] duration-150 flex justify-center"
         >
-          {document.previewImageUrl && !imageLoadError ? (
+          {effectivePreviewUrl && !imageLoadError ? (
             <div
               className={`w-full bg-[#171717] border border-white/[0.06] rounded-xl p-3 flex justify-center min-h-[300px] relative ${
-                isExpanded ? '' : 'max-w-[560px]'
+                isExpanded || zoomLevel > 100 ? '' : 'max-w-[560px]'
               }`}
             >
               {!imageLoaded && (
@@ -284,13 +301,13 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               <img
                 key={retryNonce}
                 ref={imgRef}
-                src={document.previewImageUrl}
+                src={effectivePreviewUrl}
                 alt={`${document.name} page ${currentPage}`}
                 className={`max-w-full h-auto object-contain rounded-lg transition-opacity duration-200 ease-tactile ${
                   imageLoaded ? 'opacity-100' : 'opacity-0'
                 }`}
                 onLoad={() => setImageLoaded(true)}
-                onError={() => setImageLoadError(true)}
+                onError={handleImageError}
               />
             </div>
           ) : (

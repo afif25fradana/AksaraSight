@@ -22,7 +22,11 @@ pub fn strip_export_extension(file_name: &str, format: ExportFormat) -> &str {
         ExportFormat::Docx => ".docx",
     };
     match trimmed.len().checked_sub(ext.len()) {
-        Some(idx) if trimmed.get(idx..).is_some_and(|s| s.eq_ignore_ascii_case(ext)) => {
+        Some(idx)
+            if trimmed
+                .get(idx..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(ext)) =>
+        {
             &trimmed[..idx]
         }
         _ => trimmed,
@@ -50,7 +54,13 @@ pub fn export_document_inner(
     format: ExportFormat,
     dest_path: &Path,
 ) -> Result<PathBuf, String> {
-    export_document_with_options(registry, doc_id, format, dest_path, ExportOptions::default())
+    export_document_with_options(
+        registry,
+        doc_id,
+        format,
+        dest_path,
+        ExportOptions::default(),
+    )
 }
 
 pub fn export_document_with_options(
@@ -90,7 +100,11 @@ pub fn export_document_with_options(
     match format {
         ExportFormat::Md => {
             let (_name, markdown) = registry
-                .get_export_markdown_scoped(doc_id, options.page_number, options.include_page_breaks)
+                .get_export_markdown_scoped(
+                    doc_id,
+                    options.page_number,
+                    options.include_page_breaks,
+                )
                 .ok_or_else(|| format!("Document '{doc_id}' not found"))?;
             if markdown.trim().is_empty() {
                 return Err("No extracted text available to export".to_string());
@@ -236,34 +250,44 @@ mod tests {
         assert_eq!(reserved, dir.path().join("_CON.docx"));
 
         for fmt in [ExportFormat::Md, ExportFormat::Docx] {
-            let empty_err = export_document_inner(
-                &registry,
-                "doc-empty",
-                fmt,
-                &dir.path().join("empty"),
-            )
-            .unwrap_err();
+            let empty_err =
+                export_document_inner(&registry, "doc-empty", fmt, &dir.path().join("empty"))
+                    .unwrap_err();
             assert!(empty_err.contains("No extracted text"));
 
-            let missing_err = export_document_inner(
-                &registry,
-                "missing",
-                fmt,
-                &dir.path().join("missing"),
-            )
-            .unwrap_err();
+            let missing_err =
+                export_document_inner(&registry, "missing", fmt, &dir.path().join("missing"))
+                    .unwrap_err();
             assert!(missing_err.contains("not found"));
         }
     }
 
     #[test]
     fn strip_export_extension_strips_target_extension_case_insensitively() {
-        assert_eq!(strip_export_extension("report.v2.md", ExportFormat::Md), "report.v2");
-        assert_eq!(strip_export_extension("REPORT.MD", ExportFormat::Md), "REPORT");
-        assert_eq!(strip_export_extension("report.v2.docx", ExportFormat::Md), "report.v2.docx");
-        assert_eq!(strip_export_extension("report.v2.DOCX", ExportFormat::Docx), "report.v2");
-        assert_eq!(strip_export_extension("  draft.docx  ", ExportFormat::Docx), "draft");
-        assert_eq!(strip_export_extension("report.v2.md", ExportFormat::Docx), "report.v2.md");
+        assert_eq!(
+            strip_export_extension("report.v2.md", ExportFormat::Md),
+            "report.v2"
+        );
+        assert_eq!(
+            strip_export_extension("REPORT.MD", ExportFormat::Md),
+            "REPORT"
+        );
+        assert_eq!(
+            strip_export_extension("report.v2.docx", ExportFormat::Md),
+            "report.v2.docx"
+        );
+        assert_eq!(
+            strip_export_extension("report.v2.DOCX", ExportFormat::Docx),
+            "report.v2"
+        );
+        assert_eq!(
+            strip_export_extension("  draft.docx  ", ExportFormat::Docx),
+            "draft"
+        );
+        assert_eq!(
+            strip_export_extension("report.v2.md", ExportFormat::Docx),
+            "report.v2.md"
+        );
     }
 
     #[test]

@@ -271,7 +271,9 @@ impl DocumentRegistry {
         }
     }
 
-    pub fn pop_next_pending(&self) -> Option<(String, PathBuf, PromptMode, u16, CancellationToken)> {
+    pub fn pop_next_pending(
+        &self,
+    ) -> Option<(String, PathBuf, PromptMode, u16, CancellationToken)> {
         let mut inner = self.inner.lock().expect("queue lock");
         while let Some(doc_id) = inner.pending.pop_front() {
             if let Some(d) = inner.docs.iter_mut().find(|d| d.id == doc_id) {
@@ -470,10 +472,12 @@ impl DocumentRegistry {
     pub fn has_active_job(&self) -> bool {
         let inner = self.inner.lock().expect("queue lock");
         !inner.pending.is_empty()
-            || inner
-                .docs
-                .iter()
-                .any(|d| matches!(d.status, QueueDocStatus::Waiting | QueueDocStatus::Processing))
+            || inner.docs.iter().any(|d| {
+                matches!(
+                    d.status,
+                    QueueDocStatus::Waiting | QueueDocStatus::Processing
+                )
+            })
     }
 }
 
@@ -500,7 +504,10 @@ mod tests {
         assert_eq!(reg.get_path("doc-1"), Some(PathBuf::from(r"C:\docs\a.pdf")));
         assert_eq!(reg.get_path("unknown"), None);
 
-        assert!(reg.enqueue_with_options("doc-1", PromptMode::Text, 100).is_ok());
+        assert!(
+            reg.enqueue_with_options("doc-1", PromptMode::Text, 100)
+                .is_ok()
+        );
         assert_eq!(reg.list()[0].status, QueueDocStatus::Waiting);
 
         assert!(reg.cancel("doc-1"));
@@ -545,7 +552,10 @@ mod tests {
             cancel_token: CancellationToken::new(),
         });
 
-        assert!(reg.enqueue_with_options("doc-1", PromptMode::Text, 100).is_ok());
+        assert!(
+            reg.enqueue_with_options("doc-1", PromptMode::Text, 100)
+                .is_ok()
+        );
         let (_, _, _, _, active_token) = reg.pop_next_pending().expect("popped pending doc");
         assert!(!active_token.is_cancelled());
 
@@ -557,8 +567,14 @@ mod tests {
             reg.enqueue_with_options("missing", PromptMode::Text, 100),
             Err(EnqueueError::NotFound)
         );
-        assert!(reg.enqueue_with_options("doc-1", PromptMode::Text, 100).is_err());
-        assert_eq!(reg.get_dto("doc-1").unwrap().status, QueueDocStatus::Processing);
+        assert!(
+            reg.enqueue_with_options("doc-1", PromptMode::Text, 100)
+                .is_err()
+        );
+        assert_eq!(
+            reg.get_dto("doc-1").unwrap().status,
+            QueueDocStatus::Processing
+        );
         assert_eq!(reg.get_dto("doc-1").unwrap().queue_position, None);
 
         assert!(reg.cancel("doc-1"));
@@ -608,7 +624,10 @@ mod tests {
         });
         assert!(!reg.has_active_job());
 
-        assert!(reg.enqueue_with_options("doc-1", PromptMode::Text, 100).is_ok());
+        assert!(
+            reg.enqueue_with_options("doc-1", PromptMode::Text, 100)
+                .is_ok()
+        );
         assert!(reg.has_active_job());
 
         let _ = reg.pop_next_pending().unwrap();
@@ -810,7 +829,10 @@ mod tests {
     #[test]
     fn get_export_markdown_scoped_filters_page_and_toggles_separator() {
         let reg = DocumentRegistry::new();
-        assert!(reg.get_export_markdown_scoped("missing", Some(1), true).is_none());
+        assert!(
+            reg.get_export_markdown_scoped("missing", Some(1), true)
+                .is_none()
+        );
 
         let mut pages = HashMap::new();
         pages.insert(
@@ -967,9 +989,8 @@ mod tests {
             cancel_token: CancellationToken::new(),
         });
 
-        let (_, clean_pages, clean_notice) = reg
-            .get_export_pages_scoped("doc-trunc", Some(2))
-            .unwrap();
+        let (_, clean_pages, clean_notice) =
+            reg.get_export_pages_scoped("doc-trunc", Some(2)).unwrap();
         assert_eq!(
             clean_pages,
             vec![ExportPage {
@@ -980,22 +1001,19 @@ mod tests {
         );
         assert_eq!(clean_notice, None);
 
-        let (_, partial_pages, partial_notice) = reg
-            .get_export_pages_scoped("doc-trunc", Some(1))
-            .unwrap();
+        let (_, partial_pages, partial_notice) =
+            reg.get_export_pages_scoped("doc-trunc", Some(1)).unwrap();
         assert_eq!(partial_pages.len(), 1);
         assert_eq!(partial_pages[0].page_num, 1);
         assert_eq!(partial_notice.as_deref(), Some("Truncated at limit"));
 
-        let (_, trunc_flag_pages, trunc_flag_notice) = reg
-            .get_export_pages_scoped("doc-trunc", Some(4))
-            .unwrap();
+        let (_, trunc_flag_pages, trunc_flag_notice) =
+            reg.get_export_pages_scoped("doc-trunc", Some(4)).unwrap();
         assert_eq!(trunc_flag_pages.len(), 1);
         assert_eq!(trunc_flag_notice.as_deref(), Some("Truncated at limit"));
 
-        let (_, failed_pages, failed_notice) = reg
-            .get_export_pages_scoped("doc-trunc", Some(3))
-            .unwrap();
+        let (_, failed_pages, failed_notice) =
+            reg.get_export_pages_scoped("doc-trunc", Some(3)).unwrap();
         assert!(failed_pages.is_empty());
         assert_eq!(failed_notice, None);
     }

@@ -6,8 +6,9 @@ use std::mem::size_of;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 #[cfg(windows)]
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 
 /// RAII wrapper for a Win32 Job Object configured with `KILL_ON_JOB_CLOSE`.
@@ -123,7 +124,10 @@ mod tests {
         if !exited {
             let _ = child.kill();
         }
-        assert!(exited, "child process was not terminated on WinJobObject drop");
+        assert!(
+            exited,
+            "child process was not terminated on WinJobObject drop"
+        );
     }
 
     #[test]

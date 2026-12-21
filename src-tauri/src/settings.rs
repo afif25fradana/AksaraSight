@@ -163,13 +163,19 @@ mod tests {
             dpi: 72,
             ..Default::default()
         };
-        assert!(matches!(bad_dpi.validate(), Err(SettingsError::InvalidDpi(72))));
+        assert!(matches!(
+            bad_dpi.validate(),
+            Err(SettingsError::InvalidDpi(72))
+        ));
 
         let bad_port = AppSettings {
             port: 0,
             ..Default::default()
         };
-        assert!(matches!(bad_port.validate(), Err(SettingsError::InvalidPort(0))));
+        assert!(matches!(
+            bad_port.validate(),
+            Err(SettingsError::InvalidPort(0))
+        ));
     }
 
     #[test]
@@ -261,13 +267,17 @@ mod tests {
         for h in handles {
             h.join().expect("writer thread panicked");
         }
-        let final_settings = AppSettings::load_from_path(&path).expect("load after concurrent writes");
+        let final_settings =
+            AppSettings::load_from_path(&path).expect("load after concurrent writes");
         assert!(final_settings.port >= 8000);
         let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
-        assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover tmp files: {leftover_tmps:?}"
+        );
     }
 }

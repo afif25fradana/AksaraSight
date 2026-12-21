@@ -1,5 +1,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image as FirImage};
+use fast_image_resize::{
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image as FirImage,
+};
 use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbImage};
 use pdfium_render::prelude::*;
 use std::fs::{self, File};
@@ -61,7 +63,10 @@ pub fn check_preflight(path: &Path) -> Result<(), PipelineError> {
         )));
     }
     let meta = fs::metadata(path).map_err(|e| {
-        PipelineError::Preflight(format!("Cannot read metadata for '{}': {e}", path.display()))
+        PipelineError::Preflight(format!(
+            "Cannot read metadata for '{}': {e}",
+            path.display()
+        ))
     })?;
     if meta.len() == 0 {
         return Err(PipelineError::Preflight(format!(
@@ -70,7 +75,10 @@ pub fn check_preflight(path: &Path) -> Result<(), PipelineError> {
         )));
     }
     File::open(path).map_err(|e| {
-        PipelineError::Preflight(format!("Permission denied: cannot read '{}': {e}", path.display()))
+        PipelineError::Preflight(format!(
+            "Permission denied: cannot read '{}': {e}",
+            path.display()
+        ))
     })?;
     Ok(())
 }
@@ -103,9 +111,8 @@ pub fn bind_pdfium(dll_override: Option<&Path>) -> Result<&'static Pdfium, Pipel
             resolve_bundled_dll("pdfium.dll")
                 .ok_or_else(|| "Bundled pdfium.dll not found".to_string())?
         };
-        let bindings = Pdfium::bind_to_library(&dll_path).map_err(|e| {
-            format!("Failed to load pdfium.dll at '{}': {e}", dll_path.display())
-        })?;
+        let bindings = Pdfium::bind_to_library(&dll_path)
+            .map_err(|e| format!("Failed to load pdfium.dll at '{}': {e}", dll_path.display()))?;
         Ok(Pdfium::new(bindings))
     });
     res.as_ref()
@@ -128,11 +135,12 @@ fn downscale_rgb_buffer(
     let mut dst = FirImage::new(new_w, new_h, PixelType::U8x3);
     let mut resizer = Resizer::new();
     let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    resizer
-        .resize(&src, &mut dst, &opts)
-        .map_err(|e| PipelineError::CorruptDocument(format!("Image downscale resize failed: {e}")))?;
-    RgbImage::from_raw(new_w, new_h, dst.into_vec())
-        .ok_or_else(|| PipelineError::CorruptDocument("Image downscale output buffer size mismatch".into()))
+    resizer.resize(&src, &mut dst, &opts).map_err(|e| {
+        PipelineError::CorruptDocument(format!("Image downscale resize failed: {e}"))
+    })?;
+    RgbImage::from_raw(new_w, new_h, dst.into_vec()).ok_or_else(|| {
+        PipelineError::CorruptDocument("Image downscale output buffer size mismatch".into())
+    })
 }
 
 pub fn downscale_if_needed(img: RgbImage, max_dim: u32) -> Result<RgbImage, PipelineError> {
@@ -320,7 +328,9 @@ fn decode_image_frames(path: &Path) -> Result<Vec<RgbImage>, PipelineError> {
     let reader = ImageReader::open(path)
         .map_err(|e| PipelineError::CorruptDocument(format!("Failed to open image: {e}")))?
         .with_guessed_format()
-        .map_err(|e| PipelineError::CorruptDocument(format!("Failed to probe image format: {e}")))?;
+        .map_err(|e| {
+            PipelineError::CorruptDocument(format!("Failed to probe image format: {e}"))
+        })?;
 
     let format = reader.format().ok_or_else(|| {
         PipelineError::UnsupportedFormat(format!(
@@ -342,9 +352,9 @@ fn decode_image_frames(path: &Path) -> Result<Vec<RgbImage>, PipelineError> {
         return Ok(vec![dyn_img.to_rgb8()]);
     }
 
-    let (w, h) = reader.into_dimensions().map_err(|e| {
-        PipelineError::CorruptDocument(format!("Corrupt image dimensions: {e}"))
-    })?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| PipelineError::CorruptDocument(format!("Corrupt image dimensions: {e}")))?;
     check_pixel_budget(w, h, "Image")?;
 
     let decoded = ImageReader::open(path)
@@ -361,7 +371,9 @@ fn inspect_image_page_count(path: &Path) -> Result<u32, PipelineError> {
     let reader = ImageReader::open(path)
         .map_err(|e| PipelineError::CorruptDocument(format!("Failed to open image: {e}")))?
         .with_guessed_format()
-        .map_err(|e| PipelineError::CorruptDocument(format!("Failed to probe image format: {e}")))?;
+        .map_err(|e| {
+            PipelineError::CorruptDocument(format!("Failed to probe image format: {e}"))
+        })?;
 
     let format = reader.format().ok_or_else(|| {
         PipelineError::UnsupportedFormat(format!(
@@ -381,9 +393,9 @@ fn inspect_image_page_count(path: &Path) -> Result<u32, PipelineError> {
         return Ok(1);
     }
 
-    let (w, h) = reader.into_dimensions().map_err(|e| {
-        PipelineError::CorruptDocument(format!("Corrupt image dimensions: {e}"))
-    })?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| PipelineError::CorruptDocument(format!("Corrupt image dimensions: {e}")))?;
     check_pixel_budget(w, h, "Image")?;
     Ok(1)
 }
@@ -564,13 +576,9 @@ where
                     }
                     let page_num = idx + 1;
                     let page_res = (|| -> Result<RgbImage, String> {
-                        let rendered = render_pdf_page_rgb(
-                            &doc,
-                            idx,
-                            scale,
-                            Some(max_image_dimension),
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let rendered =
+                            render_pdf_page_rgb(&doc, idx, scale, Some(max_image_dimension))
+                                .map_err(|e| e.to_string())?;
                         downscale_if_needed(rendered, max_image_dimension)
                             .map_err(|e| e.to_string())
                     })();

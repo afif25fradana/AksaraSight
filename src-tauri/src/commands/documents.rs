@@ -210,7 +210,9 @@ pub async fn enqueue_extraction(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     if !is_supported_dpi(dpi) {
-        return Err(format!("Invalid DPI {dpi}; supported values are 100, 150, 200"));
+        return Err(format!(
+            "Invalid DPI {dpi}; supported values are 100, 150, 200"
+        ));
     }
     guard_no_active_layout_download(&state.downloads)?;
     if let Err(err) = state
@@ -271,8 +273,7 @@ pub(crate) fn handle_offline_server_for_doc(
             error,
         });
     }
-    let err_msg =
-        "Local llama-server is offline. Start the engine before extracting.".to_string();
+    let err_msg = "Local llama-server is offline. Start the engine before extracting.".to_string();
     let (status, error) = registry.fail_document(doc_id, err_msg)?;
     Some(ExtractionFinishedEvent {
         doc_id: doc_id.to_string(),
@@ -384,8 +385,7 @@ pub fn spawn_extraction_worker(app: AppHandle) {
                             cancelled_res.cancelled = true;
                             cancelled_res.status = JobStatus::Cancelled;
                             cancelled_res.error = Some("Job cancelled".to_string());
-                            let finished =
-                                state.registry.finish_document(&doc_id, cancelled_res);
+                            let finished = state.registry.finish_document(&doc_id, cancelled_res);
                             emit_queue(&app, &state);
                             emit_finished(&app, doc_id, finished);
                         } else {
@@ -521,7 +521,10 @@ mod tests {
             .unwrap();
         assert!(guard_no_active_layout_download(&downloads).is_err());
 
-        downloads.lock().unwrap().finish(DownloadTarget::LayoutModel);
+        downloads
+            .lock()
+            .unwrap()
+            .finish(DownloadTarget::LayoutModel);
         assert!(guard_no_active_layout_download(&downloads).is_ok());
     }
 

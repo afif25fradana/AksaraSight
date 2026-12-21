@@ -5,9 +5,8 @@ pub const APP_DIR_NAME: &str = "AksaraSight";
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-pub const SUPPORTED_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp", "pdf",
-];
+pub const SUPPORTED_EXTENSIONS: &[&str] =
+    &["png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp", "pdf"];
 
 /// Maximum pixel threshold for rasterization safety (matches Pillow's MAX_IMAGE_PIXELS).
 pub const MAX_RASTER_PIXELS: u64 = 89_478_485;

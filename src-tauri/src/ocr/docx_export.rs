@@ -82,10 +82,7 @@ fn generate_docx_bytes_with_limits(
         for (name, content) in [
             ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
             ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
-            (
-                "word/_rels/document.xml.rels",
-                DOCUMENT_RELS_XML.as_bytes(),
-            ),
+            ("word/_rels/document.xml.rels", DOCUMENT_RELS_XML.as_bytes()),
             ("word/styles.xml", STYLES_XML.as_bytes()),
             ("word/numbering.xml", NUMBERING_XML.as_bytes()),
             ("word/document.xml", document_xml.as_slice()),
@@ -111,9 +108,7 @@ fn sanitize_xml_text(s: &str) -> Cow<'_, str> {
 }
 
 fn needs_space_preserve(s: &str) -> bool {
-    s.starts_with(char::is_whitespace)
-        || s.ends_with(char::is_whitespace)
-        || s.contains("  ")
+    s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) || s.contains("  ")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,7 +387,10 @@ fn col_widths_twips(cols: usize) -> Vec<u32> {
         .collect()
 }
 
-fn write_tbl_pr_and_grid(w: &mut Writer<Vec<u8>>, col_widths: &[u32]) -> Result<(), std::io::Error> {
+fn write_tbl_pr_and_grid(
+    w: &mut Writer<Vec<u8>>,
+    col_widths: &[u32],
+) -> Result<(), std::io::Error> {
     w.write_event(XmlEvent::Start(BytesStart::new("w:tblPr")))?;
 
     let mut tbl_style = BytesStart::new("w:tblStyle");
@@ -406,7 +404,14 @@ fn write_tbl_pr_and_grid(w: &mut Writer<Vec<u8>>, col_widths: &[u32]) -> Result<
     w.write_event(XmlEvent::Empty(tbl_w))?;
 
     w.write_event(XmlEvent::Start(BytesStart::new("w:tblBorders")))?;
-    for side in ["w:top", "w:left", "w:bottom", "w:right", "w:insideH", "w:insideV"] {
+    for side in [
+        "w:top",
+        "w:left",
+        "w:bottom",
+        "w:right",
+        "w:insideH",
+        "w:insideV",
+    ] {
         let mut b = BytesStart::new(side);
         b.push_attribute(("w:val", "single"));
         b.push_attribute(("w:sz", "4"));
@@ -730,18 +735,17 @@ impl HtmlTableExtractor {
                             .collect()
                     })
                     .unwrap_or_default();
-                self.cell_align =
-                    if align_attr == "center" || style_compact.contains("text-align:center") {
-                        CellAlign::Center
-                    } else if align_attr == "right" || style_compact.contains("text-align:right") {
-                        CellAlign::Right
-                    } else if align_attr == "justify"
-                        || style_compact.contains("text-align:justify")
-                    {
-                        CellAlign::Justify
-                    } else {
-                        CellAlign::Left
-                    };
+                self.cell_align = if align_attr == "center"
+                    || style_compact.contains("text-align:center")
+                {
+                    CellAlign::Center
+                } else if align_attr == "right" || style_compact.contains("text-align:right") {
+                    CellAlign::Right
+                } else if align_attr == "justify" || style_compact.contains("text-align:justify") {
+                    CellAlign::Justify
+                } else {
+                    CellAlign::Left
+                };
                 self.cell_text.clear();
             }
             "p" => {
@@ -834,7 +838,8 @@ impl HtmlTableExtractor {
         let has_active_rowspan = self.rowspan_by_col.values().any(|&rem| rem > 0);
         if !self.current_row.is_empty() || has_active_rowspan {
             if self.current_table.len() < self.max_rows {
-                self.current_table.push(std::mem::take(&mut self.current_row));
+                self.current_table
+                    .push(std::mem::take(&mut self.current_row));
             } else {
                 self.current_row.clear();
             }
@@ -854,7 +859,12 @@ impl HtmlTableExtractor {
                     let rspan = cell.rowspan;
                     let mut eff_cspan = 1usize;
                     while eff_cspan < cspan
-                        && self.rowspan_by_col.get(&(col + eff_cspan)).copied().unwrap_or(0) == 0
+                        && self
+                            .rowspan_by_col
+                            .get(&(col + eff_cspan))
+                            .copied()
+                            .unwrap_or(0)
+                            == 0
                     {
                         eff_cspan += 1;
                     }
@@ -940,7 +950,8 @@ fn render_parsed_html_table(
             let raw_colspan = cell.colspan.max(1);
             let raw_rowspan = cell.rowspan.max(1);
             let mut effective_colspan = 1usize;
-            while effective_colspan < raw_colspan && !occupied.contains(&(r, col + effective_colspan))
+            while effective_colspan < raw_colspan
+                && !occupied.contains(&(r, col + effective_colspan))
             {
                 effective_colspan += 1;
             }
@@ -1062,14 +1073,7 @@ fn render_parsed_html_table(
                     )?;
                 }
                 GridSlot::Empty => {
-                    write_table_cell(
-                        w,
-                        col_widths[c_idx],
-                        1,
-                        None,
-                        &ParaSpec::default(),
-                        &[],
-                    )?;
+                    write_table_cell(w, col_widths[c_idx], 1, None, &ParaSpec::default(), &[])?;
                 }
                 GridSlot::HorizontalCont => {}
             }
@@ -1294,7 +1298,11 @@ impl MdDocxRenderer {
         Ok(())
     }
 
-    fn render_html_block(&mut self, w: &mut Writer<Vec<u8>>, html: &str) -> Result<(), std::io::Error> {
+    fn render_html_block(
+        &mut self,
+        w: &mut Writer<Vec<u8>>,
+        html: &str,
+    ) -> Result<(), std::io::Error> {
         let mut ext = HtmlTableExtractor::new(self.max_html_table_rows);
         ext.feed(html);
         for item in &ext.sequence {
@@ -1400,7 +1408,8 @@ impl MdDocxRenderer {
                     self.close_tight_list_para_before_block(w)?;
                     self.flush_active_para(w)?;
                     self.in_table = true;
-                    self.table_alignments = alignments.iter().copied().map(CellAlign::from).collect();
+                    self.table_alignments =
+                        alignments.iter().copied().map(CellAlign::from).collect();
                     self.table_rows.clear();
                 }
                 Tag::TableHead => {
@@ -1651,7 +1660,11 @@ fn build_document_xml(
     include_page_breaks: bool,
 ) -> Result<Vec<u8>, std::io::Error> {
     let mut w = Writer::new(Vec::new());
-    w.write_event(XmlEvent::Decl(BytesDecl::new("1.0", Some("UTF-8"), Some("yes"))))?;
+    w.write_event(XmlEvent::Decl(BytesDecl::new(
+        "1.0",
+        Some("UTF-8"),
+        Some("yes"),
+    )))?;
 
     let mut doc_el = BytesStart::new("w:document");
     doc_el.push_attribute((
@@ -2003,10 +2016,9 @@ mod tests {
                 for cell in &row.cells {
                     let span = cell.grid_span.max(1);
                     let cell_text = match cell.v_merge.as_deref() {
-                        Some("continue") if r_idx > 0 => grid[r_idx - 1]
-                            .get(col)
-                            .cloned()
-                            .unwrap_or_default(),
+                        Some("continue") if r_idx > 0 => {
+                            grid[r_idx - 1].get(col).cloned().unwrap_or_default()
+                        }
                         _ => cell.text(),
                     };
                     for dc in 0..span {
@@ -2314,10 +2326,8 @@ mod tests {
                 }
                 Ok(XmlEvent::Empty(ref e)) if e.name().as_ref() == "w:name" => {
                     if let Some(ref id) = cur_id
-                        && let Some(val) = e
-                            .attributes()
-                            .flatten()
-                            .find(|a| a.key.as_ref() == "w:val")
+                        && let Some(val) =
+                            e.attributes().flatten().find(|a| a.key.as_ref() == "w:val")
                     {
                         map.insert(id.clone(), val.value.as_ref().to_owned());
                     }
@@ -2440,7 +2450,11 @@ mod tests {
         let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
         let doc = parse_docx_bytes(&bytes);
         let p0 = &doc.paragraphs[0];
-        assert!(p0.runs.iter().any(|r| r.bold && r.text.contains("bold words")));
+        assert!(
+            p0.runs
+                .iter()
+                .any(|r| r.bold && r.text.contains("bold words"))
+        );
         assert!(
             p0.runs
                 .iter()
@@ -2533,7 +2547,11 @@ mod tests {
 
         let bytes_err = generate_docx_bytes(&[], None, Some("Corrupt PDF header")).unwrap();
         let doc_err = parse_docx_bytes(&bytes_err);
-        assert!(doc_err.paragraphs[0].text().contains("Error: Corrupt PDF header"));
+        assert!(
+            doc_err.paragraphs[0]
+                .text()
+                .contains("Error: Corrupt PDF header")
+        );
     }
 
     // 11. test_table_cell_alignment_left_center_right
@@ -2546,11 +2564,23 @@ mod tests {
         let doc = parse_docx_bytes(&bytes);
         let t = &doc.tables[0];
         assert_eq!(t.rows[0].cells[0].paragraphs[0].jc.as_deref(), Some("left"));
-        assert_eq!(t.rows[0].cells[1].paragraphs[0].jc.as_deref(), Some("center"));
-        assert_eq!(t.rows[0].cells[2].paragraphs[0].jc.as_deref(), Some("right"));
+        assert_eq!(
+            t.rows[0].cells[1].paragraphs[0].jc.as_deref(),
+            Some("center")
+        );
+        assert_eq!(
+            t.rows[0].cells[2].paragraphs[0].jc.as_deref(),
+            Some("right")
+        );
         assert_eq!(t.rows[1].cells[0].paragraphs[0].jc.as_deref(), Some("left"));
-        assert_eq!(t.rows[1].cells[1].paragraphs[0].jc.as_deref(), Some("center"));
-        assert_eq!(t.rows[1].cells[2].paragraphs[0].jc.as_deref(), Some("right"));
+        assert_eq!(
+            t.rows[1].cells[1].paragraphs[0].jc.as_deref(),
+            Some("center")
+        );
+        assert_eq!(
+            t.rows[1].cells[2].paragraphs[0].jc.as_deref(),
+            Some("right")
+        );
     }
 
     // 12. test_table_cell_rich_inline_formatting
@@ -2562,9 +2592,24 @@ mod tests {
         let bytes = generate_docx_bytes(&[page(1, table_md)], None, None).unwrap();
         let doc = parse_docx_bytes(&bytes);
         let p_styled = &doc.tables[0].rows[1].cells[0].paragraphs[0];
-        assert!(p_styled.runs.iter().any(|r| r.bold && r.text.contains("Bold")));
-        assert!(p_styled.runs.iter().any(|r| r.italic && r.text.contains("Italic")));
-        assert!(p_styled.runs.iter().any(|r| r.strike && r.text.contains("Strike")));
+        assert!(
+            p_styled
+                .runs
+                .iter()
+                .any(|r| r.bold && r.text.contains("Bold"))
+        );
+        assert!(
+            p_styled
+                .runs
+                .iter()
+                .any(|r| r.italic && r.text.contains("Italic"))
+        );
+        assert!(
+            p_styled
+                .runs
+                .iter()
+                .any(|r| r.strike && r.text.contains("Strike"))
+        );
         assert!(
             p_styled
                 .runs
@@ -2599,9 +2644,12 @@ mod tests {
         let doc_empty = parse_docx_bytes(&bytes_empty);
         assert!(doc_empty.tables.is_empty());
 
-        let bytes_zero =
-            generate_docx_bytes(&[page(1, "<table><tbody><tr></tr></tbody></table>")], None, None)
-                .unwrap();
+        let bytes_zero = generate_docx_bytes(
+            &[page(1, "<table><tbody><tr></tr></tbody></table>")],
+            None,
+            None,
+        )
+        .unwrap();
         let doc_zero = parse_docx_bytes(&bytes_zero);
         assert!(doc_zero.tables.is_empty());
     }
@@ -2614,9 +2662,12 @@ mod tests {
         assert_eq!(doc_ws.paragraphs.len(), 1);
         assert!(doc_ws.paragraphs[0].text().is_empty());
 
-        let bytes_div =
-            generate_docx_bytes(&[page(1, "<div>Fallback raw content string</div>")], None, None)
-                .unwrap();
+        let bytes_div = generate_docx_bytes(
+            &[page(1, "<div>Fallback raw content string</div>")],
+            None,
+            None,
+        )
+        .unwrap();
         let doc_div = parse_docx_bytes(&bytes_div);
         assert!(
             doc_div
@@ -2683,13 +2734,15 @@ mod tests {
                   2. second ordered\n\n\
                   ![my alt text](img.png)\n";
 
-        let ast_texts: Vec<String> =
-            MdParser::new_ext(md, MdOptions::ENABLE_TABLES | MdOptions::ENABLE_STRIKETHROUGH)
-                .filter_map(|ev| match ev {
-                    MdEvent::Text(t) => Some(t.into_string()),
-                    _ => None,
-                })
-                .collect();
+        let ast_texts: Vec<String> = MdParser::new_ext(
+            md,
+            MdOptions::ENABLE_TABLES | MdOptions::ENABLE_STRIKETHROUGH,
+        )
+        .filter_map(|ev| match ev {
+            MdEvent::Text(t) => Some(t.into_string()),
+            _ => None,
+        })
+        .collect();
 
         let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
         let doc = parse_docx_bytes(&bytes);
@@ -2851,9 +2904,9 @@ mod tests {
         assert_eq!(doc.tables.len(), 1);
         assert_eq!(doc.tables[0].rows.len(), 2);
         assert!(
-            doc.paragraphs
-                .iter()
-                .any(|p| p.text() == "This is normal trailing prose that should remain a paragraph.")
+            doc.paragraphs.iter().any(
+                |p| p.text() == "This is normal trailing prose that should remain a paragraph."
+            )
         );
     }
 
@@ -2902,7 +2955,8 @@ mod tests {
     // 27. test_html_table_cell_paragraphs
     #[test]
     fn test_html_table_cell_paragraphs() {
-        let md = "<table>\n<tr><td><p>First paragraph</p><p>Second paragraph</p></td></tr>\n</table>";
+        let md =
+            "<table>\n<tr><td><p>First paragraph</p><p>Second paragraph</p></td></tr>\n</table>";
         let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
         let doc = parse_docx_bytes(&bytes);
         assert_eq!(doc.tables.len(), 1);
@@ -2941,7 +2995,9 @@ mod tests {
     // 29. test_html_table_row_count_clamping
     #[test]
     fn test_html_table_row_count_clamping() {
-        let rows_html: String = (0..25).map(|i| format!("<tr><td>Row {i}</td></tr>\n")).collect();
+        let rows_html: String = (0..25)
+            .map(|i| format!("<tr><td>Row {i}</td></tr>\n"))
+            .collect();
         let html = format!("<table>\n{rows_html}</table>");
         let bytes =
             generate_docx_bytes_with_limits(&[page(1, &html)], None, None, 5, true).unwrap();
@@ -3050,7 +3106,9 @@ mod tests {
     // 34. test_row_cap_boundary_1000_vs_1001
     #[test]
     fn test_row_cap_boundary_1000_vs_1001() {
-        let rows_1000: String = (0..1000).map(|i| format!("<tr><td>R{i}</td></tr>")).collect();
+        let rows_1000: String = (0..1000)
+            .map(|i| format!("<tr><td>R{i}</td></tr>"))
+            .collect();
         let html_1000 = format!("<table>{rows_1000}</table>");
         let mut ext_1000 = HtmlTableExtractor::new(1000);
         ext_1000.feed(&html_1000);
@@ -3073,7 +3131,9 @@ mod tests {
                 .any(|p| p.text().contains("[Table truncated"))
         );
 
-        let rows_1001: String = (0..1001).map(|i| format!("<tr><td>R{i}</td></tr>")).collect();
+        let rows_1001: String = (0..1001)
+            .map(|i| format!("<tr><td>R{i}</td></tr>"))
+            .collect();
         let html_1001 = format!("<table>{rows_1001}</table>");
         let mut ext_1001 = HtmlTableExtractor::new(1000);
         ext_1001.feed(&html_1001);
@@ -3209,9 +3269,8 @@ mod tests {
 
         let excess_empty_cells = "<td></td>".repeat(MAX_WORD_TABLE_COLUMNS + 4);
         let html_clamped = format!("<table><tr><td>A</td>{excess_empty_cells}</tr></table>");
-        let doc_clamped = parse_docx_bytes(
-            &generate_docx_bytes(&[page(1, &html_clamped)], None, None).unwrap(),
-        );
+        let doc_clamped =
+            parse_docx_bytes(&generate_docx_bytes(&[page(1, &html_clamped)], None, None).unwrap());
         assert_eq!(
             doc_clamped.raw_document_xml.matches("<w:gridCol ").count(),
             MAX_WORD_TABLE_COLUMNS
@@ -3222,8 +3281,7 @@ mod tests {
     // 41. test_html_table_extractor_preserves_empty_tr_when_active_rowspan_spans_into_it
     #[test]
     fn test_html_table_extractor_preserves_empty_tr_when_active_rowspan_spans_into_it() {
-        let html_spanned =
-            "<table><tr><td rowspan=\"2\">Tall</td><td rowspan=\"2\">AlsoTall</td></tr><tr></tr></table>";
+        let html_spanned = "<table><tr><td rowspan=\"2\">Tall</td><td rowspan=\"2\">AlsoTall</td></tr><tr></tr></table>";
         let mut ext = HtmlTableExtractor::new(MAX_HTML_TABLE_ROWS);
         ext.feed(html_spanned);
         assert_eq!(ext.sequence.len(), 1);
@@ -3321,7 +3379,13 @@ mod tests {
         assert_eq!(&gk[0][2..7], &["Hasil Monitoring"; 5]);
         assert_eq!(
             &gk[1][2..7],
-            &["Ada Lengkap", "Ada Tidak Lengkap", "Tidak Ada", "Ket", "Catatan"]
+            &[
+                "Ada Lengkap",
+                "Ada Tidak Lengkap",
+                "Tidak Ada",
+                "Ket",
+                "Catatan"
+            ]
         );
         assert_eq!(gk[2][0], "1");
         assert_eq!(gk[2][1], "Komponen 1");
@@ -3439,7 +3503,11 @@ mod tests {
 
         let with_breaks = generate_docx_bytes_with_options(&pages, None, None, true).unwrap();
         let doc_with = parse_docx_bytes(&with_breaks);
-        assert!(doc_with.raw_document_xml.contains("<w:br w:type=\"page\"/>"));
+        assert!(
+            doc_with
+                .raw_document_xml
+                .contains("<w:br w:type=\"page\"/>")
+        );
         assert!(
             doc_with
                 .paragraphs
@@ -3447,7 +3515,12 @@ mod tests {
                 .any(|p| p.runs.iter().any(|r| r.has_page_break))
         );
         assert!(doc_with.paragraphs.iter().any(|p| p.text() == "First page"));
-        assert!(doc_with.paragraphs.iter().any(|p| p.text() == "Second page"));
+        assert!(
+            doc_with
+                .paragraphs
+                .iter()
+                .any(|p| p.text() == "Second page")
+        );
 
         let without_breaks = generate_docx_bytes_with_options(&pages, None, None, false).unwrap();
         let doc_without = parse_docx_bytes(&without_breaks);
@@ -3496,7 +3569,10 @@ mod tests {
         let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
         let doc = parse_docx_bytes(&bytes);
         assert_eq!(doc.tables.len(), 1);
-        assert_eq!(doc.tables[0].grid_texts(), vec![vec!["Orphan 1", "Orphan 2"]]);
+        assert_eq!(
+            doc.tables[0].grid_texts(),
+            vec![vec!["Orphan 1", "Orphan 2"]]
+        );
 
         let md_before_table = "<tr><td>Before</td></tr><table><tr><td>Inside</td></tr></table>";
         let bytes2 = generate_docx_bytes(&[page(1, md_before_table)], None, None).unwrap();

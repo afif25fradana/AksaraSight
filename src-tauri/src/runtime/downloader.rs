@@ -15,10 +15,10 @@ use tokio_util::sync::CancellationToken;
 use crate::constants::{
     LAYOUT_MODEL_FILENAME, LAYOUT_MODEL_SHA256, LAYOUT_MODEL_SIZE_BYTES, LLAMA_GITHUB_API_TAG_URL,
     PINNED_LAYOUT_REPO, PINNED_LAYOUT_REVISION, PINNED_LLAMA_BUILD, PINNED_RUNTIME_HASHES,
-    PINNED_VLM_REPO, PINNED_VLM_REVISION, REQUIRED_EXTRA_DISK_BYTES,
-    VLM_MMPROJ_FILENAME, VLM_MMPROJ_SHA256, VLM_MMPROJ_SIZE_BYTES, VLM_MODEL_FILENAME,
-    VLM_MODEL_SHA256, VLM_MODEL_SIZE_BYTES, huggingface_resolve_url, layout_models_dir,
-    runtimes_base_dir, vlm_models_dir,
+    PINNED_VLM_REPO, PINNED_VLM_REVISION, REQUIRED_EXTRA_DISK_BYTES, VLM_MMPROJ_FILENAME,
+    VLM_MMPROJ_SHA256, VLM_MMPROJ_SIZE_BYTES, VLM_MODEL_FILENAME, VLM_MODEL_SHA256,
+    VLM_MODEL_SIZE_BYTES, huggingface_resolve_url, layout_models_dir, runtimes_base_dir,
+    vlm_models_dir,
 };
 use crate::settings::BackendKind;
 
@@ -185,8 +185,18 @@ pub fn get_local_vlm_model_paths(
     let model_path = dir.join(VLM_MODEL_FILENAME);
     let mmproj_path = dir.join(VLM_MMPROJ_FILENAME);
     let specs = [
-        (&model_path, VLM_MODEL_FILENAME, VLM_MODEL_SIZE_BYTES, VLM_MODEL_SHA256),
-        (&mmproj_path, VLM_MMPROJ_FILENAME, VLM_MMPROJ_SIZE_BYTES, VLM_MMPROJ_SHA256),
+        (
+            &model_path,
+            VLM_MODEL_FILENAME,
+            VLM_MODEL_SIZE_BYTES,
+            VLM_MODEL_SHA256,
+        ),
+        (
+            &mmproj_path,
+            VLM_MMPROJ_FILENAME,
+            VLM_MMPROJ_SIZE_BYTES,
+            VLM_MMPROJ_SHA256,
+        ),
     ];
 
     let mut any_missing = false;
@@ -205,9 +215,7 @@ pub fn get_local_vlm_model_paths(
         if actual_size != expected_size {
             return Err(DownloaderError::Integrity {
                 file: filename.to_string(),
-                reason: format!(
-                    "Size mismatch: expected {expected_size} bytes, got {actual_size}"
-                ),
+                reason: format!("Size mismatch: expected {expected_size} bytes, got {actual_size}"),
             });
         }
         if verify_hash {
@@ -215,9 +223,7 @@ pub fn get_local_vlm_model_paths(
             if !actual_sha.eq_ignore_ascii_case(expected_sha) {
                 return Err(DownloaderError::Integrity {
                     file: filename.to_string(),
-                    reason: format!(
-                        "SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
-                    ),
+                    reason: format!("SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"),
                 });
             }
         }
@@ -479,7 +485,13 @@ pub fn verify_digest_contract(
     api_digest: Option<&str>,
     pinned_hex: Option<&str>,
 ) -> Result<(), DownloaderError> {
-    let api_clean = api_digest.map(|d| d.split(':').next_back().unwrap_or(d).trim().to_ascii_lowercase());
+    let api_clean = api_digest.map(|d| {
+        d.split(':')
+            .next_back()
+            .unwrap_or(d)
+            .trim()
+            .to_ascii_lowercase()
+    });
     let pinned_clean = pinned_hex.map(|h| h.trim().to_ascii_lowercase());
 
     if let (Some(api_h), Some(pin_h)) = (&api_clean, &pinned_clean)
@@ -493,10 +505,12 @@ pub fn verify_digest_contract(
         });
     }
 
-    let expected = pinned_clean.or(api_clean).ok_or_else(|| DownloaderError::Integrity {
-        file: asset_name.to_string(),
-        reason: "No authoritative SHA-256 digest available (fail-closed)".to_string(),
-    })?;
+    let expected = pinned_clean
+        .or(api_clean)
+        .ok_or_else(|| DownloaderError::Integrity {
+            file: asset_name.to_string(),
+            reason: "No authoritative SHA-256 digest available (fail-closed)".to_string(),
+        })?;
 
     if !computed_hex.eq_ignore_ascii_case(&expected) {
         return Err(DownloaderError::Integrity {
@@ -637,7 +651,8 @@ where
         let len = fs::metadata(dest_file)?.len();
         if expected_size == 0 || len == expected_size {
             on_progress(DownloadPhase::Verifying, len, len);
-            let computed = compute_sha256_cancellable(dest_file.to_path_buf(), cancel.clone()).await?;
+            let computed =
+                compute_sha256_cancellable(dest_file.to_path_buf(), cancel.clone()).await?;
             if verify_digest_contract(filename, &computed, api_digest, expected_sha256).is_ok() {
                 on_progress(DownloadPhase::Downloading, len, len);
                 return Ok(dest_file.to_path_buf());
@@ -654,7 +669,8 @@ where
             fs::remove_file(&part_file)?;
         } else if expected_size > 0 && part_len == expected_size {
             on_progress(DownloadPhase::Verifying, expected_size, expected_size);
-            let computed = compute_sha256_cancellable(part_file.to_path_buf(), cancel.clone()).await?;
+            let computed =
+                compute_sha256_cancellable(part_file.to_path_buf(), cancel.clone()).await?;
             if verify_digest_contract(filename, &computed, api_digest, expected_sha256).is_ok() {
                 fs::rename(&part_file, dest_file)?;
                 on_progress(DownloadPhase::Downloading, expected_size, expected_size);
@@ -717,7 +733,10 @@ where
     };
 
     let std_file = if append_mode {
-        OpenOptions::new().create(true).append(true).open(&part_file)?
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&part_file)?
     } else {
         OpenOptions::new()
             .create(true)
@@ -787,14 +806,26 @@ pub async fn download_vlm_models<F>(
 where
     F: FnMut(DownloadProgress),
 {
-    let model_url = huggingface_resolve_url(PINNED_VLM_REPO, PINNED_VLM_REVISION, VLM_MODEL_FILENAME);
-    let mmproj_url = huggingface_resolve_url(PINNED_VLM_REPO, PINNED_VLM_REVISION, VLM_MMPROJ_FILENAME);
+    let model_url =
+        huggingface_resolve_url(PINNED_VLM_REPO, PINNED_VLM_REVISION, VLM_MODEL_FILENAME);
+    let mmproj_url =
+        huggingface_resolve_url(PINNED_VLM_REPO, PINNED_VLM_REVISION, VLM_MMPROJ_FILENAME);
     download_vlm_models_with_spec(
         client,
         dest_dir,
         [
-            (VLM_MODEL_FILENAME, VLM_MODEL_SIZE_BYTES, VLM_MODEL_SHA256, &model_url),
-            (VLM_MMPROJ_FILENAME, VLM_MMPROJ_SIZE_BYTES, VLM_MMPROJ_SHA256, &mmproj_url),
+            (
+                VLM_MODEL_FILENAME,
+                VLM_MODEL_SIZE_BYTES,
+                VLM_MODEL_SHA256,
+                &model_url,
+            ),
+            (
+                VLM_MMPROJ_FILENAME,
+                VLM_MMPROJ_SIZE_BYTES,
+                VLM_MMPROJ_SHA256,
+                &mmproj_url,
+            ),
         ],
         REQUIRED_EXTRA_DISK_BYTES,
         check_available_disk_space,
@@ -1046,7 +1077,8 @@ pub(crate) fn swap_staging_to_final(
     }
 
     if let Err(err) = fs::rename(staging_dir, final_dir) {
-        if had_existing && backup_dir.exists()
+        if had_existing
+            && backup_dir.exists()
             && let Err(rollback_err) = fs::rename(&backup_dir, final_dir)
         {
             tracing::error!(
@@ -1067,7 +1099,8 @@ pub(crate) fn swap_staging_to_final(
         return Err(err.into());
     }
 
-    if had_existing && backup_dir.exists()
+    if had_existing
+        && backup_dir.exists()
         && let Err(err) = remove_path_if_exists(&backup_dir)
     {
         tracing::warn!(
@@ -1124,25 +1157,32 @@ where
     if !force {
         let final_dir_check = final_dir.clone();
         let backend_str = backend.as_str().to_string();
-        let fast_hit = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, DownloaderError> {
-            let manifest_path = final_dir_check.join("manifest.json");
-            let existing_exe = final_dir_check.join("llama-server.exe");
-            if !final_dir_check.is_dir() || !manifest_path.is_file() || !existing_exe.is_file() {
-                return Ok(None);
-            }
-            let Ok(raw) = fs::read_to_string(&manifest_path) else {
-                return Ok(None);
-            };
-            let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&raw) else {
-                return Ok(None);
-            };
-            if manifest.tag == tag && manifest.backend == backend_str && validator(&existing_exe)? {
-                return Ok(Some(existing_exe));
-            }
-            Ok(None)
-        })
-        .await
-        .map_err(|e| DownloaderError::Validation(format!("Runtime fast-path check failed: {e}")))??;
+        let fast_hit =
+            tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>, DownloaderError> {
+                let manifest_path = final_dir_check.join("manifest.json");
+                let existing_exe = final_dir_check.join("llama-server.exe");
+                if !final_dir_check.is_dir() || !manifest_path.is_file() || !existing_exe.is_file()
+                {
+                    return Ok(None);
+                }
+                let Ok(raw) = fs::read_to_string(&manifest_path) else {
+                    return Ok(None);
+                };
+                let Ok(manifest) = serde_json::from_str::<RuntimeManifest>(&raw) else {
+                    return Ok(None);
+                };
+                if manifest.tag == tag
+                    && manifest.backend == backend_str
+                    && validator(&existing_exe)?
+                {
+                    return Ok(Some(existing_exe));
+                }
+                Ok(None)
+            })
+            .await
+            .map_err(|e| {
+                DownloaderError::Validation(format!("Runtime fast-path check failed: {e}"))
+            })??;
 
         if let Some(existing) = fast_hit {
             return Ok(existing);
@@ -1155,7 +1195,9 @@ where
     let mut total_bytes = 0u64;
     for name in &required_names {
         let info = assets.get(name).ok_or_else(|| {
-            DownloaderError::Network(format!("Required asset '{name}' missing from release {tag}"))
+            DownloaderError::Network(format!(
+                "Required asset '{name}' missing from release {tag}"
+            ))
         })?;
         total_bytes = total_bytes.saturating_add(info.size);
         selected.push(info.clone());
@@ -1359,7 +1401,10 @@ mod tests {
             let mut buf = [0u8; 1024];
             let n = sock.read(&mut buf).await.expect("read");
             let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-            assert!(req.contains("range: bytes=10-"), "unexpected request: {req}");
+            assert!(
+                req.contains("range: bytes=10-"),
+                "unexpected request: {req}"
+            );
             let slice = &payload[10..];
             let resp = format!(
                 "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -1405,7 +1450,9 @@ mod tests {
             let mut buf = [0u8; 1024];
             let _ = sock.read(&mut buf).await.expect("read");
             let resp = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\nhello";
-            sock.write_all(resp.as_bytes()).await.expect("write partial");
+            sock.write_all(resp.as_bytes())
+                .await
+                .expect("write partial");
             tokio::time::sleep(Duration::from_secs(2)).await;
         });
 
@@ -1485,8 +1532,14 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let f1_bytes = b"model-weights-payload";
         let f2_bytes = b"mmproj-weights-payload";
-        let sha1: String = Sha256::digest(f1_bytes).iter().map(|b| format!("{b:02x}")).collect();
-        let sha2: String = Sha256::digest(f2_bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let sha1: String = Sha256::digest(f1_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let sha2: String = Sha256::digest(f2_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
 
         fs::write(dir.path().join("m.gguf"), f1_bytes).unwrap();
         fs::write(dir.path().join("p.gguf"), f2_bytes).unwrap();
@@ -1506,8 +1559,18 @@ mod tests {
             &client,
             dir.path(),
             [
-                ("m.gguf", f1_bytes.len() as u64, &sha1, "http://127.0.0.1:9/m"),
-                ("p.gguf", f2_bytes.len() as u64, &sha2, "http://127.0.0.1:9/p"),
+                (
+                    "m.gguf",
+                    f1_bytes.len() as u64,
+                    &sha1,
+                    "http://127.0.0.1:9/m",
+                ),
+                (
+                    "p.gguf",
+                    f2_bytes.len() as u64,
+                    &sha2,
+                    "http://127.0.0.1:9/p",
+                ),
             ],
             500,
             fail_disk,
@@ -1526,7 +1589,10 @@ mod tests {
         assert_eq!(last_pct, 100.0);
 
         let lay_bytes = b"onnx-layout-payload";
-        let lay_sha: String = Sha256::digest(lay_bytes).iter().map(|b| format!("{b:02x}")).collect();
+        let lay_sha: String = Sha256::digest(lay_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         fs::write(dir.path().join("inference.onnx"), lay_bytes).unwrap();
         let mut lay_stages = Vec::new();
         let mut lay_pct = 0.0;
@@ -1549,7 +1615,11 @@ mod tests {
         .expect("valid layout file should bypass low-disk check");
 
         assert!(lp.ends_with("inference.onnx"));
-        assert!(lay_stages.iter().any(|s| s == "Verifying inference.onnx (SHA-256)..."));
+        assert!(
+            lay_stages
+                .iter()
+                .any(|s| s == "Verifying inference.onnx (SHA-256)...")
+        );
         assert_eq!(lay_pct, 100.0);
     }
 
@@ -1563,8 +1633,14 @@ mod tests {
         let bad_f1 = b"corrupt-weights-99999";
         assert_eq!(good_f1.len(), bad_f1.len());
         let good_f2 = b"good-mmproj-weights-02";
-        let sha1: String = Sha256::digest(good_f1).iter().map(|b| format!("{b:02x}")).collect();
-        let sha2: String = Sha256::digest(good_f2).iter().map(|b| format!("{b:02x}")).collect();
+        let sha1: String = Sha256::digest(good_f1)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let sha2: String = Sha256::digest(good_f2)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
 
         fs::write(dir.path().join("m.gguf"), bad_f1).unwrap();
         fs::write(dir.path().join("p.gguf"), good_f2).unwrap();
@@ -1599,7 +1675,12 @@ mod tests {
             dir.path(),
             [
                 ("m.gguf", good_f1.len() as u64, &sha1, &m_url),
-                ("p.gguf", good_f2.len() as u64, &sha2, "http://127.0.0.1:9/unused"),
+                (
+                    "p.gguf",
+                    good_f2.len() as u64,
+                    &sha2,
+                    "http://127.0.0.1:9/unused",
+                ),
             ],
             100,
             disk_check,
@@ -1610,7 +1691,10 @@ mod tests {
         .expect("corrupt file should be removed and redownloaded");
 
         srv.await.unwrap();
-        assert_eq!(checked_required.load(Ordering::SeqCst), good_f1.len() as u64 + 100);
+        assert_eq!(
+            checked_required.load(Ordering::SeqCst),
+            good_f1.len() as u64 + 100
+        );
         assert_eq!(fs::read(p1).unwrap(), good_f1);
         assert_eq!(fs::read(p2).unwrap(), good_f2);
     }
@@ -1682,7 +1766,10 @@ mod tests {
             }
             cursor.into_inner()
         };
-        let zip_sha: String = Sha256::digest(&zip_buf).iter().map(|b| format!("{b:02x}")).collect();
+        let zip_sha: String = Sha256::digest(&zip_buf)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         let asset_name = resolve_asset_names(backend, tag).remove(0);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1786,7 +1873,10 @@ mod tests {
         .unwrap_err();
         let elapsed = start.elapsed();
         assert!(matches!(err, DownloaderError::Validation(msg) if msg.contains("timed out")));
-        assert!(elapsed < Duration::from_secs(3), "took too long: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "took too long: {elapsed:?}"
+        );
     }
 
     #[tokio::test]
@@ -1838,7 +1928,10 @@ mod tests {
             matches!(inner, Err(DownloaderError::Cancelled)),
             "expected Cancelled, got {inner:?}"
         );
-        assert!(elapsed < Duration::from_secs(1), "took too long: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "took too long: {elapsed:?}"
+        );
     }
 
     #[tokio::test]

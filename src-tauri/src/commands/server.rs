@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
-use crate::commands::{AppState, emit_or_warn};
 use crate::commands::downloads::DownloadCoordinator;
+use crate::commands::{AppState, emit_or_warn};
 use crate::runtime::downloader::DownloadTarget;
 use crate::runtime::server::{ServerStatus, ServerStatusInfo};
 
@@ -139,7 +139,10 @@ mod tests {
             .try_start(DownloadTarget::LayoutModel, &shutdown)
             .unwrap();
         assert!(guard_no_active_server_downloads(&downloads).is_ok());
-        downloads.lock().unwrap().finish(DownloadTarget::LayoutModel);
+        downloads
+            .lock()
+            .unwrap()
+            .finish(DownloadTarget::LayoutModel);
 
         downloads
             .lock()

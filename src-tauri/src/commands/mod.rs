@@ -9,11 +9,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) fn emit_or_warn<S: serde::Serialize + Clone>(
-    app: &AppHandle,
-    event: &str,
-    payload: S,
-) {
+pub(crate) fn emit_or_warn<S: serde::Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
     if let Err(err) = app.emit(event, payload) {
         tracing::warn!("Failed to emit event '{event}': {err}");
     }

@@ -136,8 +136,8 @@ pub async fn handle_preview_request(
             );
         }
     };
-    let raster = tokio::task::spawn_blocking(move || rasterize_page_png(&path, page_idx, dpi, None))
-        .await;
+    let raster =
+        tokio::task::spawn_blocking(move || rasterize_page_png(&path, page_idx, dpi, None)).await;
 
     match raster {
         Ok(Ok(png_bytes)) => Response::builder()
@@ -227,7 +227,11 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("private, max-age=300")
         );
-        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
         assert!(resp.body().starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
@@ -249,7 +253,11 @@ mod tests {
                 .body(Vec::new())
                 .unwrap();
             let resp = handle_preview_request(&req, Arc::clone(&registry)).await;
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "URI should 404: {uri}");
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "URI should 404: {uri}"
+            );
         }
     }
 
@@ -295,10 +303,14 @@ mod tests {
             })
         );
 
-        let clamped_high: Uri = "http://aksara.localhost/preview/doc_1/3?dpi=999".parse().unwrap();
+        let clamped_high: Uri = "http://aksara.localhost/preview/doc_1/3?dpi=999"
+            .parse()
+            .unwrap();
         assert_eq!(parse_preview_route(&clamped_high).unwrap().dpi, 300);
 
-        let bad_dpi: Uri = "http://aksara.localhost/preview/doc_1/1?dpi=abc".parse().unwrap();
+        let bad_dpi: Uri = "http://aksara.localhost/preview/doc_1/1?dpi=abc"
+            .parse()
+            .unwrap();
         assert_eq!(parse_preview_route(&bad_dpi), Err(StatusCode::BAD_REQUEST));
 
         let long_id = "a".repeat(129);

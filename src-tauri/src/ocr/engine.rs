@@ -173,10 +173,7 @@ struct CachedLayoutEntry {
 
 impl CachedLayoutEntry {
     fn matches(&self, path: &Path, len: u64, modified: Option<SystemTime>) -> bool {
-        self.path == path
-            && self.len == len
-            && self.modified.is_some()
-            && self.modified == modified
+        self.path == path && self.len == len && self.modified.is_some() && self.modified == modified
     }
 }
 
@@ -240,8 +237,9 @@ impl OcrEngine {
     ) -> LayoutResolveOutcome
     where
         FFast: FnOnce(Option<&Path>) -> Result<Option<PathBuf>, DownloaderError> + Send + 'static,
-        FVerify:
-            FnOnce(Option<&Path>) -> Result<Arc<LayoutDetector>, LayoutResolveOutcome> + Send + 'static,
+        FVerify: FnOnce(Option<&Path>) -> Result<Arc<LayoutDetector>, LayoutResolveOutcome>
+            + Send
+            + 'static,
     {
         let models_dir = self.layout_models_dir_override.clone();
         let cached_snapshot = self.cached_layout.lock().ok().and_then(|g| g.clone());
@@ -266,7 +264,10 @@ impl OcrEngine {
             if let Some(entry) = cached_snapshot
                 && entry.matches(&fast_path, len, modified)
             {
-                return (Some(entry.clone()), LayoutResolveOutcome::Ready(entry.detector));
+                return (
+                    Some(entry.clone()),
+                    LayoutResolveOutcome::Ready(entry.detector),
+                );
             }
 
             match verify_and_build(models_dir.as_deref()) {
@@ -349,12 +350,14 @@ impl OcrEngine {
                                 let det = Arc::new(LayoutDetector::new(path, 0.3));
                                 match det.ensure_session() {
                                     Ok(()) => Ok(det),
-                                    Err(LayoutError::CorruptModel(_, reason)) => Err(
-                                        LayoutResolveOutcome::CorruptAbort(format!(
+                                    Err(LayoutError::CorruptModel(_, reason)) => {
+                                        Err(LayoutResolveOutcome::CorruptAbort(format!(
                                             "Layout model corrupt: {reason}"
-                                        )),
-                                    ),
-                                    Err(err) => Err(LayoutResolveOutcome::Fallback(err.to_string())),
+                                        )))
+                                    }
+                                    Err(err) => {
+                                        Err(LayoutResolveOutcome::Fallback(err.to_string()))
+                                    }
                                 }
                             }
                             Ok(None) => Err(LayoutResolveOutcome::Missing),
@@ -495,7 +498,8 @@ impl OcrEngine {
                                     });
                                 }
                             } else {
-                                let mut matching = select_regions_for_mode(&all_boxes, config.prompt_mode);
+                                let mut matching =
+                                    select_regions_for_mode(&all_boxes, config.prompt_mode);
                                 if matching.is_empty() && config.prompt_mode != PromptMode::Text {
                                     page_res = Some(PageResult {
                                         page_num: page.page_num,
@@ -530,7 +534,9 @@ impl OcrEngine {
                                         }
                                         let now = Instant::now();
                                         if now >= page_deadline {
-                                            for (rem_i, rem_box) in matching[idx..].iter().enumerate() {
+                                            for (rem_i, rem_box) in
+                                                matching[idx..].iter().enumerate()
+                                            {
                                                 let msg = "Page processing deadline exceeded";
                                                 region_results.push(RegionResult {
                                                     box_info: rem_box.clone(),
@@ -548,14 +554,17 @@ impl OcrEngine {
                                             break;
                                         }
 
-                                        let remaining = page_deadline.duration_since(now).as_secs_f64();
+                                        let remaining =
+                                            page_deadline.duration_since(now).as_secs_f64();
                                         let reg_timeout = timeout_secs.min(remaining.max(1.0));
                                         let rgb_for_crop = Arc::clone(&rgb);
                                         let bbox = rbox.bbox;
                                         let reg_b64 = match tokio::task::spawn_blocking(move || {
                                             crop_region(&rgb_for_crop, bbox, 4).and_then(|c| {
                                                 rgb_to_jpeg_data_url(&c, DEFAULT_JPEG_QUALITY)
-                                                    .map_err(|e| LayoutError::Unavailable(e.to_string()))
+                                                    .map_err(|e| {
+                                                        LayoutError::Unavailable(e.to_string())
+                                                    })
                                             })
                                         })
                                         .await
@@ -577,7 +586,9 @@ impl OcrEngine {
                                                 continue;
                                             }
                                             Err(join_err) => {
-                                                let msg = format!("Region encode task failed: {join_err}");
+                                                let msg = format!(
+                                                    "Region encode task failed: {join_err}"
+                                                );
                                                 region_results.push(RegionResult {
                                                     box_info: rbox.clone(),
                                                     markdown: format!(
@@ -676,7 +687,11 @@ impl OcrEngine {
                                     if result.cancelled || result.aborted {
                                         if let Some(pr) = page_res {
                                             result.pages.push(pr);
-                                            on_page(page.page_num, page.total_pages, result.pages.last().unwrap());
+                                            on_page(
+                                                page.page_num,
+                                                page.total_pages,
+                                                result.pages.last().unwrap(),
+                                            );
                                         }
                                         break;
                                     }
@@ -717,8 +732,8 @@ impl OcrEngine {
                                     } else {
                                         None
                                     };
-                                    let sum_lat: f64 =
-                                        layout_latency + region_results.iter().map(|r| r.latency).sum::<f64>();
+                                    let sum_lat: f64 = layout_latency
+                                        + region_results.iter().map(|r| r.latency).sum::<f64>();
                                     page_res = Some(PageResult {
                                         page_num: page.page_num,
                                         markdown: stitched,
@@ -756,7 +771,11 @@ impl OcrEngine {
                 if result.aborted {
                     if let Some(pr) = page_res {
                         result.pages.push(pr);
-                        on_page(page.page_num, page.total_pages, result.pages.last().unwrap());
+                        on_page(
+                            page.page_num,
+                            page.total_pages,
+                            result.pages.last().unwrap(),
+                        );
                     }
                     break;
                 }
@@ -788,7 +807,9 @@ impl OcrEngine {
                                 markdown: String::new(),
                                 latency: 0.0,
                                 status: JobStatus::Failed,
-                                error: Some(format!("Full-page JPEG encode task failed: {join_err}")),
+                                error: Some(format!(
+                                    "Full-page JPEG encode task failed: {join_err}"
+                                )),
                                 truncated: false,
                                 tokens: None,
                             });
@@ -857,7 +878,11 @@ impl OcrEngine {
                                     tokens: None,
                                 };
                                 result.pages.push(pr);
-                                on_page(page.page_num, page.total_pages, result.pages.last().unwrap());
+                                on_page(
+                                    page.page_num,
+                                    page.total_pages,
+                                    result.pages.last().unwrap(),
+                                );
                                 break;
                             }
                             Err(err) => {
@@ -924,7 +949,10 @@ mod tests {
         }
     }
 
-    async fn spawn_mock_vlm(count: usize, content: &'static str) -> (u16, tokio::task::JoinHandle<()>) {
+    async fn spawn_mock_vlm(
+        count: usize,
+        content: &'static str,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let h = tokio::spawn(async move {
@@ -963,12 +991,8 @@ mod tests {
         let empty_layout_dir = dir.path().join("no_layout");
         fs::create_dir_all(&empty_layout_dir).unwrap();
 
-        let engine = OcrEngine::with_overrides(
-            VlmClient::new(0.01),
-            None,
-            Some(empty_layout_dir),
-            None,
-        );
+        let engine =
+            OcrEngine::with_overrides(VlmClient::new(0.01), None, Some(empty_layout_dir), None);
         let cfg = JobConfig::from_settings(&settings);
         let cancel = CancellationToken::new();
         let res = engine
@@ -996,8 +1020,7 @@ mod tests {
             two_stage_layout: true,
             ..Default::default()
         };
-        let engine =
-            OcrEngine::with_overrides(VlmClient::new(0.01), None, Some(layout_dir), None);
+        let engine = OcrEngine::with_overrides(VlmClient::new(0.01), None, Some(layout_dir), None);
         let cfg = JobConfig::from_settings(&settings);
         let cancel = CancellationToken::new();
         let res = engine
@@ -1066,7 +1089,11 @@ mod tests {
             .await;
         srv.await.unwrap();
         assert_eq!(cap_res.status, JobStatus::Partial);
-        assert!(cap_res.markdown().contains("omitted 5 additional region(s)"));
+        assert!(
+            cap_res
+                .markdown()
+                .contains("omitted 5 additional region(s)")
+        );
     }
 
     async fn spawn_mock_vlm_status(
@@ -1227,7 +1254,9 @@ mod tests {
             .resolve_layout_detector_with(fast_ok, run_prep(&verify_calls, true))
             .await;
         assert_eq!(verify_calls.load(Ordering::SeqCst), 3);
-        assert!(matches!(fourth, LayoutResolveOutcome::CorruptAbort(msg) if msg.contains("SHA-256")));
+        assert!(
+            matches!(fourth, LayoutResolveOutcome::CorruptAbort(msg) if msg.contains("SHA-256"))
+        );
         assert!(engine.cached_layout.lock().unwrap().is_none());
     }
 

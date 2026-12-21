@@ -191,13 +191,21 @@ pub fn is_blank_page(img: &RgbImage, std_threshold: f64) -> bool {
 
 pub fn select_regions_for_mode(boxes: &[LayoutBox], mode: PromptMode) -> Vec<LayoutBox> {
     match mode {
-        PromptMode::Table => boxes.iter().filter(|b| b.label == "table").cloned().collect(),
+        PromptMode::Table => boxes
+            .iter()
+            .filter(|b| b.label == "table")
+            .cloned()
+            .collect(),
         PromptMode::Formula => boxes
             .iter()
             .filter(|b| matches!(b.label.as_str(), "display_formula" | "inline_formula"))
             .cloned()
             .collect(),
-        PromptMode::Text => boxes.iter().filter(|b| b.label != "image").cloned().collect(),
+        PromptMode::Text => boxes
+            .iter()
+            .filter(|b| b.label != "image")
+            .cloned()
+            .collect(),
     }
 }
 
@@ -306,7 +314,11 @@ pub fn postprocess_raw_boxes(
         if (x2 - x1) < MIN_BOX_EDGE_PX || (y2 - y1) < MIN_BOX_EDGE_PX {
             continue;
         }
-        let order_val = if row[6].is_finite() { row[6] } else { idx as f32 };
+        let order_val = if row[6].is_finite() {
+            row[6]
+        } else {
+            idx as f32
+        };
         candidates.push(Candidate {
             label: LAYOUT_LABELS[cls_id as usize],
             score,
@@ -428,7 +440,8 @@ pub fn ensure_ort_environment(
         let builder = ort::init_from(&dll_path).map_err(|e| e.to_string())?;
         builder.build().map_err(|e| e.to_string())
     });
-    res.as_ref().map_err(|e| LayoutError::Unavailable(e.clone()))
+    res.as_ref()
+        .map_err(|e| LayoutError::Unavailable(e.clone()))
 }
 
 pub trait LayoutBackend: Send + Sync {
@@ -630,7 +643,11 @@ mod tests {
         let mut split = RgbImage::new(200, 100);
         for y in 0..100 {
             for x in 0..200 {
-                let px = if x < 100 { Rgb([255, 0, 0]) } else { Rgb([0, 0, 255]) };
+                let px = if x < 100 {
+                    Rgb([255, 0, 0])
+                } else {
+                    Rgb([0, 0, 255])
+                };
                 split.put_pixel(x, y, px);
             }
         }
@@ -657,7 +674,13 @@ mod tests {
         let labels: Vec<&str> = out.iter().map(|b| b.label.as_str()).collect();
         assert_eq!(
             labels,
-            vec!["text", "display_formula", "paragraph_title", "table", "number"]
+            vec![
+                "text",
+                "display_formula",
+                "paragraph_title",
+                "table",
+                "number"
+            ]
         );
         assert_eq!(out[0].bbox, [0, 500, 300, 650]);
         assert_eq!(out[3].bbox, [50, 50, 1000, 250]);
@@ -666,19 +689,22 @@ mod tests {
     #[test]
     fn nms_fullpage_image_and_overlap_suppression_match_legacy() {
         let raw = [
-            [14.0, 0.90, 20.0, 20.0, 320.0, 220.0, 0.0],  // image
-            [22.0, 0.80, 40.0, 40.0, 200.0, 120.0, 1.0],  // text inside image -> kept
-            [20.0, 0.90, 360.0, 20.0, 660.0, 220.0, 2.0], // seal
-            [22.0, 0.80, 380.0, 40.0, 540.0, 120.0, 3.0], // text inside seal -> kept
-            [3.0, 0.90, 700.0, 20.0, 980.0, 220.0, 4.0],  // chart
-            [22.0, 0.80, 720.0, 40.0, 880.0, 120.0, 5.0], // text inside chart -> kept
-            [21.0, 0.95, 20.0, 300.0, 500.0, 600.0, 6.0], // table
-            [22.0, 0.85, 40.0, 320.0, 300.0, 380.0, 7.0], // text inside table -> dropped
+            [14.0, 0.90, 20.0, 20.0, 320.0, 220.0, 0.0],   // image
+            [22.0, 0.80, 40.0, 40.0, 200.0, 120.0, 1.0],   // text inside image -> kept
+            [20.0, 0.90, 360.0, 20.0, 660.0, 220.0, 2.0],  // seal
+            [22.0, 0.80, 380.0, 40.0, 540.0, 120.0, 3.0],  // text inside seal -> kept
+            [3.0, 0.90, 700.0, 20.0, 980.0, 220.0, 4.0],   // chart
+            [22.0, 0.80, 720.0, 40.0, 880.0, 120.0, 5.0],  // text inside chart -> kept
+            [21.0, 0.95, 20.0, 300.0, 500.0, 600.0, 6.0],  // table
+            [22.0, 0.85, 40.0, 320.0, 300.0, 380.0, 7.0],  // text inside table -> dropped
             [22.0, 0.92, 550.0, 300.0, 950.0, 400.0, 8.0], // large text
             [22.0, 0.45, 560.0, 310.0, 720.0, 390.0, 9.0], // small text inside -> dropped
         ];
         let out = postprocess_raw_boxes(&raw, 1000, 1000, 0.3);
-        let pairs: Vec<(&str, i32)> = out.iter().map(|b| (b.label.as_str(), b.reading_order)).collect();
+        let pairs: Vec<(&str, i32)> = out
+            .iter()
+            .map(|b| (b.label.as_str(), b.reading_order))
+            .collect();
         assert_eq!(
             pairs,
             vec![
@@ -756,7 +782,10 @@ mod tests {
             [22.0, f32::INFINITY, 10.0, 10.0, 100.0, 100.0, 3.0],
         ];
         let out = postprocess_raw_boxes(&raw, 1000, 1000, 0.3);
-        assert!(out.is_empty(), "non-finite rows must be dropped, got {out:?}");
+        assert!(
+            out.is_empty(),
+            "non-finite rows must be dropped, got {out:?}"
+        );
     }
 
     #[test]
@@ -768,8 +797,7 @@ mod tests {
         );
 
         let arr_3d = ndarray::Array3::<f32>::zeros((1, 2, 7)).into_dyn();
-        let bad_ndim =
-            extract_raw_box_rows(Some(arr_3d.view()), None, Path::new("inference.onnx"));
+        let bad_ndim = extract_raw_box_rows(Some(arr_3d.view()), None, Path::new("inference.onnx"));
         assert!(
             matches!(bad_ndim, Err(LayoutError::CorruptModel(_, _))),
             "expected CorruptModel for 3D tensor, got {bad_ndim:?}"

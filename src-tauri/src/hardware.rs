@@ -51,7 +51,10 @@ pub fn parse_nvidia_smi_csv(stdout: &str) -> Option<(String, u32, String)> {
             continue;
         }
         let name = parts[0].to_string();
-        let vram = parts[1].parse::<f64>().map(|v| v.max(0.0) as u32).unwrap_or(0);
+        let vram = parts[1]
+            .parse::<f64>()
+            .map(|v| v.max(0.0) as u32)
+            .unwrap_or(0);
         let driver = parts[2].to_string();
         if i64::from(vram) > max_vram {
             max_vram = i64::from(vram);

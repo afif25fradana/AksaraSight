@@ -23,7 +23,9 @@ pub enum ServerError {
     RuntimeMissing(String),
     #[error("Model weights (PaddleOCR-VL-1.6-GGUF) are not downloaded")]
     ModelMissing,
-    #[error("Model weights (PaddleOCR-VL-1.6-GGUF) appear corrupt or incomplete: {0}. Run Verify / Repair in Settings.")]
+    #[error(
+        "Model weights (PaddleOCR-VL-1.6-GGUF) appear corrupt or incomplete: {0}. Run Verify / Repair in Settings."
+    )]
     ModelCorrupt(String),
     #[error("A managed llama-server process is already running")]
     AlreadyRunning,
@@ -84,9 +86,10 @@ pub async fn probe_server_health(
         .send()
         .await
     {
-        Ok(resp) if resp.status().as_u16() == 200 => {
-            (ServerStatus::Ready, "Server is healthy and ready".to_string())
-        }
+        Ok(resp) if resp.status().as_u16() == 200 => (
+            ServerStatus::Ready,
+            "Server is healthy and ready".to_string(),
+        ),
         Ok(resp) if resp.status().as_u16() == 503 => {
             let msg = resp
                 .json::<serde_json::Value>()
@@ -109,11 +112,10 @@ pub async fn probe_server_health(
             ServerStatus::Offline,
             "Connection refused (server not running)".to_string(),
         ),
-        Err(err) if err.is_timeout() => (ServerStatus::Offline, "Health check timed out".to_string()),
-        Err(err) => (
-            ServerStatus::Error,
-            format!("Health check failed: {err}"),
-        ),
+        Err(err) if err.is_timeout() => {
+            (ServerStatus::Offline, "Health check timed out".to_string())
+        }
+        Err(err) => (ServerStatus::Error, format!("Health check failed: {err}")),
     }
 }
 
@@ -369,12 +371,7 @@ impl ServerManager {
         }
 
         #[cfg(test)]
-        if let Some(hook) = self
-            .before_install_hook
-            .lock()
-            .expect("hook lock")
-            .take()
-        {
+        if let Some(hook) = self.before_install_hook.lock().expect("hook lock").take() {
             hook();
         }
 
@@ -403,7 +400,9 @@ impl ServerManager {
     pub fn start(&self, settings: &AppSettings) -> Result<(), ServerError> {
         let exe_path =
             get_installed_runtime_path(crate::constants::PINNED_LLAMA_BUILD, settings.backend)
-                .ok_or_else(|| ServerError::RuntimeMissing(settings.backend.as_str().to_string()))?;
+                .ok_or_else(|| {
+                    ServerError::RuntimeMissing(settings.backend.as_str().to_string())
+                })?;
         let (model_path, mmproj_path) = resolve_vlm_models_for_start(None)?;
         self.start_with_paths(settings, exe_path, model_path, mmproj_path)
     }
@@ -417,7 +416,11 @@ impl ServerManager {
                     message: guard.message.clone(),
                     endpoint: guard.endpoint.clone(),
                     pid: None,
-                    recent_logs: guard.logs.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default(),
+                    recent_logs: guard
+                        .logs
+                        .lock()
+                        .map(|q| q.iter().cloned().collect())
+                        .unwrap_or_default(),
                 };
             }
             let mut exited = None;
@@ -463,7 +466,11 @@ impl ServerManager {
                 message: guard.message.clone(),
                 endpoint: guard.endpoint.clone(),
                 pid: guard.child.as_ref().map(Child::id),
-                recent_logs: guard.logs.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default(),
+                recent_logs: guard
+                    .logs
+                    .lock()
+                    .map(|q| q.iter().cloned().collect())
+                    .unwrap_or_default(),
             };
         }
         let has_child = guard.child.is_some();
@@ -501,7 +508,11 @@ impl ServerManager {
             message: guard.message.clone(),
             endpoint: guard.endpoint.clone(),
             pid: guard.child.as_ref().map(Child::id),
-            recent_logs: guard.logs.lock().map(|q| q.iter().cloned().collect()).unwrap_or_default(),
+            recent_logs: guard
+                .logs
+                .lock()
+                .map(|q| q.iter().cloned().collect())
+                .unwrap_or_default(),
         }
     }
 
@@ -681,7 +692,11 @@ mod tests {
             matches!(err_corrupt, ServerError::ModelCorrupt(ref m) if !m.is_empty()),
             "expected ModelCorrupt, got {err_corrupt:?}"
         );
-        assert!(err_corrupt.to_string().contains("Verify / Repair in Settings"));
+        assert!(
+            err_corrupt
+                .to_string()
+                .contains("Verify / Repair in Settings")
+        );
     }
 
     #[test]
@@ -815,9 +830,8 @@ mod tests {
 
         let mgr_t1 = Arc::clone(&mgr);
         let settings_t1 = settings.clone();
-        let t1 = std::thread::spawn(move || {
-            mgr_t1.start_with_paths(&settings_t1, exe, model, mmproj)
-        });
+        let t1 =
+            std::thread::spawn(move || mgr_t1.start_with_paths(&settings_t1, exe, model, mmproj));
 
         entered_rx
             .recv_timeout(Duration::from_secs(5))

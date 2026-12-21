@@ -49,8 +49,9 @@ static BARE_OTSL_OR_EMPTY_CELL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:\s*(?:<(?:fcel|ecel|lcel|ucel|xcel|nl)>|<td></td>|<th></th>)\s*)+$")
         .unwrap()
 });
-static BARE_TAG_ITEM_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)<(?:fcel|ecel|lcel|ucel|xcel|nl)>|<td></td>|<th></th>").unwrap());
+static BARE_TAG_ITEM_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:fcel|ecel|lcel|ucel|xcel|nl)>|<td></td>|<th></th>").unwrap()
+});
 static OTSL_SPLIT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(<fcel>|<ecel>|<lcel>|<ucel>|<xcel>|<nl>)").unwrap());
 static FIRST_CELL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<fcel>|<ecel>").unwrap());
@@ -592,10 +593,19 @@ mod tests {
 
     #[test]
     fn sanitize_filename_stem_handles_windows_reserved_and_forbidden() {
-        assert_eq!(sanitize_filename_stem("report:january*2026?"), "report_january_2026_");
-        assert_eq!(sanitize_filename_stem("path/to\\bad|name<test>"), "path_to_bad_name_test_");
+        assert_eq!(
+            sanitize_filename_stem("report:january*2026?"),
+            "report_january_2026_"
+        );
+        assert_eq!(
+            sanitize_filename_stem("path/to\\bad|name<test>"),
+            "path_to_bad_name_test_"
+        );
         assert_eq!(sanitize_filename_stem("trailing_dots...."), "trailing_dots");
-        assert_eq!(sanitize_filename_stem("trailing_spaces   "), "trailing_spaces");
+        assert_eq!(
+            sanitize_filename_stem("trailing_spaces   "),
+            "trailing_spaces"
+        );
         assert_eq!(sanitize_filename_stem("   "), "ocr_result");
         assert_eq!(sanitize_filename_stem("CON"), "_CON");
         assert_eq!(sanitize_filename_stem("con"), "_con");
@@ -608,7 +618,10 @@ mod tests {
         assert_eq!(sanitize_filename_stem("nul.tar.gz"), "_nul.tar.gz");
         assert_eq!(sanitize_filename_stem("aux .v1"), "_aux .v1");
         assert_eq!(sanitize_filename_stem("COM\u{00B9}"), "_COM\u{00B9}");
-        assert_eq!(sanitize_filename_stem("com\u{00B2}.txt"), "_com\u{00B2}.txt");
+        assert_eq!(
+            sanitize_filename_stem("com\u{00B2}.txt"),
+            "_com\u{00B2}.txt"
+        );
         assert_eq!(sanitize_filename_stem("LPT\u{00B3}"), "_LPT\u{00B3}");
         assert_eq!(sanitize_filename_stem("CON2"), "CON2");
         assert_eq!(sanitize_filename_stem("console"), "console");
@@ -637,7 +650,8 @@ mod tests {
 
     #[test]
     fn convert_otsl_preserves_preceding_table_and_unwraps_leading_wrapper_l222() {
-        let otsl = "<table><tr><td>Prev</td></tr></table>\n\n<table>TITLE<lcel><nl><fcel>Next<nl></table>";
+        let otsl =
+            "<table><tr><td>Prev</td></tr></table>\n\n<table>TITLE<lcel><nl><fcel>Next<nl></table>";
         let html_out = convert_otsl_to_html(otsl);
         for tag in ["<lcel>", "<nl>", "<fcel>", "<ecel>", "<ucel>", "<xcel>"] {
             assert!(!html_out.contains(tag));
@@ -663,7 +677,10 @@ mod tests {
     fn trim_repetition_loop_enforces_120_char_floor_and_24_tag_guardrail() {
         let (t1, d1) = trim_repetition_loop(&format!("<fcel>H<nl>{}", "<ecel>".repeat(10)), true);
         assert!(d1);
-        assert_eq!(t1, "<fcel>H<nl><ecel>\n\n[...output truncated at token limit...]");
+        assert_eq!(
+            t1,
+            "<fcel>H<nl><ecel>\n\n[...output truncated at token limit...]"
+        );
 
         for count in [8, 15, 20] {
             let wide = format!("<fcel>H<nl>{}", "<ecel>".repeat(count));
@@ -675,7 +692,10 @@ mod tests {
         let runaway = format!("<fcel>H<nl>{}", "<ecel>".repeat(24));
         let (out_run, flag_run) = trim_repetition_loop(&runaway, false);
         assert!(flag_run);
-        assert_eq!(out_run, "<fcel>H<nl><ecel>\n\n[...output truncated at token limit...]");
+        assert_eq!(
+            out_run,
+            "<fcel>H<nl><ecel>\n\n[...output truncated at token limit...]"
+        );
     }
 
     #[test]
@@ -706,11 +726,17 @@ mod tests {
         let html_col = convert_otsl_to_html(collision);
         assert!(html_col.contains(r#"<td colspan="2">Wide</td>"#));
         assert!(!html_col.contains("rowspan="));
-        assert!(html_col.contains("  <tr>\n    <td></td>\n    <td>Collision</td>\n    <td>R1C2</td>\n  </tr>"));
+        assert!(
+            html_col.contains(
+                "  <tr>\n    <td></td>\n    <td>Collision</td>\n    <td>R1C2</td>\n  </tr>"
+            )
+        );
 
         let orphan = "<lcel><fcel>Col1<xcel><fcel>Col3<nl>";
         let html_orphan = convert_otsl_to_html(orphan);
-        assert!(html_orphan.contains("  <tr>\n    <td></td>\n    <td>Col1</td>\n    <td></td>\n    <td>Col3</td>\n  </tr>"));
+        assert!(html_orphan.contains(
+            "  <tr>\n    <td></td>\n    <td>Col1</td>\n    <td></td>\n    <td>Col3</td>\n  </tr>"
+        ));
     }
 
     #[test]
@@ -726,8 +752,12 @@ mod tests {
         let otsl = "<fcel>Row1A<fcel>Row1B<ecel><nl><fcel>Row2A<fcel>Row2B<ecel><nl>";
         let html = convert_otsl_to_html(otsl);
         assert_eq!(html.matches("<td>").count(), 6);
-        assert!(html.contains("  <tr>\n    <td>Row1A</td>\n    <td>Row1B</td>\n    <td></td>\n  </tr>"));
-        assert!(html.contains("  <tr>\n    <td>Row2A</td>\n    <td>Row2B</td>\n    <td></td>\n  </tr>"));
+        assert!(
+            html.contains("  <tr>\n    <td>Row1A</td>\n    <td>Row1B</td>\n    <td></td>\n  </tr>")
+        );
+        assert!(
+            html.contains("  <tr>\n    <td>Row2A</td>\n    <td>Row2B</td>\n    <td></td>\n  </tr>")
+        );
     }
 
     #[test]
@@ -735,13 +765,19 @@ mod tests {
         let trim = "<fcel>A<fcel>B<ecel><ecel><nl><fcel>1<fcel>2<ecel><nl>";
         let html_trim = convert_otsl_to_html(trim);
         assert_eq!(html_trim.matches("<td>").count(), 6);
-        assert!(html_trim.contains("  <tr>\n    <td>A</td>\n    <td>B</td>\n    <td></td>\n  </tr>"));
-        assert!(html_trim.contains("  <tr>\n    <td>1</td>\n    <td>2</td>\n    <td></td>\n  </tr>"));
+        assert!(
+            html_trim.contains("  <tr>\n    <td>A</td>\n    <td>B</td>\n    <td></td>\n  </tr>")
+        );
+        assert!(
+            html_trim.contains("  <tr>\n    <td>1</td>\n    <td>2</td>\n    <td></td>\n  </tr>")
+        );
 
         let span_tail = "<fcel>SpanTitle<lcel><lcel><ecel><nl><fcel>1<fcel>2<nl>";
         let html_span = convert_otsl_to_html(span_tail);
         assert!(html_span.contains(r#"<td colspan="3">SpanTitle</td>"#));
-        assert!(html_span.contains("  <tr>\n    <td>1</td>\n    <td>2</td>\n    <td></td>\n  </tr>"));
+        assert!(
+            html_span.contains("  <tr>\n    <td>1</td>\n    <td>2</td>\n    <td></td>\n  </tr>")
+        );
     }
 
     #[test]
@@ -761,10 +797,14 @@ mod tests {
 
     #[test]
     fn convert_otsl_unwraps_html_body_table_prefix_and_stray_tags_without_cells() {
-        let wrapped = "<html><body><table>TITLE TEXT<lcel><lcel><nl><fcel>A<fcel>B<nl></table></body></html>";
+        let wrapped =
+            "<html><body><table>TITLE TEXT<lcel><lcel><nl><fcel>A<fcel>B<nl></table></body></html>";
         let html_out = convert_otsl_to_html(wrapped);
         assert!(html_out.starts_with("TITLE TEXT\n\n<table>"));
         assert!(!html_out.contains("</body>"));
-        assert_eq!(convert_otsl_to_html("TITLE ONLY<lcel><lcel><nl>"), "TITLE ONLY");
+        assert_eq!(
+            convert_otsl_to_html("TITLE ONLY<lcel><lcel><nl>"),
+            "TITLE ONLY"
+        );
     }
 }

@@ -69,10 +69,7 @@ fn validate_docx_fixture(name: &str, bytes: &[u8], expected_markers: &[&str]) {
                 let open = tag_stack
                     .pop()
                     .unwrap_or_else(|| panic!("{name}: unexpected closing tag </{tag}>"));
-                assert_eq!(
-                    open, tag,
-                    "{name}: mismatched XML tag <{open}> vs </{tag}>"
-                );
+                assert_eq!(open, tag, "{name}: mismatched XML tag <{open}> vs </{tag}>");
                 if tag == "w:body" {
                     in_body = false;
                 }
@@ -147,7 +144,9 @@ fn generate_word_verification_fixtures() {
                         <fcel>1<fcel>Siswa<fcel>12<fcel>15<fcel>27<fcel>Aktif<nl>\
                         <fcel>2<fcel>Guru<fcel>3<fcel>5<fcel>8<fcel>Hadir<nl>";
     let komponen_rows: String = (1..=15)
-        .map(|idx| format!("<fcel>{idx}<fcel>Komponen {idx}<fcel>✓<ecel><ecel><fcel>Baik<ecel><nl>"))
+        .map(|idx| {
+            format!("<fcel>{idx}<fcel>Komponen {idx}<fcel>✓<ecel><ecel><fcel>Baik<ecel><nl>")
+        })
         .collect();
     let komponen_otsl = format!(
         "No<fcel>Komponen Kegiatan<fcel>Hasil Monitoring<lcel><lcel><lcel><lcel><nl>\

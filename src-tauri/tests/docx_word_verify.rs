@@ -15,6 +15,7 @@ const REQUIRED_OOXML_PARTS: &[&str] = &[
     "word/_rels/document.xml.rels",
     "word/styles.xml",
     "word/numbering.xml",
+    "word/settings.xml",
     "word/document.xml",
 ];
 
@@ -40,6 +41,8 @@ fn validate_docx_fixture(name: &str, bytes: &[u8], expected_markers: &[&str]) {
     let mut in_body = false;
     let mut saw_sect_pr = false;
     let mut saw_para_before_sect_pr = false;
+    let mut in_w_t = false;
+    let mut plain_text = String::new();
 
     loop {
         match reader.read_event() {
@@ -51,8 +54,13 @@ fn validate_docx_fixture(name: &str, bytes: &[u8], expected_markers: &[&str]) {
                     saw_para_before_sect_pr = true;
                 } else if in_body && tag == "w:sectPr" {
                     saw_sect_pr = true;
+                } else if tag == "w:t" {
+                    in_w_t = true;
                 }
                 tag_stack.push(tag);
+            }
+            Ok(XmlEvent::Text(ref e)) if in_w_t => {
+                plain_text.push_str(e);
             }
             Ok(XmlEvent::Empty(ref e)) => {
                 let qname = e.name();
@@ -72,6 +80,8 @@ fn validate_docx_fixture(name: &str, bytes: &[u8], expected_markers: &[&str]) {
                 assert_eq!(open, tag, "{name}: mismatched XML tag <{open}> vs </{tag}>");
                 if tag == "w:body" {
                     in_body = false;
+                } else if tag == "w:t" {
+                    in_w_t = false;
                 }
             }
             Ok(XmlEvent::Eof) => break,
@@ -92,7 +102,7 @@ fn validate_docx_fixture(name: &str, bytes: &[u8], expected_markers: &[&str]) {
 
     for marker in expected_markers {
         assert!(
-            document_xml.contains(marker),
+            document_xml.contains(marker) || plain_text.contains(marker),
             "{name}: missing expected marker {marker:?}"
         );
     }
@@ -203,11 +213,35 @@ fn generate_word_verification_fixtures() {
         ],
     );
 
+    let omml_pages = vec![ExportPage {
+        page_num: 1,
+        markdown: "Inline OCR math: \\( l_{rate} = d_{\\text{model}}^{-0.5} \\) and currency $5.50-$10.00.\n\n\
+                   \\[\\sum_{i=1}^{n} \\frac{x_i}{n}\\]\n\n\
+                   <table><tr><th>Symbol</th><th>Price</th></tr>\
+                   <tr><td>\\(d_k\\)</td><td>$1,000-$2,000</td></tr></table>"
+            .to_string(),
+        status: JobStatus::Success,
+    }];
+    let bytes_4 = generate_docx_bytes(&omml_pages, None, None).expect("generate fixture 04");
+    validate_docx_fixture(
+        "04_omml_math_and_currency.docx",
+        &bytes_4,
+        &[
+            "xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"",
+            "<m:oMath>",
+            "<m:oMathPara>",
+            "<m:rPr><m:nor/></m:rPr><w:rPr>",
+            "$5.50-$10.00",
+            "$1,000-$2,000",
+        ],
+    );
+
     if let Ok(dir_str) = std::env::var("AKSARASIGHT_WORD_FIXTURES_DIR") {
         let dir = PathBuf::from(dir_str);
         fs::create_dir_all(&dir).expect("create fixtures dir");
         fs::write(dir.join("01_multipage_features.docx"), &bytes_1).expect("write fixture 01");
         fs::write(dir.join("02_otsl_merged_tables.docx"), &bytes_2).expect("write fixture 02");
         fs::write(dir.join("03_clamped_wide_hostile.docx"), &bytes_3).expect("write fixture 03");
+        fs::write(dir.join("04_omml_math_and_currency.docx"), &bytes_4).expect("write fixture 04");
     }
 }

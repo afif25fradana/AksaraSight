@@ -319,19 +319,25 @@ fn should_absorb_leading_cell(leading_text: &str, rows: &[Vec<OtslCell>]) -> boo
     rows[0].len() < max_tail
 }
 
-fn html_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+fn write_html_escaped_with_br(out: &mut String, text: &str) {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#x27;"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br />");
+            }
+            '\n' => out.push_str("<br />"),
             _ => out.push(ch),
         }
     }
-    out
 }
 
 fn convert_otsl_segment(seg: &str) -> String {
@@ -407,7 +413,7 @@ fn convert_otsl_segment(seg: &str) -> String {
 
     let mut consumed: HashSet<(usize, usize)> = HashSet::new();
     let mut placements: Vec<(usize, usize, OtslCell)> = Vec::new();
-    let mut grid_text = vec![vec![String::new(); num_cols]; num_rows];
+    let mut grid_non_empty = vec![false; num_rows * num_cols];
 
     for r in 0..num_rows {
         for c in 0..num_cols {
@@ -451,10 +457,11 @@ fn convert_otsl_segment(seg: &str) -> String {
 
                 cell.colspan = colspan;
                 cell.rowspan = rowspan;
+                let non_empty = !cell.text.is_empty();
                 for dr in 0..rowspan {
                     for dc in 0..colspan {
                         consumed.insert((r + dr, c + dc));
-                        grid_text[r + dr][c + dc] = cell.text.clone();
+                        grid_non_empty[(r + dr) * num_cols + (c + dc)] = non_empty;
                     }
                 }
                 placements.push((r, c, cell));
@@ -467,7 +474,7 @@ fn convert_otsl_segment(seg: &str) -> String {
 
     let mut effective_cols = num_cols;
     while effective_cols > min_orig_cols.max(1)
-        && (0..num_rows).all(|r| grid_text[r][effective_cols - 1].is_empty())
+        && (0..num_rows).all(|r| !grid_non_empty[r * num_cols + (effective_cols - 1)])
     {
         effective_cols -= 1;
     }
@@ -484,24 +491,20 @@ fn convert_otsl_segment(seg: &str) -> String {
         if !row_items.is_empty() {
             table_lines.push("  <tr>".to_string());
             for (c, cell) in row_items {
+                use std::fmt::Write as _;
                 let emitted_colspan = cell.colspan.min(effective_cols - c);
-                let mut attrs = Vec::new();
+                let mut cell_line = String::with_capacity(16 + cell.text.len());
+                cell_line.push_str("    <td");
                 if emitted_colspan > 1 {
-                    attrs.push(format!("colspan=\"{emitted_colspan}\""));
+                    let _ = write!(cell_line, " colspan=\"{emitted_colspan}\"");
                 }
                 if cell.rowspan > 1 {
-                    attrs.push(format!("rowspan=\"{}\"", cell.rowspan));
+                    let _ = write!(cell_line, " rowspan=\"{}\"", cell.rowspan);
                 }
-                let attr_str = if attrs.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {}", attrs.join(" "))
-                };
-                let escaped = html_escape(&cell.text)
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .replace('\n', "<br />");
-                table_lines.push(format!("    <td{attr_str}>{escaped}</td>"));
+                cell_line.push('>');
+                write_html_escaped_with_br(&mut cell_line, &cell.text);
+                cell_line.push_str("</td>");
+                table_lines.push(cell_line);
             }
             table_lines.push("  </tr>".to_string());
         } else {
@@ -805,6 +808,41 @@ mod tests {
         assert_eq!(
             convert_otsl_to_html("TITLE ONLY<lcel><lcel><nl>"),
             "TITLE ONLY"
+        );
+    }
+
+    #[test]
+    fn write_html_escaped_with_br_handles_entities_and_all_newline_variants() {
+        let cases = [
+            ("", ""),
+            (
+                "<a href=\"x\" title='y'>&</a>",
+                "&lt;a href=&quot;x&quot; title=&#x27;y&#x27;&gt;&amp;&lt;/a&gt;",
+            ),
+            (
+                "a\r\nb\rc\nd\r\r\ne\r\n\rf\n\rg\r",
+                "a<br />b<br />c<br />d<br /><br />e<br /><br />f<br /><br />g<br />",
+            ),
+            ("Rp 10.000 & pajak <5%", "Rp 10.000 &amp; pajak &lt;5%"),
+        ];
+        for (input, expected) in cases {
+            let mut out = String::new();
+            write_html_escaped_with_br(&mut out, input);
+            assert_eq!(out, expected, "input: {input:?}");
+        }
+    }
+
+    #[test]
+    fn convert_otsl_escapes_quotes_crlf_and_trims_rowspan_empty_tails() {
+        let otsl = "<fcel>\"A\" & 'B'\r\nLine2\rLine3<lcel><ecel><ecel><nl><ucel><ucel><ecel><nl>";
+        let html = convert_otsl_to_html(otsl);
+        assert!(html.contains(
+            r#"<td colspan="2" rowspan="2">&quot;A&quot; &amp; &#x27;B&#x27;<br />Line2<br />Line3</td>"#
+        ));
+        assert_eq!(
+            html.matches("<td></td>").count(),
+            2,
+            "trailing empty column beyond min_orig_cols=3 must be trimmed:\n{html}"
         );
     }
 }

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Write};
 
 use html5gum::{Token, Tokenizer};
@@ -10,6 +10,7 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::ocr::engine::JobStatus;
+use crate::ocr::omml::{OmmlWriteError, write_omml};
 
 pub const MAX_WORD_TABLE_COLUMNS: usize = 63;
 pub const MAX_HTML_TABLE_ROWS: usize = 1000;
@@ -85,6 +86,7 @@ fn generate_docx_bytes_with_limits(
             ("word/_rels/document.xml.rels", DOCUMENT_RELS_XML.as_bytes()),
             ("word/styles.xml", STYLES_XML.as_bytes()),
             ("word/numbering.xml", NUMBERING_XML.as_bytes()),
+            ("word/settings.xml", SETTINGS_XML.as_bytes()),
             ("word/document.xml", document_xml.as_slice()),
         ] {
             zip.start_file(name, opts)?;
@@ -153,6 +155,7 @@ struct RunStyle {
 #[derive(Debug, Clone)]
 enum InlinePiece {
     Text { text: String, style: RunStyle },
+    Math { latex: String, display: bool },
     LineBreak,
     PageBreak,
 }
@@ -229,9 +232,40 @@ fn write_para(
         w.write_event(XmlEvent::End(BytesEnd::new("w:pPr")))?;
     }
 
+    let mut display_math_count = 0usize;
+    let mut has_non_display_content = false;
     for piece in pieces {
         match piece {
-            InlinePiece::Text { text, style } => write_styled_text_runs(w, text, style)?,
+            InlinePiece::Math { display: true, .. } => display_math_count += 1,
+            InlinePiece::Text { text, .. } if text.trim().is_empty() => {}
+            _ => has_non_display_content = true,
+        }
+    }
+    let allow_display_para = display_math_count == 1 && !has_non_display_content;
+
+    for piece in pieces {
+        match piece {
+            InlinePiece::Text { text, style } => {
+                if allow_display_para && text.trim().is_empty() {
+                    continue;
+                }
+                write_styled_text_runs(w, text, style)?;
+            }
+            InlinePiece::Math { latex, display } => {
+                let emit_display = *display && allow_display_para;
+                match write_omml(w, latex, emit_display) {
+                    Ok(()) => {}
+                    Err(OmmlWriteError::Fallback) => {
+                        let raw = if *display {
+                            format!("$${latex}$$")
+                        } else {
+                            format!("${latex}$")
+                        };
+                        write_styled_text_runs(w, &raw, &RunStyle::default())?;
+                    }
+                    Err(OmmlWriteError::Io(err)) => return Err(err),
+                }
+            }
             InlinePiece::LineBreak => {
                 w.write_event(XmlEvent::Start(BytesStart::new("w:r")))?;
                 w.write_event(XmlEvent::Empty(BytesStart::new("w:br")))?;
@@ -571,7 +605,7 @@ struct HtmlTableExtractor {
     sequence: Vec<HtmlSeqItem>,
     current_table: Vec<Vec<HtmlCell>>,
     current_row: Vec<HtmlCell>,
-    cell_text: Vec<String>,
+    cell_text: String,
     current_truncated_rows: usize,
     in_table: bool,
     table_depth: usize,
@@ -592,7 +626,7 @@ impl HtmlTableExtractor {
             sequence: Vec::new(),
             current_table: Vec::new(),
             current_row: Vec::new(),
-            cell_text: Vec::new(),
+            cell_text: String::new(),
             current_truncated_rows: 0,
             in_table: false,
             table_depth: 0,
@@ -612,13 +646,7 @@ impl HtmlTableExtractor {
             match token {
                 Token::StartTag(tag) => {
                     let name = String::from_utf8_lossy(&tag.name).to_ascii_lowercase();
-                    let mut attrs = BTreeMap::new();
-                    for (k, v) in tag.attributes {
-                        let k_lower = String::from_utf8_lossy(&k).to_ascii_lowercase();
-                        let v_str = String::from_utf8_lossy(v.as_slice()).into_owned();
-                        attrs.insert(k_lower, v_str);
-                    }
-                    self.handle_starttag(&name, &attrs);
+                    self.handle_starttag(&name, &tag);
                 }
                 Token::EndTag(tag) => {
                     let name = String::from_utf8_lossy(&tag.name).to_ascii_lowercase();
@@ -634,7 +662,11 @@ impl HtmlTableExtractor {
         self.close();
     }
 
-    fn handle_starttag(&mut self, tag: &str, attrs: &BTreeMap<String, String>) {
+    fn handle_starttag<S: html5gum::SpanBound>(
+        &mut self,
+        tag: &str,
+        start_tag: &html5gum::StartTag<S>,
+    ) {
         if tag == "table" {
             if self.in_cell || self.table_depth > 1 {
                 self.table_depth += 1;
@@ -659,20 +691,17 @@ impl HtmlTableExtractor {
         if self.table_depth > 1 {
             if tag == "tr" {
                 if self.nested_table_rows > 0
-                    && self.cell_text.last().is_some_and(|s| !s.ends_with('\n'))
+                    && !self.cell_text.is_empty()
+                    && !self.cell_text.ends_with('\n')
                 {
-                    self.cell_text.push("\n".to_string());
+                    self.cell_text.push('\n');
                 }
                 self.nested_table_rows += 1;
                 return;
             }
             if matches!(tag, "td" | "th") {
-                if self
-                    .cell_text
-                    .last()
-                    .is_some_and(|s| !s.ends_with([' ', '\n']))
-                {
-                    self.cell_text.push(" ".to_string());
+                if !self.cell_text.is_empty() && !self.cell_text.ends_with([' ', '\n']) {
+                    self.cell_text.push(' ');
                 }
                 return;
             }
@@ -711,51 +740,65 @@ impl HtmlTableExtractor {
                 }
                 self.in_cell = true;
                 self.cell_is_header = tag == "th";
-                self.cell_colspan = attrs
-                    .get("colspan")
-                    .and_then(|v| v.trim().parse::<isize>().ok())
-                    .map(|v| v.clamp(1, MAX_ATTR_COLSPAN as isize) as usize)
-                    .unwrap_or(1);
-                self.cell_rowspan = attrs
-                    .get("rowspan")
-                    .and_then(|v| v.trim().parse::<isize>().ok())
-                    .map(|v| v.clamp(1, self.max_rows.max(1) as isize) as usize)
-                    .unwrap_or(1);
-
-                let align_attr = attrs
-                    .get("align")
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let style_compact: String = attrs
-                    .get("style")
-                    .map(|s| {
-                        s.to_ascii_lowercase()
+                let mut colspan = 1usize;
+                let mut rowspan = 1usize;
+                let mut align_attr: Option<String> = None;
+                let mut style_compact: Option<String> = None;
+                for (k, v) in &start_tag.attributes {
+                    if k.as_slice().eq_ignore_ascii_case(b"colspan") {
+                        if let Ok(parsed) = String::from_utf8_lossy(v.as_slice())
+                            .trim()
+                            .parse::<isize>()
+                        {
+                            colspan = parsed.clamp(1, MAX_ATTR_COLSPAN as isize) as usize;
+                        }
+                    } else if k.as_slice().eq_ignore_ascii_case(b"rowspan") {
+                        if let Ok(parsed) = String::from_utf8_lossy(v.as_slice())
+                            .trim()
+                            .parse::<isize>()
+                        {
+                            rowspan = parsed.clamp(1, self.max_rows.max(1) as isize) as usize;
+                        }
+                    } else if k.as_slice().eq_ignore_ascii_case(b"align") {
+                        align_attr = Some(
+                            String::from_utf8_lossy(v.as_slice())
+                                .trim()
+                                .to_ascii_lowercase(),
+                        );
+                    } else if k.as_slice().eq_ignore_ascii_case(b"style") {
+                        let compact: String = String::from_utf8_lossy(v.as_slice())
+                            .to_ascii_lowercase()
                             .chars()
                             .filter(|c| !c.is_ascii_whitespace())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.cell_align = if align_attr == "center"
-                    || style_compact.contains("text-align:center")
-                {
-                    CellAlign::Center
-                } else if align_attr == "right" || style_compact.contains("text-align:right") {
-                    CellAlign::Right
-                } else if align_attr == "justify" || style_compact.contains("text-align:justify") {
-                    CellAlign::Justify
-                } else {
-                    CellAlign::Left
-                };
+                            .collect();
+                        style_compact = Some(compact);
+                    }
+                }
+                self.cell_colspan = colspan;
+                self.cell_rowspan = rowspan;
+
+                let align_str = align_attr.as_deref().unwrap_or("");
+                let style_str = style_compact.as_deref().unwrap_or("");
+                self.cell_align =
+                    if align_str == "center" || style_str.contains("text-align:center") {
+                        CellAlign::Center
+                    } else if align_str == "right" || style_str.contains("text-align:right") {
+                        CellAlign::Right
+                    } else if align_str == "justify" || style_str.contains("text-align:justify") {
+                        CellAlign::Justify
+                    } else {
+                        CellAlign::Left
+                    };
                 self.cell_text.clear();
             }
             "p" => {
                 if self.in_cell && !self.cell_text.is_empty() {
-                    self.cell_text.push("\n".to_string());
+                    self.cell_text.push('\n');
                 }
             }
             "br" => {
                 if self.in_cell {
-                    self.cell_text.push("\n".to_string());
+                    self.cell_text.push('\n');
                 } else if !self.in_table {
                     self.append_non_table_text("\n");
                 }
@@ -803,7 +846,7 @@ impl HtmlTableExtractor {
 
     fn handle_data(&mut self, data: &str) {
         if self.in_cell {
-            self.cell_text.push(data.to_string());
+            self.cell_text.push_str(data);
         } else if !self.in_table {
             self.append_non_table_text(data);
         }
@@ -821,7 +864,13 @@ impl HtmlTableExtractor {
         if !self.in_cell {
             return;
         }
-        let text = self.cell_text.concat().trim().to_string();
+        let raw = std::mem::take(&mut self.cell_text);
+        let trimmed = raw.trim();
+        let text = if trimmed.len() == raw.len() {
+            raw
+        } else {
+            trimmed.to_string()
+        };
         self.current_row.push(HtmlCell {
             is_header: self.cell_is_header,
             colspan: self.cell_colspan,
@@ -829,7 +878,6 @@ impl HtmlTableExtractor {
             align: self.cell_align,
             text,
         });
-        self.cell_text.clear();
         self.in_cell = false;
         self.nested_table_rows = 0;
     }
@@ -914,10 +962,10 @@ impl HtmlTableExtractor {
     }
 }
 
-#[derive(Debug, Clone)]
-enum GridSlot {
+#[derive(Debug, Clone, Copy)]
+enum GridSlot<'a> {
     Anchor {
-        cell: HtmlCell,
+        cell: &'a HtmlCell,
         colspan: usize,
         rowspan: usize,
     },
@@ -994,7 +1042,7 @@ fn render_parsed_html_table(
     let mut grid = vec![vec![GridSlot::Empty; max_cols]; total_rows];
     for &(r, col, cell, rowspan, colspan) in &placements {
         grid[r][col] = GridSlot::Anchor {
-            cell: cell.clone(),
+            cell,
             colspan,
             rowspan,
         };
@@ -1045,14 +1093,12 @@ fn render_parsed_html_table(
                     let pieces = if cell.text.is_empty() {
                         Vec::new()
                     } else {
-                        vec![InlinePiece::Text {
-                            text: cell.text.clone(),
-                            style: RunStyle {
-                                bold: cell.is_header,
-                                font_size: Some(19),
-                                ..Default::default()
-                            },
-                        }]
+                        let style = RunStyle {
+                            bold: cell.is_header,
+                            font_size: Some(19),
+                            ..Default::default()
+                        };
+                        tokenize_math_spans(&cell.text, &style, false)
                     };
                     let vm = if *rowspan > 1 {
                         Some(VMergeKind::Restart)
@@ -1253,7 +1299,11 @@ impl MdDocxRenderer {
         if md.trim().is_empty() {
             return Ok(());
         }
-        let parser = Parser::new_ext(md, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH);
+        let preprocessed = preprocess_latex_delimiters(md);
+        let parser = Parser::new_ext(
+            preprocessed.as_ref(),
+            Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_MATH,
+        );
         let events: Vec<MdEvent<'_>> = parser.collect();
         let mut idx = 0usize;
 
@@ -1321,11 +1371,8 @@ impl MdDocxRenderer {
                                 spacing: Some((0, 120)),
                                 ..Default::default()
                             };
-                            let piece = InlinePiece::Text {
-                                text: stripped.to_string(),
-                                style: RunStyle::default(),
-                            };
-                            write_para(w, &spec, &[piece])?;
+                            let pieces = tokenize_math_spans(stripped, &RunStyle::default(), true);
+                            write_para(w, &spec, &pieces)?;
                         }
                     }
                 }
@@ -1344,14 +1391,14 @@ impl MdDocxRenderer {
                 Tag::Heading { level, .. } => {
                     self.close_tight_list_para_before_block(w)?;
                     self.flush_active_para(w)?;
-                    let style = match level {
-                        HeadingLevel::H1 => "Heading1",
-                        HeadingLevel::H2 => "Heading2",
-                        _ => "Heading3",
+                    let (style, spacing) = match level {
+                        HeadingLevel::H1 => ("Heading1", (320, 120)),
+                        HeadingLevel::H2 => ("Heading2", (240, 100)),
+                        _ => ("Heading3", (200, 80)),
                     };
                     self.active_para_spec = Some(ParaSpec {
                         style: Some(style),
-                        spacing: Some((240, 120)),
+                        spacing: Some(spacing),
                         ..Default::default()
                     });
                 }
@@ -1592,6 +1639,26 @@ impl MdDocxRenderer {
                 };
                 write_para(w, &spec, &[piece])?;
             }
+            MdEvent::InlineMath(latex) => {
+                if self.in_image {
+                    self.image_alt.push_str(latex);
+                } else {
+                    self.push_inline_piece(InlinePiece::Math {
+                        latex: latex.to_string(),
+                        display: false,
+                    });
+                }
+            }
+            MdEvent::DisplayMath(latex) => {
+                if self.in_image {
+                    self.image_alt.push_str(latex);
+                } else {
+                    self.push_inline_piece(InlinePiece::Math {
+                        latex: latex.to_string(),
+                        display: !self.in_table_cell,
+                    });
+                }
+            }
             MdEvent::InlineHtml(html) => {
                 let lower = html.trim().to_ascii_lowercase();
                 if lower == "<br>" || lower == "<br/>" || lower == "<br />" {
@@ -1602,6 +1669,509 @@ impl MdDocxRenderer {
         }
         Ok(())
     }
+}
+
+fn starts_with_ascii_tag(bytes: &[u8], pos: usize, tag: &[u8]) -> bool {
+    let end = pos + tag.len();
+    if end > bytes.len() || !bytes[pos..end].eq_ignore_ascii_case(tag) {
+        return false;
+    }
+    bytes
+        .get(end)
+        .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+}
+
+fn scan_currency_number(bytes: &[u8], start: usize) -> Option<usize> {
+    if !bytes.get(start).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    let mut j = start + 1;
+    while j < bytes.len() {
+        if bytes[j].is_ascii_digit() {
+            j += 1;
+        } else if matches!(bytes[j], b'.' | b',')
+            && bytes.get(j + 1).is_some_and(u8::is_ascii_digit)
+        {
+            j += 2;
+        } else {
+            break;
+        }
+    }
+    Some(j)
+}
+
+fn match_currency_range(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'$') {
+        return None;
+    }
+    let mut pos = scan_currency_number(bytes, 1)?;
+    let mut segments = 1usize;
+    while let Some(c @ ('-' | '/' | ',' | '\u{2013}' | '\u{2014}')) = s[pos..].chars().next() {
+        let after_sep = pos + c.len_utf8();
+        if bytes.get(after_sep) != Some(&b'$') {
+            break;
+        }
+        let Some(next_end) = scan_currency_number(bytes, after_sep + 1) else {
+            break;
+        };
+        pos = next_end;
+        segments += 1;
+    }
+    (segments >= 2).then_some(pos)
+}
+
+fn find_closing_backslash_delim(bytes: &[u8], start: usize, close_byte: u8) -> Option<usize> {
+    let mut j = start;
+    while j + 1 < bytes.len() {
+        if bytes[j] == b'\\' {
+            if bytes[j + 1] == b'\\' {
+                j += 2;
+                continue;
+            }
+            if bytes[j + 1] == close_byte {
+                return Some(j);
+            }
+            j += 2;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn skip_fenced_code_block(bytes: &[u8], line_start: usize) -> Option<usize> {
+    let mut i = line_start;
+    let mut spaces = 0usize;
+    while i < bytes.len() && bytes[i] == b' ' && spaces < 3 {
+        i += 1;
+        spaces += 1;
+    }
+    let fence_byte = *bytes.get(i)?;
+    if fence_byte != b'`' && fence_byte != b'~' {
+        return None;
+    }
+    let fence_start = i;
+    while i < bytes.len() && bytes[i] == fence_byte {
+        i += 1;
+    }
+    let fence_len = i - fence_start;
+    if fence_len < 3 {
+        return None;
+    }
+    while i < bytes.len() && bytes[i] != b'\n' {
+        if fence_byte == b'`' && bytes[i] == b'`' {
+            return None;
+        }
+        i += 1;
+    }
+    if i < bytes.len() {
+        i += 1;
+    }
+
+    while i < bytes.len() {
+        let mut ls = i;
+        let mut lead = 0usize;
+        while ls < bytes.len() && bytes[ls] == b' ' && lead < 3 {
+            ls += 1;
+            lead += 1;
+        }
+        let mut fc = ls;
+        while fc < bytes.len() && bytes[fc] == fence_byte {
+            fc += 1;
+        }
+        let is_closing = if fc - ls >= fence_len {
+            let mut tail = fc;
+            while tail < bytes.len() && matches!(bytes[tail], b' ' | b'\t' | b'\r') {
+                tail += 1;
+            }
+            tail == bytes.len() || bytes[tail] == b'\n'
+        } else {
+            false
+        };
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        if i < bytes.len() {
+            i += 1;
+        }
+        if is_closing {
+            return Some(i);
+        }
+    }
+    Some(bytes.len())
+}
+
+fn skip_inline_code_span(bytes: &[u8], start: usize) -> usize {
+    let mut tick_len = 0usize;
+    while start + tick_len < bytes.len() && bytes[start + tick_len] == b'`' {
+        tick_len += 1;
+    }
+    let mut j = start + tick_len;
+    while j < bytes.len() {
+        if bytes[j] == b'`' {
+            let run_start = j;
+            while j < bytes.len() && bytes[j] == b'`' {
+                j += 1;
+            }
+            if j - run_start == tick_len {
+                return j;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    start + tick_len
+}
+
+fn skip_html_table_block(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 1usize;
+    let mut j = start + 6;
+    while j < bytes.len() && depth > 0 {
+        if bytes[j] == b'<' {
+            if starts_with_ascii_tag(bytes, j, b"<table") {
+                depth += 1;
+                j += 6;
+                continue;
+            }
+            if starts_with_ascii_tag(bytes, j, b"</table") {
+                depth -= 1;
+                j += 7;
+                if depth == 0 {
+                    while j < bytes.len() && bytes[j] != b'>' {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        j += 1;
+                    }
+                    return j;
+                }
+                continue;
+            }
+        }
+        j += 1;
+    }
+    j
+}
+
+// Rewrites OCR `\(...\)` / `\[...\]` into trimmed `$...$` / `$$...$$` before `pulldown-cmark`
+// strips backslashes, and escapes currency ranges (`$5.50-$10.00`, `$5–$10`) that `pulldown-cmark`
+// 0.13.6 otherwise misparses as inline math.
+fn preprocess_latex_delimiters(md: &str) -> Cow<'_, str> {
+    if !md.contains("\\(") && !md.contains("\\[") && !md.contains('$') {
+        return Cow::Borrowed(md);
+    }
+
+    let bytes = md.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+    let mut i = 0usize;
+    let mut at_line_start = true;
+    let mut no_close_paren = false;
+    let mut no_close_bracket = false;
+
+    while i < bytes.len() {
+        if at_line_start && let Some(next_i) = skip_fenced_code_block(bytes, i) {
+            i = next_i;
+            at_line_start = true;
+            continue;
+        }
+
+        match bytes[i] {
+            b'\n' => {
+                at_line_start = true;
+                i += 1;
+            }
+            b'<' if starts_with_ascii_tag(bytes, i, b"<table") => {
+                i = skip_html_table_block(bytes, i);
+                at_line_start = i > 0 && bytes[i - 1] == b'\n';
+            }
+            b'`' => {
+                i = skip_inline_code_span(bytes, i);
+                at_line_start = false;
+            }
+            b'\\' => {
+                at_line_start = false;
+                if i + 1 >= bytes.len() {
+                    i += 1;
+                    continue;
+                }
+                match bytes[i + 1] {
+                    b'\\' | b'$' => {
+                        i += 2;
+                    }
+                    b'(' if !no_close_paren => {
+                        if let Some(close_idx) = find_closing_backslash_delim(bytes, i + 2, b')') {
+                            let inner = md[i + 2..close_idx].trim();
+                            if !inner.is_empty() {
+                                let buf =
+                                    out.get_or_insert_with(|| String::with_capacity(md.len()));
+                                buf.push_str(&md[last_copied..i]);
+                                buf.push('$');
+                                buf.push_str(inner);
+                                buf.push('$');
+                                last_copied = close_idx + 2;
+                            }
+                            i = close_idx + 2;
+                        } else {
+                            no_close_paren = true;
+                            i += 2;
+                        }
+                    }
+                    b'[' if !no_close_bracket => {
+                        if let Some(close_idx) = find_closing_backslash_delim(bytes, i + 2, b']') {
+                            let inner = md[i + 2..close_idx].trim();
+                            if !inner.is_empty() {
+                                let buf =
+                                    out.get_or_insert_with(|| String::with_capacity(md.len()));
+                                buf.push_str(&md[last_copied..i]);
+                                buf.push_str("$$");
+                                buf.push_str(inner);
+                                buf.push_str("$$");
+                                last_copied = close_idx + 2;
+                            }
+                            i = close_idx + 2;
+                        } else {
+                            no_close_bracket = true;
+                            i += 2;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            b'$' => {
+                at_line_start = false;
+                if bytes.get(i + 1) == Some(&b'$') {
+                    while i < bytes.len() && bytes[i] == b'$' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if (i == 0 || bytes[i - 1] != b'$')
+                    && let Some(range_len) = match_currency_range(&md[i..])
+                {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(md.len() + 8));
+                    buf.push_str(&md[last_copied..i]);
+                    for ch in md[i..i + range_len].chars() {
+                        if ch == '$' {
+                            buf.push('\\');
+                        }
+                        buf.push(ch);
+                    }
+                    last_copied = i + range_len;
+                    i += range_len;
+                    continue;
+                }
+                i += 1;
+            }
+            _ => {
+                at_line_start = false;
+                i += 1;
+            }
+        }
+    }
+
+    match out {
+        None => Cow::Borrowed(md),
+        Some(mut buf) => {
+            buf.push_str(&md[last_copied..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
+fn find_closing_double_dollar(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j + 1 < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'$' && bytes[j + 1] == b'$' {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_closing_single_dollar(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'$' {
+            let is_double = bytes.get(j + 1) == Some(&b'$');
+            if is_double {
+                j += 2;
+                continue;
+            }
+            let prev_ws = j > 0 && bytes[j - 1].is_ascii_whitespace();
+            let next_digit = bytes.get(j + 1).is_some_and(u8::is_ascii_digit);
+            if !prev_ws && !next_digit {
+                return Some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn tokenize_math_spans(
+    input: &str,
+    text_style: &RunStyle,
+    allow_display: bool,
+) -> Vec<InlinePiece> {
+    if !input.contains("\\(") && !input.contains("\\[") && !input.contains('$') {
+        return vec![InlinePiece::Text {
+            text: input.to_string(),
+            style: text_style.clone(),
+        }];
+    }
+
+    let bytes = input.as_bytes();
+    let mut pieces = Vec::new();
+    let mut text_start = 0usize;
+    let mut i = 0usize;
+    let mut no_close_paren = false;
+    let mut no_close_bracket = false;
+    let mut no_close_double_dollar = false;
+    let mut no_close_single_dollar = false;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                if i + 1 >= bytes.len() {
+                    i += 1;
+                    continue;
+                }
+                match bytes[i + 1] {
+                    b'\\' | b'$' => {
+                        i += 2;
+                    }
+                    b'(' if !no_close_paren => {
+                        if let Some(close_idx) = find_closing_backslash_delim(bytes, i + 2, b')') {
+                            let inner = input[i + 2..close_idx].trim();
+                            if !inner.is_empty() {
+                                if text_start < i {
+                                    pieces.push(InlinePiece::Text {
+                                        text: input[text_start..i].to_string(),
+                                        style: text_style.clone(),
+                                    });
+                                }
+                                pieces.push(InlinePiece::Math {
+                                    latex: inner.to_string(),
+                                    display: false,
+                                });
+                                text_start = close_idx + 2;
+                            }
+                            i = close_idx + 2;
+                        } else {
+                            no_close_paren = true;
+                            i += 2;
+                        }
+                    }
+                    b'[' if !no_close_bracket => {
+                        if let Some(close_idx) = find_closing_backslash_delim(bytes, i + 2, b']') {
+                            let inner = input[i + 2..close_idx].trim();
+                            if !inner.is_empty() {
+                                if text_start < i {
+                                    pieces.push(InlinePiece::Text {
+                                        text: input[text_start..i].to_string(),
+                                        style: text_style.clone(),
+                                    });
+                                }
+                                pieces.push(InlinePiece::Math {
+                                    latex: inner.to_string(),
+                                    display: allow_display,
+                                });
+                                text_start = close_idx + 2;
+                            }
+                            i = close_idx + 2;
+                        } else {
+                            no_close_bracket = true;
+                            i += 2;
+                        }
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            b'$' => {
+                if bytes.get(i + 1) == Some(&b'$') {
+                    if !no_close_double_dollar {
+                        if let Some(close_idx) = find_closing_double_dollar(bytes, i + 2) {
+                            let inner = input[i + 2..close_idx].trim();
+                            if !inner.is_empty() {
+                                if text_start < i {
+                                    pieces.push(InlinePiece::Text {
+                                        text: input[text_start..i].to_string(),
+                                        style: text_style.clone(),
+                                    });
+                                }
+                                pieces.push(InlinePiece::Math {
+                                    latex: inner.to_string(),
+                                    display: allow_display,
+                                });
+                                text_start = close_idx + 2;
+                            }
+                            i = close_idx + 2;
+                            continue;
+                        }
+                        no_close_double_dollar = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+
+                if let Some(range_len) = match_currency_range(&input[i..]) {
+                    i += range_len;
+                    continue;
+                }
+
+                if !no_close_single_dollar
+                    && bytes.get(i + 1).is_some_and(|b| !b.is_ascii_whitespace())
+                {
+                    if let Some(close_idx) = find_closing_single_dollar(bytes, i + 1) {
+                        let inner = input[i + 1..close_idx].trim();
+                        if !inner.is_empty() {
+                            if text_start < i {
+                                pieces.push(InlinePiece::Text {
+                                    text: input[text_start..i].to_string(),
+                                    style: text_style.clone(),
+                                });
+                            }
+                            pieces.push(InlinePiece::Math {
+                                latex: inner.to_string(),
+                                display: false,
+                            });
+                            text_start = close_idx + 1;
+                        }
+                        i = close_idx + 1;
+                        continue;
+                    }
+                    no_close_single_dollar = true;
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if text_start < input.len() {
+        pieces.push(InlinePiece::Text {
+            text: input[text_start..].to_string(),
+            style: text_style.clone(),
+        });
+    }
+    pieces
 }
 
 fn update_open_table_balance(mut open_tables: usize, html_lower: &str) -> usize {
@@ -1674,6 +2244,10 @@ fn build_document_xml(
     doc_el.push_attribute((
         "xmlns:r",
         "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    ));
+    doc_el.push_attribute((
+        "xmlns:m",
+        "http://schemas.openxmlformats.org/officeDocument/2006/math",
     ));
     w.write_event(XmlEvent::Start(doc_el))?;
     w.write_event(XmlEvent::Start(BytesStart::new("w:body")))?;
@@ -1776,6 +2350,7 @@ const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalo
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
   <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
   <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
 </Types>"#;
 
 const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -1787,7 +2362,25 @@ const DOCUMENT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalo
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
 </Relationships>"#;
+
+const SETTINGS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <m:mathPr>
+    <m:mathFont m:val="Cambria Math"/>
+    <m:brkBin m:val="before"/>
+    <m:brkBinSub m:val="--"/>
+    <m:smallFrac m:val="0"/>
+    <m:dispDef/>
+    <m:lMargin m:val="0"/>
+    <m:rMargin m:val="0"/>
+    <m:defJc m:val="centerGroup"/>
+    <m:wrapIndent m:val="1440"/>
+    <m:intLim m:val="subSup"/>
+    <m:naryLim m:val="undOvr"/>
+  </m:mathPr>
+</w:settings>"#;
 
 const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
@@ -1817,8 +2410,8 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
     <w:rPr>
       <w:b/>
       <w:bCs/>
-      <w:sz w:val="32"/>
-      <w:szCs w:val="32"/>
+      <w:sz w:val="36"/>
+      <w:szCs w:val="36"/>
     </w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading2">
@@ -1833,8 +2426,8 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
     <w:rPr>
       <w:b/>
       <w:bCs/>
-      <w:sz w:val="26"/>
-      <w:szCs w:val="26"/>
+      <w:sz w:val="28"/>
+      <w:szCs w:val="28"/>
     </w:rPr>
   </w:style>
   <w:style w:type="paragraph" w:styleId="Heading3">
@@ -2515,17 +3108,20 @@ mod tests {
                         Block equation: $$\\sum_{i=1}^n x_i = X$$\n";
         let bytes = generate_docx_bytes(&[page(1, latex_md)], None, None).unwrap();
         let doc = parse_docx_bytes(&bytes);
-        assert!(doc.paragraphs[0].text().contains("$E = mc^2$"));
+        assert!(doc.paragraphs[0].text().contains("Inline formula: "));
+        assert!(doc.paragraphs[1].text().contains("Block equation: "));
         assert!(
-            doc.paragraphs[0]
-                .text()
-                .contains("$x_{1,2} = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$")
+            doc.raw_document_xml.matches("<m:oMath>").count() >= 3,
+            "expected 3 inline <m:oMath> elements in {}",
+            doc.raw_document_xml
         );
         assert!(
-            doc.paragraphs[1]
-                .text()
-                .contains("$$\\sum_{i=1}^n x_i = X$$")
+            !doc.raw_document_xml.contains("<m:oMathPara>"),
+            "mixed text + display math must stay inline <m:oMath>, not <m:oMathPara>"
         );
+        assert!(doc.raw_document_xml.contains("<m:f>"));
+        assert!(doc.raw_document_xml.contains("<m:rad>"));
+        assert!(doc.raw_document_xml.contains("<m:nary>"));
     }
 
     // 9. test_export_to_docx_bytes
@@ -3636,5 +4232,240 @@ mod tests {
                 .expect("expected sectPr in body");
             assert!(p_pos < sect_pos);
         }
+    }
+
+    #[test]
+    fn ocr_backslash_delimiters_emit_omml_without_backslash_stripping() {
+        let md = "Rate: \\( l_{rate} = d_{\\text{model}}^{-0.5} \\)\n\n\\[\\frac{a}{b}\\]";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert!(doc.raw_document_xml.contains("<m:oMath>"));
+        assert!(doc.raw_document_xml.contains("<m:oMathPara>"));
+        assert!(doc.raw_document_xml.contains("<m:f>"));
+        assert!(doc.raw_document_xml.contains("<m:sSubSup>"));
+        assert!(doc.raw_document_xml.contains("model"));
+        assert!(doc.raw_document_xml.contains("<m:rPr><m:nor/></m:rPr>"));
+    }
+
+    #[test]
+    fn underscore_math_emits_omml_not_italic_emphasis() {
+        let md = "Formula $a_i + b_j$ done.";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert!(doc.raw_document_xml.contains("<m:oMath>"));
+        assert!(doc.raw_document_xml.contains("<m:sSub>"));
+        assert!(
+            !doc.raw_document_xml.contains("<w:i/>"),
+            "underscores inside $...$ must not turn into italic emphasis"
+        );
+    }
+
+    #[test]
+    fn code_spans_and_fenced_code_preserve_literal_delimiters() {
+        let md = "Inline `\\(not math\\)` and `$x+1$`.\n\n```tex\n\\[\\frac{a}{b}\\]\n$y = 2$\n```";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert!(
+            !doc.raw_document_xml.contains("<m:oMath"),
+            "code spans and fenced code blocks must not emit OMML"
+        );
+        assert!(doc.paragraphs[0].text().contains("\\(not math\\)"));
+        assert!(doc.paragraphs[0].text().contains("$x+1$"));
+        assert!(doc.paragraphs[1].text().contains("\\[\\frac{a}{b}\\]"));
+        assert!(doc.paragraphs[1].text().contains("$y = 2$"));
+    }
+
+    #[test]
+    fn currency_ranges_remain_plain_text_not_math() {
+        let md = "Prices: $10 and $20, $5-$10, $5/$10, $5,$10, $5.50-$10.00, $1,000-$2,000, $5\u{2013}$10, $5\u{2014}$10.";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert!(
+            !doc.raw_document_xml.contains("<m:oMath"),
+            "currency ranges must not parse as math: {}",
+            doc.raw_document_xml
+        );
+        let text = doc.paragraphs[0].text();
+        for expected in [
+            "$10 and $20",
+            "$5-$10",
+            "$5/$10",
+            "$5,$10",
+            "$5.50-$10.00",
+            "$1,000-$2,000",
+            "$5\u{2013}$10",
+            "$5\u{2014}$10",
+        ] {
+            assert!(
+                text.contains(expected),
+                "missing literal currency {expected:?} in {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_table_cells_render_inline_omml_and_preserve_currency() {
+        let html = "<table><tr><th>Metric</th><th>Value</th></tr>\
+                    <tr><td>\\(d_k\\)</td><td>$5.50-$10.00</td></tr>\
+                    <tr><td>\\[\\frac{1}{n}\\]</td><td>$x^2$</td></tr></table>";
+        let bytes = generate_docx_bytes(&[page(1, html)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert_eq!(doc.tables.len(), 1);
+        assert!(
+            doc.raw_document_xml.contains("<w:tc>") && doc.raw_document_xml.contains("<m:oMath>"),
+            "HTML table cells must emit inline <m:oMath>"
+        );
+        assert!(
+            !doc.raw_document_xml.contains("<m:oMathPara>"),
+            "table cell math must always be inline <m:oMath>"
+        );
+        assert!(doc.raw_document_xml.contains("<m:sSub>"));
+        assert!(doc.raw_document_xml.contains("<m:f>"));
+        assert!(doc.raw_document_xml.contains("<m:sSup>"));
+        assert_eq!(doc.tables[0].grid_texts()[1][1], "$5.50-$10.00");
+    }
+
+    #[test]
+    fn unsupported_latex_macro_falls_back_to_raw_text_losslessly() {
+        let md = "Inline $\\unknownmacro{x}$ end.\n\n$$\\unknownmacro{y}$$";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert!(
+            !doc.raw_document_xml.contains("<m:oMath"),
+            "unsupported macros must fall back without emitting <m:oMath>"
+        );
+        assert!(doc.paragraphs[0].text().contains("$\\unknownmacro{x}$"));
+        assert!(doc.paragraphs[1].text().contains("$$\\unknownmacro{y}$$"));
+    }
+
+    #[test]
+    fn docx_package_includes_math_namespace_and_settings_part() {
+        let bytes = generate_docx_bytes(&[page(1, "$x + 1$")], None, None).unwrap();
+        let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let document_xml = read_zip_entry(&mut archive, "word/document.xml");
+        let content_types = read_zip_entry(&mut archive, "[Content_Types].xml");
+        let document_rels = read_zip_entry(&mut archive, "word/_rels/document.xml.rels");
+        let settings_xml = read_zip_entry(&mut archive, "word/settings.xml");
+
+        assert!(
+            document_xml
+                .contains("xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"")
+        );
+        assert!(content_types.contains(
+            "PartName=\"/word/settings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml\""
+        ));
+        assert!(document_rels.contains(
+            "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings\" Target=\"settings.xml\""
+        ));
+        assert!(settings_xml.contains("<m:mathPr>"));
+        assert!(settings_xml.contains("<m:mathFont m:val=\"Cambria Math\"/>"));
+        assert!(settings_xml.contains("<m:naryLim m:val=\"undOvr\"/>"));
+    }
+
+    #[test]
+    fn test_heading_styles_sizes_and_graduated_spacing() {
+        let md = "# Main Title\n\n## Sub Section\n\n### Detail Level\n\n#### Deeper Level";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+
+        let style_block = |style_id: &str| -> &str {
+            let marker = format!("w:styleId=\"{style_id}\"");
+            let start = doc
+                .styles_xml
+                .find(&marker)
+                .unwrap_or_else(|| panic!("missing style block {style_id}"));
+            let rest = &doc.styles_xml[start..];
+            let end = rest
+                .find("</w:style>")
+                .unwrap_or_else(|| panic!("unterminated style block {style_id}"));
+            &rest[..end]
+        };
+
+        for (style_id, expected_sz) in [("Heading1", "36"), ("Heading2", "28"), ("Heading3", "24")]
+        {
+            let block = style_block(style_id);
+            let sz_tag = format!("<w:sz w:val=\"{expected_sz}\"/>");
+            let sz_cs_tag = format!("<w:szCs w:val=\"{expected_sz}\"/>");
+            assert!(
+                block.contains(&sz_tag) && block.contains(&sz_cs_tag),
+                "{style_id} must set w:sz and w:szCs to {expected_sz}, got:\n{block}"
+            );
+        }
+
+        for expected_p_pr in [
+            "<w:pStyle w:val=\"Heading1\"/><w:spacing w:before=\"320\" w:after=\"120\"/>",
+            "<w:pStyle w:val=\"Heading2\"/><w:spacing w:before=\"240\" w:after=\"100\"/>",
+            "<w:pStyle w:val=\"Heading3\"/><w:spacing w:before=\"200\" w:after=\"80\"/>",
+        ] {
+            assert!(
+                doc.raw_document_xml.contains(expected_p_pr),
+                "word/document.xml missing {expected_p_pr}\nXML: {}",
+                doc.raw_document_xml
+            );
+        }
+        assert_eq!(
+            doc.raw_document_xml
+                .matches(
+                    "<w:pStyle w:val=\"Heading3\"/><w:spacing w:before=\"200\" w:after=\"80\"/>"
+                )
+                .count(),
+            2,
+            "H3 and H4 must both emit Heading3 with (200, 80) spacing"
+        );
+    }
+
+    #[test]
+    fn html_table_extractor_preserves_nested_cells_attrs_and_spanned_math() {
+        let html = concat!(
+            "<table class=\"outer\" border=\"1\">",
+            "<tr data-row=\"0\">",
+            "<th COLSPAN=\"2\" ALIGN=\"RIGHT\">  Header $x^2$  </th>",
+            "<th style=\"color: red; TEXT-ALIGN: center\">  Side  </th>",
+            "</tr>",
+            "<tr>",
+            "<td rowspan=\"2\" style=\"text-align: justify\">Line 1<br class=\"ignored\">Line 2<p>Para 3</p></td>",
+            "<td><table><tr><td>N1</td><td>N2</td></tr><tr><td>N3</td></tr></table></td>",
+            "<td>Plain</td>",
+            "</tr>",
+            "<tr>",
+            "<td colspan=\"2\">Bottom $a + b$</td>",
+            "</tr>",
+            "</table>"
+        );
+
+        let mut ext = HtmlTableExtractor::new(MAX_HTML_TABLE_ROWS);
+        ext.feed(html);
+        assert_eq!(ext.sequence.len(), 1);
+        let HtmlSeqItem::Table {
+            rows,
+            truncated_rows,
+        } = &ext.sequence[0]
+        else {
+            panic!("expected single table item");
+        };
+        assert_eq!(*truncated_rows, 0);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0][0].is_header);
+        assert_eq!(rows[0][0].colspan, 2);
+        assert_eq!(rows[0][0].align, CellAlign::Right);
+        assert_eq!(rows[0][0].text, "Header $x^2$");
+        assert_eq!(rows[0][1].align, CellAlign::Center);
+        assert_eq!(rows[0][1].text, "Side");
+
+        assert_eq!(rows[1][0].rowspan, 2);
+        assert_eq!(rows[1][0].align, CellAlign::Justify);
+        assert_eq!(rows[1][0].text, "Line 1\nLine 2\nPara 3");
+        assert_eq!(rows[1][1].text, "N1 N2\nN3");
+
+        let bytes = generate_docx_bytes(&[page(1, html)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert!(doc.raw_document_xml.contains("<w:tblHeader/>"));
+        assert!(doc.raw_document_xml.contains("<w:cantSplit/>"));
+        assert!(doc.raw_document_xml.contains("<w:gridSpan w:val=\"2\"/>"));
+        assert!(
+            doc.raw_document_xml
+                .contains("<w:vMerge w:val=\"restart\"/>")
+        );
+        assert!(doc.raw_document_xml.contains("<m:oMath>"));
     }
 }

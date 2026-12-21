@@ -431,12 +431,12 @@ impl ServerManager {
                 guard.child = None;
                 guard.job = None;
             }
-            let logs = guard
-                .logs
-                .lock()
-                .map(|q| q.iter().cloned().collect::<Vec<_>>())
-                .unwrap_or_default();
             if let Some(code) = exited {
+                let logs = guard
+                    .logs
+                    .lock()
+                    .map(|q| q.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
                 if code != 0 {
                     guard.status = ServerStatus::Error;
                     guard.message = format!(
@@ -559,18 +559,18 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
             } else {
                 line
             };
-            if let Ok(mut q) = ring.lock() {
-                if q.len() >= LOG_RING_CAPACITY {
-                    q.pop_front();
-                }
-                q.push_back(cleaned.clone());
-            }
             if let Ok(mut f_guard) = file.lock()
                 && let Some(ref mut f) = *f_guard
                 && let Err(err) = writeln!(f, "{cleaned}")
             {
                 tracing::warn!("Failed to write to llama-server.log: {err}");
                 *f_guard = None;
+            }
+            if let Ok(mut q) = ring.lock() {
+                if q.len() >= LOG_RING_CAPACITY {
+                    q.pop_front();
+                }
+                q.push_back(cleaned);
             }
         }
     });
@@ -849,5 +849,104 @@ mod tests {
         assert_eq!(snap.status, ServerStatus::Offline);
         assert_eq!(snap.pid, None);
         assert!(!mgr.is_active());
+    }
+
+    #[test]
+    fn spawn_log_reader_writes_file_and_enforces_ring_capacity_with_truncation() {
+        let total_lines = LOG_RING_CAPACITY + 5;
+        let long_line = "x".repeat(LOG_LINE_MAX_CHARS + 20);
+        let mut input = String::new();
+        for i in 0..total_lines {
+            if i == total_lines - 1 {
+                input.push_str(&long_line);
+                input.push('\n');
+            } else {
+                input.push_str(&format!("line-{i}\n"));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("llama-server.log");
+        let file_handle = std::fs::File::create(&log_path).unwrap();
+        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY)));
+        let file = Arc::new(Mutex::new(Some(file_handle)));
+
+        spawn_log_reader(
+            std::io::Cursor::new(input.into_bytes()),
+            Arc::clone(&ring),
+            Arc::clone(&file),
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let done = ring
+                .lock()
+                .unwrap()
+                .back()
+                .is_some_and(|s| s.ends_with("... [truncated]"));
+            if done {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for spawn_log_reader to finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let ring_snapshot: Vec<String> = ring.lock().unwrap().iter().cloned().collect();
+        assert_eq!(ring_snapshot.len(), LOG_RING_CAPACITY);
+        assert_eq!(ring_snapshot.first().unwrap(), "line-5");
+        assert!(ring_snapshot.last().unwrap().ends_with("... [truncated]"));
+
+        // Drop file handle before reading on Windows.
+        *file.lock().unwrap() = None;
+        let file_contents = std::fs::read_to_string(&log_path).unwrap();
+        let file_lines: Vec<&str> = file_contents.lines().collect();
+        assert_eq!(file_lines.len(), total_lines);
+        assert_eq!(file_lines.first().copied(), Some("line-0"));
+        assert!(file_lines.last().unwrap().ends_with("... [truncated]"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn poll_status_reports_crash_diagnostics_with_logs_on_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("crash-server.cmd");
+        std::fs::write(&script, "@echo CUDA out of memory\r\n@exit /b 1\r\n").unwrap();
+        let model = dir.path().join("model.gguf");
+        let mmproj = dir.path().join("mmproj.gguf");
+        std::fs::write(&model, b"m").unwrap();
+        std::fs::write(&mmproj, b"p").unwrap();
+
+        let port = free_local_port();
+        let settings = AppSettings {
+            port,
+            ..Default::default()
+        };
+        let mgr = ServerManager::new(settings.local_endpoint());
+        mgr.start_with_paths(&settings, script, model, mmproj)
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let info = loop {
+            let status = mgr.poll_status().await;
+            if status.status == ServerStatus::Error {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for crash status, last: {status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        assert_eq!(info.status, ServerStatus::Error);
+        assert_eq!(info.pid, None);
+        assert!(
+            info.message.contains("Process exited with code 1"),
+            "unexpected message: {}",
+            info.message
+        );
     }
 }

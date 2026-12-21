@@ -209,6 +209,43 @@ pub fn select_regions_for_mode(boxes: &[LayoutBox], mode: PromptMode) -> Vec<Lay
     }
 }
 
+fn format_heading_region(label: &str, trimmed: &str) -> String {
+    let is_block = trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"<table"))
+        || trimmed.starts_with("$$")
+        || trimmed.starts_with(r"\[")
+        || trimmed.starts_with("```")
+        || trimmed.starts_with('>')
+        || trimmed.contains("\n\n")
+        || trimmed.contains("\r\n\r\n");
+    if is_block {
+        return trimmed.to_string();
+    }
+
+    let collapsed = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let hashes = collapsed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) {
+        let rest = &collapsed[hashes..];
+        if let Some(&next) = rest.as_bytes().first() {
+            if next.is_ascii_whitespace() {
+                return collapsed;
+            }
+            return format!("{} {}", &collapsed[..hashes], rest);
+        }
+    }
+
+    let prefix = if label == "doc_title" { "# " } else { "## " };
+    format!("{prefix}{collapsed}")
+}
+
 pub fn stitch_regions(regions: &[RegionResult]) -> String {
     let mut parts = Vec::new();
     for r in regions {
@@ -225,7 +262,13 @@ pub fn stitch_regions(regions: &[RegionResult]) -> String {
                 ));
             }
         } else if !trimmed.is_empty() {
-            parts.push(trimmed.to_string());
+            let text = match r.box_info.label.as_str() {
+                "doc_title" | "paragraph_title" => {
+                    format_heading_region(&r.box_info.label, trimmed)
+                }
+                _ => trimmed.to_string(),
+            };
+            parts.push(text);
         }
     }
     parts.join("\n\n")
@@ -801,6 +844,99 @@ mod tests {
         assert!(
             matches!(bad_ndim, Err(LayoutError::CorruptModel(_, _))),
             "expected CorruptModel for 3D tensor, got {bad_ndim:?}"
+        );
+    }
+
+    fn make_region(index: usize, label: &str, markdown: &str) -> RegionResult {
+        RegionResult {
+            box_info: LayoutBox {
+                index,
+                label: label.to_string(),
+                category: category_for_label(label).to_string(),
+                bbox: [0, 0, 100, 30],
+                confidence: 0.95,
+                reading_order: index as i32,
+                prompt: prompt_for_label(label).to_string(),
+            },
+            markdown: markdown.to_string(),
+            latency: 0.1,
+            status: RegionStatus::Success,
+            truncated: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn stitch_regions_formats_heading_labels_and_preserves_other_regions() {
+        assert_eq!(
+            stitch_regions(&[make_region(0, "doc_title", "Annual Report")]),
+            "# Annual Report"
+        );
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", "Methods")]),
+            "## Methods"
+        );
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", "## Methods")]),
+            "## Methods"
+        );
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", "##1. Introduction")]),
+            "## 1. Introduction"
+        );
+        assert_eq!(
+            stitch_regions(&[make_region(0, "doc_title", "#1. Overview")]),
+            "# 1. Overview"
+        );
+        assert_eq!(
+            stitch_regions(&[make_region(0, "doc_title", "Line One\nLine Two")]),
+            "# Line One Line Two"
+        );
+        assert_eq!(
+            stitch_regions(&[make_region(0, "doc_title", "Line One \r\n Line Two")]),
+            "# Line One Line Two"
+        );
+        assert_eq!(stitch_regions(&[make_region(0, "doc_title", "#")]), "# #");
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", "####### Overflow")]),
+            "## ####### Overflow"
+        );
+
+        let table_html = "<TABLE><tr><td>Cell</td></tr></TABLE>";
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", table_html)]),
+            table_html
+        );
+        let display_math = "$$E = mc^2$$";
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", display_math)]),
+            display_math
+        );
+        let bracket_math = "\\[a^2 + b^2\\]";
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", bracket_math)]),
+            bracket_math
+        );
+        let fenced_code = "```rust\nfn main() {}\n```";
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", fenced_code)]),
+            fenced_code
+        );
+        let blockquote = "> Quoted title";
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", blockquote)]),
+            blockquote
+        );
+        let multi_para = "First paragraph\n\nSecond paragraph";
+        assert_eq!(
+            stitch_regions(&[make_region(0, "paragraph_title", multi_para)]),
+            multi_para
+        );
+
+        let plain_text = "#1. Best Seller\n#FFFFFF\n#include\n#N/A";
+        assert_eq!(
+            stitch_regions(&[make_region(0, "text", plain_text)]),
+            plain_text
         );
     }
 }

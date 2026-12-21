@@ -9,10 +9,10 @@ import React, {
 } from 'react';
 import type { ToastItem, ToastType } from '../types';
 
-interface ToastContextValue {
-  toasts: ToastItem[];
+export interface ToastActionsValue {
   addToast: (type: ToastType, message: string, duration?: number) => void;
   removeToast: (id: string) => void;
+  dismissToast: (id: string) => void;
   toast: {
     info: (message: string, duration?: number) => void;
     success: (message: string, duration?: number) => void;
@@ -21,7 +21,8 @@ interface ToastContextValue {
   };
 }
 
-const ToastContext = createContext<ToastContextValue | null>(null);
+const ToastStateContext = createContext<ToastItem[] | null>(null);
+const ToastActionsContext = createContext<ToastActionsValue | null>(null);
 
 let toastCounter = 0;
 
@@ -84,22 +85,34 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [addToast]
   );
 
-  const value = useMemo(
-    () => ({ toasts, addToast, removeToast, toast }),
-    [toasts, addToast, removeToast, toast]
+  const actionsValue = useMemo<ToastActionsValue>(
+    () => ({ addToast, removeToast, dismissToast: removeToast, toast }),
+    [addToast, removeToast, toast]
   );
 
-  return <ToastContext.Provider value={value}>{children}</ToastContext.Provider>;
+  return (
+    <ToastActionsContext value={actionsValue}>
+      <ToastStateContext value={toasts}>{children}</ToastStateContext>
+    </ToastActionsContext>
+  );
 };
 
-export function useToastContext(): ToastContextValue {
-  const ctx = useContext(ToastContext);
+export function useToastContext(): ToastActionsValue {
+  const ctx = useContext(ToastActionsContext);
   if (!ctx) {
     throw new Error('useToastContext must be used inside ToastProvider');
   }
   return ctx;
 }
 
-export function useOptionalToast(): ToastContextValue | null {
-  return useContext(ToastContext);
+export function useOptionalToast(): ToastActionsValue | null {
+  return useContext(ToastActionsContext);
+}
+
+export function useToastState(): ToastItem[] {
+  const toasts = useContext(ToastStateContext);
+  if (toasts === null) {
+    throw new Error('useToastState must be used inside ToastProvider');
+  }
+  return toasts;
 }

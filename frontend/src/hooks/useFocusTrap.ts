@@ -10,9 +10,13 @@ const FOCUSABLE_SELECTOR = [
 ].join(', ');
 
 function getVisibleFocusables(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => el.getAttribute('aria-hidden') !== 'true' && el.style.display !== 'none'
-  );
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.closest('[hidden],[aria-hidden="true"],[inert]')) {
+      return false;
+    }
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
 }
 
 export function useFocusTrap<T extends HTMLElement = HTMLDivElement>(
@@ -97,7 +101,7 @@ export function useFocusTrap<T extends HTMLElement = HTMLDivElement>(
       window.removeEventListener('keydown', handleKeyDown);
       const trigger = triggerRef.current;
       triggerRef.current = null;
-      if (trigger && typeof trigger.focus === 'function') {
+      if (trigger && trigger.isConnected && typeof trigger.focus === 'function') {
         trigger.focus();
       }
     };

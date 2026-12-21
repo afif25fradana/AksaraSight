@@ -4,7 +4,7 @@ import { Check, Copy, Download, FileText, Loader2, X } from 'lucide-react';
 import type { DocumentItem, ExportFormat, PageExtraction } from '../../types';
 import type { ExportDocumentOptions } from '../../ipc/commands';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
-import { useToastContext } from '../../context/ToastContext';
+import { useOptionalToast } from '../../context/ToastContext';
 import { MarkdownRenderer } from '../renderers/MarkdownRenderer';
 
 export interface ExportModalProps {
@@ -42,14 +42,6 @@ const FORMAT_CARDS: FormatCardConfig[] = [
   },
 ];
 
-function useOptionalToast() {
-  try {
-    return useToastContext().toast;
-  } catch {
-    return null;
-  }
-}
-
 export const ExportModal: React.FC<ExportModalProps> = ({
   isOpen,
   doc,
@@ -62,8 +54,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [copied, setCopied] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
-  const toast = useOptionalToast();
+  const toast = useOptionalToast()?.toast ?? null;
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savingRef = useRef<boolean>(false);
   const backdropMouseDownRef = useRef<boolean>(false);
   const isMountedRef = useRef<boolean>(true);
   const wasOpenRef = useRef<boolean>(false);
@@ -115,7 +108,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const isPageBreaksDisabled = !isMultiPage || scope === 'current';
 
   const scopedPages = useMemo<PageExtraction[]>(() => {
-    if (!doc) return [];
+    if (!isOpen || !doc) return [];
     const pagesMap = doc.pagesData || {};
     const rawEntries = Object.values(pagesMap);
 
@@ -146,7 +139,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       return candidates.filter((p) => p.pageNumber === currentPage);
     }
     return candidates;
-  }, [doc, scope, currentPage]);
+  }, [isOpen, doc, scope, currentPage]);
 
   const exportNotice = useMemo<string | null>(() => {
     if (!doc || scopedPages.length === 0) return null;
@@ -219,7 +212,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   const handleSave = async () => {
-    if (!doc || !hasScopedContent || isSaving) return;
+    if (!doc || !hasScopedContent || savingRef.current || isSaving) return;
+    savingRef.current = true;
     setIsSaving(true);
     try {
       const options: ExportDocumentOptions = {};
@@ -235,6 +229,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         onClose();
       }
     } finally {
+      savingRef.current = false;
       if (isMountedRef.current) {
         setIsSaving(false);
       }
@@ -291,7 +286,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[minmax(0,360px)_minmax(0,1fr)] overflow-hidden">
           <div className="p-6 overflow-y-auto flex flex-col gap-5 bg-[#1E1E1E]">
             <div>
-              <p className="text-[11px] font-semibold tracking-wider uppercase text-white/45 mb-2.5">
+              <p className="text-[11px] font-semibold tracking-wider uppercase text-white/55 mb-2.5">
                 FORMAT
               </p>
               <div
@@ -333,13 +328,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                   );
                 })}
               </div>
-              <p className="text-[12px] text-white/50 mt-2.5 leading-snug">
+              <p className="text-[12px] text-white/55 mt-2.5 leading-snug">
                 {activeFormatConfig.summary}
               </p>
             </div>
 
             <div>
-              <p className="text-[11px] font-semibold tracking-wider uppercase text-white/45 mb-2.5">
+              <p className="text-[11px] font-semibold tracking-wider uppercase text-white/55 mb-2.5">
                 EXPORT OPTIONS
               </p>
               <div className="bg-[#121212] border border-white/[0.06] rounded-xl divide-y divide-white/[0.06]">
@@ -384,7 +379,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     <span className="text-[13px] font-medium text-[#E5E5E5] block">
                       Page breaks
                     </span>
-                    <span className="text-[11.5px] text-white/45 block">
+                    <span className="text-[11.5px] text-white/55 block">
                       {format === 'docx'
                         ? 'Start each page on a new sheet'
                         : 'Separate pages with --- dividers'}
@@ -397,14 +392,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     aria-label="Page breaks"
                     disabled={isPageBreaksDisabled}
                     onClick={() => setIncludePageBreaks((prev) => !prev)}
-                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
                       includePageBreaks ? 'bg-[#2563EB]' : 'bg-white/[0.14]'
                     }`}
                   >
                     <span
                       aria-hidden="true"
-                      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-                        includePageBreaks ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                      className={`inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform ${
+                        includePageBreaks ? 'translate-x-6' : 'translate-x-1'
                       }`}
                     />
                   </button>
@@ -415,10 +410,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
           <div className="bg-[#121212] border-t md:border-t-0 md:border-l border-white/[0.06] p-6 flex flex-col min-h-0 overflow-hidden">
             <div className="flex items-center justify-between gap-3 mb-3 shrink-0">
-              <span className="text-[11px] font-semibold tracking-wider uppercase text-white/45">
+              <span className="text-[11px] font-semibold tracking-wider uppercase text-white/55">
                 PREVIEW
               </span>
-              <span className="text-[11.5px] font-mono tabular-nums text-white/45">
+              <span className="text-[11.5px] font-mono tabular-nums text-white/55">
                 {scopedPages.length} {scopedPages.length === 1 ? 'page' : 'pages'} ·{' '}
                 {wordCount.toLocaleString('en-US')} words
               </span>
@@ -511,7 +506,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             type="button"
             disabled={!hasScopedContent || isSaving}
             onClick={handleSave}
-            className="h-9 px-4 rounded-lg bg-[#2563EB] hover:bg-[#3B82F6] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+            className="h-9 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
           >
             {isSaving ? (
               <>

@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useEffect, useRef } from 'react';
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { Columns2, Eye, Maximize2, Plus, Upload, X } from 'lucide-react';
 import { Sidebar, type SidebarTab } from './components/workspace/Sidebar';
 import { IntakeView } from './components/workspace/IntakeView';
@@ -131,6 +131,14 @@ function AppContent() {
     setPreviewMode('card');
   }, []);
 
+  const openLightbox = useCallback(() => {
+    setPreviewMode('lightbox');
+  }, []);
+
+  const openSplit = useCallback(() => {
+    setPreviewMode('split');
+  }, []);
+
   const isLightboxOpen =
     currentTab === 'workspace' && selectedDocument !== null && previewMode === 'lightbox';
   const lightboxRef = useFocusTrap<HTMLDivElement>(isLightboxOpen, closeLightbox);
@@ -219,6 +227,10 @@ function AppContent() {
     handleTabChange('settings');
   }, [handleTabChange]);
 
+  const handleCloseSettings = useCallback(() => {
+    handleTabChange('workspace');
+  }, [handleTabChange]);
+
   const handleOpenLogs = useCallback(async () => {
     try {
       await openLogsFolder();
@@ -235,31 +247,109 @@ function AppContent() {
     }
   }, [toast]);
 
-  const toolbarTrailing =
-    selectedDocument !== null ? (
-      <>
-        {previewMode !== 'split' && (
+  const hasSelectedDocument = selectedDocument !== null;
+
+  const toolbarTrailing = useMemo(
+    () =>
+      hasSelectedDocument ? (
+        <>
+          {previewMode !== 'split' && (
+            <button
+              type="button"
+              onClick={openLightbox}
+              aria-label="Preview source document"
+              className="@[920px]:hidden h-8 px-2.5 rounded-md bg-white/[0.05] hover:bg-white/[0.08] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+            >
+              <Eye className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
+              <span>Preview</span>
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => setPreviewMode('lightbox')}
-            aria-label="Preview source document"
-            className="@[920px]:hidden h-8 px-2.5 rounded-md bg-white/[0.05] hover:bg-white/[0.08] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+            onClick={handleNewDocument}
+            aria-label="New document"
+            className="h-8 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
           >
-            <Eye className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
-            <span>Preview</span>
+            <Plus className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
+            <span>New</span>
           </button>
-        )}
+        </>
+      ) : null,
+    [hasSelectedDocument, previewMode, openLightbox, handleNewDocument]
+  );
+
+  const splitHeaderActions = useMemo(
+    () => (
+      <button
+        type="button"
+        onClick={closeLightbox}
+        className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+      >
+        <X className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>Exit Split</span>
+      </button>
+    ),
+    [closeLightbox]
+  );
+
+  const compactHeaderActions = useMemo(
+    () => (
+      <>
         <button
           type="button"
-          onClick={handleNewDocument}
-          aria-label="New document"
-          className="h-8 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+          onClick={openSplit}
+          aria-label="Split view"
+          title="Split view"
+          className="w-6 h-6 rounded-md text-white/55 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
         >
-          <Plus className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
-          <span>New</span>
+          <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={openLightbox}
+          aria-label="Open preview lightbox"
+          title="Expand preview"
+          className="w-6 h-6 rounded-md text-white/55 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+        >
+          <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
       </>
-    ) : null;
+    ),
+    [openSplit, openLightbox]
+  );
+
+  const sidePreview = useMemo(
+    () =>
+      selectedDocument ? (
+        <aside
+          aria-label="Source document preview"
+          className="hidden @[920px]:flex w-[264px] shrink-0 sticky top-6 self-start flex-col bg-[#121212] border border-white/[0.06] focus-within:border-[#2563EB]/60 rounded-xl overflow-hidden"
+        >
+          <MemoizedDocumentPreviewPanel
+            variant="compact"
+            document={selectedDocument}
+            onPageChange={handlePageChange}
+            headerActions={compactHeaderActions}
+          />
+        </aside>
+      ) : undefined,
+    [selectedDocument, handlePageChange, compactHeaderActions]
+  );
+
+  const lightboxHeaderActions = useMemo(
+    () => (
+      <button
+        type="button"
+        onClick={closeLightbox}
+        aria-label="Close preview"
+        className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+      >
+        <X className="w-3.5 h-3.5" aria-hidden="true" />
+        <span>Close</span>
+      </button>
+    ),
+    [closeLightbox]
+  );
 
   return (
     <div className="bg-[#171717] text-[#F3F3F3] antialiased h-screen overflow-hidden flex flex-row font-sans text-[14px] select-text relative">
@@ -321,7 +411,7 @@ function AppContent() {
               isDetectingHardware={isDetectingHardware}
               onRedetectHardware={handleRedetectHardware}
               onSave={handleSaveSettings}
-              onClose={() => handleTabChange('workspace')}
+              onClose={handleCloseSettings}
               onDownloadRuntime={startRuntimeDownload}
               onDownloadVlm={startVlmDownload}
               onDownloadLayout={startLayoutDownload}
@@ -387,16 +477,7 @@ function AppContent() {
                     variant="expanded"
                     document={selectedDocument}
                     onPageChange={handlePageChange}
-                    headerActions={
-                      <button
-                        type="button"
-                        onClick={() => setPreviewMode('card')}
-                        className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
-                      >
-                        <X className="w-3.5 h-3.5" aria-hidden="true" />
-                        <span>Exit Split</span>
-                      </button>
-                    }
+                    headerActions={splitHeaderActions}
                   />
                 </div>
                 <div className="flex-1 min-w-0 min-h-0 bg-[#171717] rounded-xl border border-white/[0.06] overflow-hidden flex flex-col">
@@ -433,40 +514,7 @@ function AppContent() {
                   promptMode={selectedPromptMode}
                   onPromptModeChange={handlePromptModeChange}
                   toolbarTrailing={toolbarTrailing}
-                  sidePreview={
-                    <aside
-                      aria-label="Source document preview"
-                      className="hidden @[920px]:flex w-[264px] shrink-0 sticky top-6 self-start flex-col bg-[#121212] border border-white/[0.06] focus-within:border-[#2563EB]/60 rounded-xl overflow-hidden"
-                    >
-                      <MemoizedDocumentPreviewPanel
-                        variant="compact"
-                        document={selectedDocument}
-                        onPageChange={handlePageChange}
-                        headerActions={
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => setPreviewMode('split')}
-                              aria-label="Split view"
-                              title="Split view"
-                              className="w-6 h-6 rounded-md text-white/50 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
-                            >
-                              <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPreviewMode('lightbox')}
-                              aria-label="Open preview lightbox"
-                              title="Expand preview"
-                              className="w-6 h-6 rounded-md text-white/50 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
-                            >
-                              <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
-                            </button>
-                          </>
-                        }
-                      />
-                    </aside>
-                  }
+                  sidePreview={sidePreview}
                   onDpiChange={handleDpiChange}
                   onStartEngine={handleToggleServer}
                   onOpenSettings={handleOpenSettings}
@@ -499,17 +547,7 @@ function AppContent() {
               variant="expanded"
               document={selectedDocument}
               onPageChange={handlePageChange}
-              headerActions={
-                <button
-                  type="button"
-                  onClick={closeLightbox}
-                  aria-label="Close preview"
-                  className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
-                >
-                  <X className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Close</span>
-                </button>
-              }
+              headerActions={lightboxHeaderActions}
             />
           </div>
         </div>

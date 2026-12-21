@@ -1,10 +1,10 @@
 /// <reference types="vite/client" />
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { ExportModal } from '../components/workspace/ExportModal';
 import exportModalSource from '../components/workspace/ExportModal.tsx?raw';
 import { MarkdownRenderer } from '../components/renderers/MarkdownRenderer';
-import { ToastProvider, useToastContext } from '../context/ToastContext';
+import { ToastProvider, useToastState } from '../context/ToastContext';
 import type { DocumentItem } from '../types';
 
 const multiPageDoc: DocumentItem = {
@@ -55,7 +55,7 @@ const singlePageDoc: DocumentItem = {
 };
 
 function ToastDisplay() {
-  const { toasts } = useToastContext();
+  const toasts = useToastState();
   return (
     <div data-testid="toast-list">
       {toasts.map((item) => (
@@ -436,5 +436,65 @@ describe('ExportModal', () => {
       expect(exportModalSource.toLowerCase()).not.toContain(token.toLowerCase());
     }
     expect(/\p{Extended_Pictographic}/u.test(exportModalSource)).toBe(false);
+  });
+
+  it('prevents duplicate export IPC calls on rapid double-click of Save', async () => {
+    let resolveSave!: (value: boolean) => void;
+    const onExport = vi.fn(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveSave = resolve;
+        })
+    );
+
+    render(
+      <ExportModal isOpen={true} doc={multiPageDoc} onClose={vi.fn()} onExport={onExport} />
+    );
+
+    const saveButton = within(screen.getByRole('dialog')).getByRole('button', { name: 'Save' });
+    act(() => {
+      saveButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      saveButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    expect(onExport).toHaveBeenCalledTimes(1);
+
+    resolveSave(true);
+    await waitFor(() => {
+      expect(saveButton).not.toBeDisabled();
+    });
+  });
+
+  it('renders the Page breaks switch at 24px target height (h-6 w-11)', () => {
+    render(
+      <ExportModal isOpen={true} doc={multiPageDoc} onClose={vi.fn()} onExport={vi.fn()} />
+    );
+
+    const toggle = within(screen.getByRole('dialog')).getByRole('switch', { name: 'Page breaks' });
+    expect(toggle.className).toContain('h-6');
+    expect(toggle.className).toContain('w-11');
+  });
+
+  it('short-circuits scoped page and word count computation while closed', () => {
+    const pagesDataSpy = vi.fn(() => multiPageDoc.pagesData);
+    const lazyDoc = { ...multiPageDoc };
+    Object.defineProperty(lazyDoc, 'pagesData', {
+      get: pagesDataSpy,
+      configurable: true,
+    });
+
+    const { rerender } = render(
+      <ExportModal isOpen={false} doc={lazyDoc} onClose={vi.fn()} onExport={vi.fn()} />
+    );
+
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(pagesDataSpy).not.toHaveBeenCalled();
+
+    rerender(
+      <ExportModal isOpen={true} doc={lazyDoc} onClose={vi.fn()} onExport={vi.fn()} />
+    );
+
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(pagesDataSpy).toHaveBeenCalled();
   });
 });

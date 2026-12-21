@@ -2,7 +2,7 @@ import { StrictMode } from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, renderHook, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import App from '../App';
-import { ToastProvider, useToastContext } from '../context/ToastContext';
+import { ToastProvider, useToastContext, useToastState } from '../context/ToastContext';
 import { useServerStatus } from '../hooks/useServerStatus';
 import { saveExportDialog } from '../ipc/dialogs';
 
@@ -414,7 +414,8 @@ describe('App Tauri IPC Integration', () => {
     vi.useFakeTimers();
 
     function ToastHarness() {
-      const { toasts, toast, removeToast } = useToastContext();
+      const toasts = useToastState();
+      const { toast, removeToast } = useToastContext();
       return (
         <div>
           <button type="button" onClick={() => toast.info('Auto toast', 3000)}>

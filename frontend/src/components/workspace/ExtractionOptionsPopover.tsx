@@ -117,11 +117,6 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
     } else if (e.key === 'End') {
       e.preventDefault();
       targetModeRefs.current[TARGET_MODES.length - 1]?.focus();
-    } else if (e.key === 'Tab' && e.shiftKey) {
-      e.preventDefault();
-      const activeResIdx = RESOLUTION_OPTIONS.findIndex((r) => r.dpi === currentDpi);
-      const targetIdx = activeResIdx >= 0 ? activeResIdx : 0;
-      resolutionRefs.current[targetIdx]?.focus();
     }
   };
 
@@ -140,15 +135,14 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
     } else if (e.key === 'End') {
       e.preventDefault();
       resolutionRefs.current[RESOLUTION_OPTIONS.length - 1]?.focus();
-    } else if (e.key === 'Tab' && !e.shiftKey) {
-      e.preventDefault();
-      const activeTargetIdx = TARGET_MODES.findIndex((t) => t.mode === taskMode);
-      const targetIdx = activeTargetIdx >= 0 ? activeTargetIdx : 0;
-      targetModeRefs.current[targetIdx]?.focus();
     }
   };
 
-  const activeMode = TARGET_MODES.find((m) => m.mode === taskMode);
+  const activeModeIdx = TARGET_MODES.findIndex((m) => m.mode === taskMode);
+  const tabbableModeIdx = activeModeIdx >= 0 ? activeModeIdx : 0;
+  const activeMode = activeModeIdx >= 0 ? TARGET_MODES[activeModeIdx] : undefined;
+  const activeDpiIdx = RESOLUTION_OPTIONS.findIndex((r) => r.dpi === currentDpi);
+  const tabbableDpiIdx = activeDpiIdx >= 0 ? activeDpiIdx : 0;
 
   return (
     <div className="relative inline-flex items-center" ref={popoverRef}>
@@ -190,7 +184,7 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
                 type="button"
                 role="radio"
                 aria-checked={taskMode === tm.mode}
-                tabIndex={taskMode === tm.mode ? 0 : -1}
+                tabIndex={idx === tabbableModeIdx ? 0 : -1}
                 onClick={() => onSelectMode(tm.mode)}
                 onKeyDown={(e) => handleTargetModeKeyDown(e, idx)}
                 className={`w-full text-left px-3 py-1.5 hover:bg-white/[0.08] flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors ${
@@ -210,7 +204,7 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
 
           <div className="px-3 pt-2 pb-1 flex items-center justify-between text-2xs font-semibold uppercase tracking-wider text-[#A6A6A6] border-t border-b border-white/8 my-1">
             <span>SCAN DETAIL / RESOLUTION</span>
-            <span className="font-normal normal-case text-[10px] text-[#3B82F6] font-mono">
+            <span className="font-normal normal-case text-[10px] text-[#93C5FD] font-mono">
               Syncs with Settings
             </span>
           </div>
@@ -224,7 +218,7 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
                 type="button"
                 role="radio"
                 aria-checked={currentDpi === res.dpi}
-                tabIndex={currentDpi === res.dpi ? 0 : -1}
+                tabIndex={idx === tabbableDpiIdx ? 0 : -1}
                 onClick={() => onSelectDpi(res.dpi)}
                 onKeyDown={(e) => handleResolutionKeyDown(e, idx)}
                 className={`w-full text-left px-3 py-1.5 hover:bg-white/[0.08] flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors ${
@@ -235,7 +229,7 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
                   <div className="flex items-center gap-1.5">
                     <span className="font-semibold text-[#F3F3F3] block text-xs">{res.label}</span>
                     {res.recommended && (
-                      <span className="text-2xs font-semibold uppercase px-1.5 py-0.5 rounded-sm bg-[#2563EB]/20 text-[#3B82F6]">
+                      <span className="text-2xs font-semibold uppercase px-1.5 py-0.5 rounded-sm bg-[#2563EB]/25 text-[#93C5FD]">
                         Recommended
                       </span>
                     )}

@@ -67,7 +67,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
           <span className="text-[13px] text-white/55">
             or click to browse your files
           </span>
-          <span className="text-[11.5px] font-mono text-white/35 mt-4">
+          <span className="text-[11.5px] font-mono text-white/55 mt-4">
             PDF, PNG, JPG, TIFF, BMP, WEBP
           </span>
         </button>
@@ -89,7 +89,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
                   className={`h-8 px-3 rounded-md text-[12.5px] font-medium cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
                     isSelected
                       ? 'bg-white/[0.10] text-white'
-                      : 'text-white/50 hover:text-white/90'
+                      : 'text-white/55 hover:text-white/90'
                   }`}
                 >
                   {opt.label}
@@ -101,7 +101,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
           <div className="hidden sm:block w-px h-5 bg-white/[0.08]" aria-hidden="true" />
 
           <div className="flex items-center gap-2">
-            <span className="text-[12px] text-white/40 select-none" aria-hidden="true">
+            <span className="text-[12px] text-white/55 select-none" aria-hidden="true">
               DPI
             </span>
             <div

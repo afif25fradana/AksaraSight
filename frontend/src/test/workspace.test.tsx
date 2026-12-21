@@ -1,11 +1,13 @@
-import { useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, within, waitFor, act } from '@testing-library/react';
 import { Sidebar } from '../components/workspace/Sidebar';
 import { IntakeView } from '../components/workspace/IntakeView';
 import { DocumentPreviewPanel } from '../components/workspace/DocumentPreviewPanel';
 import { ExtractedTextPanel } from '../components/workspace/ExtractedTextPanel';
 import { ExtractionOptionsPopover } from '../components/workspace/ExtractionOptionsPopover';
+import { ToastContainer } from '../components/common/ToastContainer';
+import { ToastProvider, useOptionalToast, useToastContext } from '../context/ToastContext';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { resolveNextSelectedDocId } from '../hooks/useExtractionQueue';
 import type { DocumentItem } from '../types';
@@ -830,5 +832,328 @@ describe('Workspace Components', () => {
     expect(resolveNextSelectedDocId('doc-removed', docs, false)).toBe('doc-123');
     // Falls back to null when queue becomes empty
     expect(resolveNextSelectedDocId('doc-123', [], false)).toBeNull();
+  });
+
+  it('ignores Sidebar global shortcuts when an aria-modal dialog is open and renders non-nested Recents buttons', () => {
+    const onSelectTab = vi.fn();
+    const onToggleCollapse = vi.fn();
+    const onSelectDoc = vi.fn();
+    const onRemoveDoc = vi.fn();
+
+    render(
+      <>
+        <Sidebar
+          activeTab="workspace"
+          isCollapsed={false}
+          documents={[sampleDoc]}
+          selectedDocId={sampleDoc.id}
+          serverStatus={{
+            status: 'READY',
+            message: 'Ready',
+            endpoint: 'http://127.0.0.1:8080/v1',
+            pid: 1001,
+            recent_logs: [],
+          }}
+          backend="cuda"
+          isExtracting={false}
+          onSelectTab={onSelectTab}
+          onToggleCollapse={onToggleCollapse}
+          onNewDocument={vi.fn()}
+          onSelectDoc={onSelectDoc}
+          onClearFinished={vi.fn()}
+          onRetryDoc={vi.fn()}
+          onRemoveDoc={onRemoveDoc}
+          onCancelWait={vi.fn()}
+          onToggleServer={vi.fn()}
+          onOpenLogsFolder={vi.fn()}
+        />
+        <div role="dialog" aria-modal="true" aria-label="Mock Modal">
+          Modal content
+        </div>
+      </>
+    );
+
+    fireEvent.keyDown(window, { key: ',', ctrlKey: true });
+    fireEvent.keyDown(window, { key: 'b', ctrlKey: true });
+    expect(onSelectTab).not.toHaveBeenCalled();
+    expect(onToggleCollapse).not.toHaveBeenCalled();
+
+    const list = screen.getByRole('list', { name: 'Recent documents' });
+    expect(list.tagName).toBe('UL');
+    const items = within(list).getAllByRole('listitem');
+    expect(items).toHaveLength(1);
+    expect(items[0].tagName).toBe('LI');
+    expect(items[0]).not.toHaveAttribute('tabindex');
+
+    const buttons = within(items[0]).getAllByRole('button');
+    expect(buttons.length).toBeGreaterThanOrEqual(2);
+    for (const btn of buttons) {
+      expect(btn.parentElement?.closest('button')).toBeNull();
+    }
+
+    fireEvent.click(buttons[0]);
+    expect(onSelectDoc).toHaveBeenCalledWith(sampleDoc.id);
+    fireEvent.click(within(items[0]).getByRole('button', { name: `Remove ${sampleDoc.name}` }));
+    expect(onRemoveDoc).toHaveBeenCalledWith(sampleDoc.id);
+  });
+
+  it('skips hidden, aria-hidden, and inert nodes in useFocusTrap and ignores detached triggers on cleanup', () => {
+    function ComplexTrapHarness() {
+      const [open, setOpen] = useState(false);
+      const [showTrigger, setShowTrigger] = useState(true);
+      const trapRef = useFocusTrap<HTMLDivElement>(open, () => setOpen(false));
+      return (
+        <div>
+          {showTrigger && (
+            <button type="button" onClick={() => setOpen(true)}>
+              Launch Trap
+            </button>
+          )}
+          <button type="button" onClick={() => setShowTrigger(false)}>
+            Detach Trigger
+          </button>
+          {open && (
+            <div ref={trapRef} role="dialog" aria-modal="true" tabIndex={-1}>
+              <button type="button">First Visible</button>
+              <button type="button" style={{ display: 'none' }}>
+                Display None
+              </button>
+              <div aria-hidden="true">
+                <button type="button">Aria Hidden Child</button>
+              </div>
+              <div inert={true}>
+                <button type="button">Inert Child</button>
+              </div>
+              <button type="button" onClick={() => setOpen(false)}>
+                Last Visible
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    render(<ComplexTrapHarness />);
+    const trigger = screen.getByRole('button', { name: 'Launch Trap' });
+    const triggerFocusSpy = vi.spyOn(trigger, 'focus');
+    trigger.focus();
+    triggerFocusSpy.mockClear();
+
+    fireEvent.click(trigger);
+
+    const firstVisible = screen.getByRole('button', { name: 'First Visible' });
+    const lastVisible = screen.getByRole('button', { name: 'Last Visible' });
+
+    lastVisible.focus();
+    fireEvent.keyDown(window, { key: 'Tab' });
+    expect(firstVisible).toHaveFocus();
+
+    fireEvent.keyDown(window, { key: 'Tab', shiftKey: true });
+    expect(lastVisible).toHaveFocus();
+
+    // Detach original trigger before closing modal
+    fireEvent.click(screen.getByRole('button', { name: 'Detach Trigger' }));
+    expect(trigger.isConnected).toBe(false);
+
+    fireEvent.click(lastVisible);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(triggerFocusSpy).not.toHaveBeenCalled();
+  });
+
+  it('keeps ToastContainer aria-live region mounted when empty and isolates action-only toast consumers from re-renders', () => {
+    const actionConsumerRenders = vi.fn();
+    const optionalConsumerRenders = vi.fn();
+    let triggerToast!: (msg: string) => void;
+
+    const ActionConsumer = React.memo(function ActionConsumer() {
+      actionConsumerRenders();
+      const { toast } = useToastContext();
+      triggerToast = (msg: string) => toast.info(msg);
+      return <div data-testid="action-consumer">ready</div>;
+    });
+
+    const OptionalConsumer = React.memo(function OptionalConsumer() {
+      optionalConsumerRenders();
+      useOptionalToast();
+      return <div data-testid="optional-consumer">ready</div>;
+    });
+
+    render(
+      <ToastProvider>
+        <ActionConsumer />
+        <OptionalConsumer />
+        <ToastContainer />
+      </ToastProvider>
+    );
+
+    const liveRegion = screen.getByRole('region', { name: 'Notifications' });
+    expect(liveRegion).toBeInTheDocument();
+    expect(liveRegion).toHaveAttribute('aria-live', 'polite');
+
+    expect(actionConsumerRenders).toHaveBeenCalledTimes(1);
+    expect(optionalConsumerRenders).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      triggerToast('Background update');
+    });
+
+    expect(screen.getByText('Background update')).toBeInTheDocument();
+    expect(actionConsumerRenders).toHaveBeenCalledTimes(1);
+    expect(optionalConsumerRenders).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not trap Tab in non-modal ExtractionOptionsPopover and keeps resolution radiogroup tabbable for non-preset DPI', () => {
+    render(
+      <ExtractionOptionsPopover
+        taskMode="text"
+        currentDpi={300}
+        onSelectMode={vi.fn()}
+        onSelectDpi={vi.fn()}
+        isOpen={true}
+        onToggleOpen={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+
+    const modeGroup = screen.getByRole('radiogroup', { name: 'Extraction Target Modes' });
+    const modeRadios = within(modeGroup).getAllByRole('radio');
+    const resGroup = screen.getByRole('radiogroup', { name: 'Scan Detail Resolution' });
+    const resRadios = within(resGroup).getAllByRole('radio');
+
+    // Non-preset DPI still leaves first resolution option focusable via Tab
+    expect(resRadios[0]).toHaveAttribute('tabindex', '0');
+
+    const shiftTabEvent = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    modeRadios[0].dispatchEvent(shiftTabEvent);
+    expect(shiftTabEvent.defaultPrevented).toBe(false);
+
+    const tabEvent = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      bubbles: true,
+      cancelable: true,
+    });
+    resRadios[0].dispatchEvent(tabEvent);
+    expect(tabEvent.defaultPrevented).toBe(false);
+  });
+
+  it('surfaces error toast on ExtractedTextPanel clipboard failure and clears pending copy timeout on unmount', async () => {
+    const writeTextMock = vi.fn().mockRejectedValueOnce(new Error('Clipboard blocked'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const { unmount } = render(
+      <ToastProvider>
+        <ExtractedTextPanel
+          document={sampleDoc}
+          runningJobDocId={null}
+          isEngineOnline={true}
+          selectedDpi={100}
+          onDpiChange={vi.fn()}
+          onStartEngine={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onExportDocument={vi.fn()}
+          onRunDocumentExtraction={vi.fn()}
+          onCancelExtraction={vi.fn()}
+        />
+        <ToastContainer />
+      </ToastProvider>
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => {
+      expect(screen.getByText('Clipboard blocked')).toBeInTheDocument();
+    });
+
+    unmount();
+
+    vi.useFakeTimers();
+    const resolveWriteMock = vi.fn().mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: resolveWriteMock },
+    });
+
+    const { unmount: unmountSecond } = render(
+      <ToastProvider>
+        <ExtractedTextPanel
+          document={sampleDoc}
+          runningJobDocId={null}
+          isEngineOnline={true}
+          selectedDpi={100}
+          onDpiChange={vi.fn()}
+          onStartEngine={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onExportDocument={vi.fn()}
+          onRunDocumentExtraction={vi.fn()}
+          onCancelExtraction={vi.fn()}
+        />
+      </ToastProvider>
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+      await Promise.resolve();
+    });
+
+    expect(vi.getTimerCount()).toBe(1);
+    unmountSecond();
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+  });
+
+  it('skips MemoizedExtractedTextPanel re-render when unrelated toast notifications update', () => {
+    const panelRenderSpy = vi.fn();
+    const MemoPanel = React.memo(function InstrumentedExtractedTextPanel(
+      props: React.ComponentProps<typeof ExtractedTextPanel>
+    ) {
+      panelRenderSpy();
+      return <ExtractedTextPanel {...props} />;
+    });
+
+    const stableHandlers = {
+      onDpiChange: vi.fn(),
+      onStartEngine: vi.fn(),
+      onOpenSettings: vi.fn(),
+      onExportDocument: vi.fn(),
+      onRunDocumentExtraction: vi.fn(),
+      onCancelExtraction: vi.fn(),
+    };
+
+    let notify!: () => void;
+    function ToastTrigger() {
+      const { toast } = useToastContext();
+      notify = () => toast.info('Unrelated notification');
+      return null;
+    }
+
+    render(
+      <ToastProvider>
+        <ToastTrigger />
+        <MemoPanel
+          document={sampleDoc}
+          runningJobDocId={null}
+          isEngineOnline={true}
+          selectedDpi={100}
+          {...stableHandlers}
+        />
+        <ToastContainer />
+      </ToastProvider>
+    );
+
+    expect(panelRenderSpy).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      notify();
+    });
+
+    expect(screen.getByText('Unrelated notification')).toBeInTheDocument();
+    expect(panelRenderSpy).toHaveBeenCalledTimes(1);
   });
 });

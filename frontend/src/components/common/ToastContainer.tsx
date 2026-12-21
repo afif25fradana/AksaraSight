@@ -1,16 +1,17 @@
 import React from 'react';
-import { useToast } from '../../hooks/useToast';
+import { useToastContext, useToastState } from '../../context/ToastContext';
 import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
 
 export const ToastContainer: React.FC = () => {
-  const { toasts, removeToast } = useToast();
-
-  if (toasts.length === 0) return null;
+  const toasts = useToastState();
+  const { dismissToast } = useToastContext();
 
   return (
     <div
       role="region"
       aria-label="Notifications"
+      aria-live="polite"
+      aria-relevant="additions text"
       className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"
     >
       {toasts.map((item) => {
@@ -46,7 +47,7 @@ export const ToastContainer: React.FC = () => {
 
             <button
               type="button"
-              onClick={() => removeToast(item.id)}
+              onClick={() => dismissToast(item.id)}
               className="shrink-0 w-6 h-6 -mr-1 -mt-1 rounded flex items-center justify-center text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/5 transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#60CDFF] focus-visible:outline-none"
               aria-label="Dismiss notification"
             >

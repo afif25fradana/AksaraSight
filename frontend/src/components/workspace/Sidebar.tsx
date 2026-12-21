@@ -83,6 +83,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   useEffect(() => {
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector('[aria-modal="true"]')) {
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -234,14 +238,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       {!isCollapsed && (
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div className="px-4 pt-3 pb-1.5 flex items-center justify-between gap-2 shrink-0">
-            <span className="text-[11px] font-medium uppercase tracking-wider text-white/40">
+            <span className="text-[11px] font-medium uppercase tracking-wider text-white/55">
               Recents
             </span>
             {finishedCount > 0 && (
               <button
                 type="button"
                 onClick={onClearFinished}
-                className="text-[11px] font-medium text-white/40 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-white/[0.06] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60"
+                className="text-[11px] font-medium text-white/55 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-white/[0.06] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60"
                 title={`Clear ${finishedCount} finished ${finishedCount === 1 ? 'item' : 'items'}`}
               >
                 Clear
@@ -250,13 +254,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </div>
 
           {documents.length === 0 ? (
-            <div className="px-4 py-3 text-[12px] text-white/35">
+            <div className="px-4 py-3 text-[12px] text-white/55">
               No recent documents yet.
             </div>
           ) : (
-            <div
+            <ul
               className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5"
-              role="list"
               aria-label="Recent documents"
             >
               {documents.map((doc) => {
@@ -267,7 +270,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     : 0;
 
                 let statusLabel: string = doc.status;
-                let statusTextClass = 'text-white/40';
+                let statusTextClass = 'text-white/55';
 
                 if (doc.status === 'Done') {
                   statusLabel = 'Done';
@@ -277,7 +280,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   statusTextClass = 'text-[#E5E5E5]';
                 } else if (doc.status === 'Waiting') {
                   statusLabel = 'Waiting';
-                  statusTextClass = 'text-white/50';
+                  statusTextClass = 'text-white/55';
                 } else if (doc.status === 'Failed') {
                   statusLabel = 'Failed';
                   statusTextClass = 'text-red-400';
@@ -288,51 +291,41 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 }
 
                 return (
-                  <div
+                  <li
                     key={doc.id}
-                    role="listitem"
-                    aria-current={isSelected ? 'true' : undefined}
-                    tabIndex={0}
-                    onClick={() => onSelectDoc(doc.id)}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget) return;
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectDoc(doc.id);
-                      }
-                    }}
-                    className={`group relative px-2.5 py-2 rounded-xl cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors ${
+                    className={`group relative rounded-xl transition-colors ${
                       isSelected
                         ? 'bg-white/[0.07] text-[#F3F3F3]'
                         : 'text-white/70 hover:bg-white/[0.04] hover:text-[#F3F3F3]'
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-1.5">
-                      <span
-                        className={`text-[13px] truncate ${
-                          isSelected ? 'font-medium text-[#F3F3F3]' : 'font-normal text-white/80 group-hover:text-[#F3F3F3]'
-                        }`}
-                        title={doc.name}
+                    <div className="flex items-center gap-2 px-2.5 py-2">
+                      <button
+                        type="button"
+                        aria-current={isSelected ? 'true' : undefined}
+                        onClick={() => onSelectDoc(doc.id)}
+                        className="flex-1 min-w-0 text-left cursor-pointer rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60"
                       >
-                        {doc.name}
-                      </span>
-                    </div>
+                        <span
+                          className={`block text-[13px] truncate ${
+                            isSelected ? 'font-medium text-[#F3F3F3]' : 'font-normal text-white/80 group-hover:text-[#F3F3F3]'
+                          }`}
+                          title={doc.name}
+                        >
+                          {doc.name}
+                        </span>
+                        <span className={`block text-[11px] tabular-nums truncate mt-0.5 ${statusTextClass}`}>
+                          {statusLabel}
+                        </span>
+                      </button>
 
-                    <div className="flex items-center justify-between gap-1.5 mt-0.5">
-                      <span className={`text-[11px] tabular-nums truncate ${statusTextClass}`}>
-                        {statusLabel}
-                      </span>
-
-                      <div className="flex items-center gap-1 shrink-0">
+                      <div className="flex items-center gap-2 shrink-0">
                         {doc.status === 'Waiting' && (
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onCancelWait(doc.id);
-                            }}
+                            onClick={() => onCancelWait(doc.id)}
                             aria-label={`Cancel wait for ${doc.name}`}
-                            className="text-[11px] font-medium text-white/50 hover:text-red-400 px-1.5 py-0.5 rounded-md hover:bg-red-500/10 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                            className="min-h-6 text-[11px] font-medium text-white/55 hover:text-red-400 px-1.5 py-0.5 rounded-md hover:bg-red-500/10 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
                           >
                             Cancel wait
                           </button>
@@ -341,12 +334,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         {doc.status === 'Failed' && (
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRetryDoc(doc.id);
-                            }}
+                            onClick={() => onRetryDoc(doc.id)}
                             aria-label={`Retry ${doc.name}`}
-                            className="text-[11px] font-medium text-red-300 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-red-500/15 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                            className="min-h-6 text-[11px] font-medium text-red-300 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-red-500/15 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
                           >
                             Retry
                           </button>
@@ -355,15 +345,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         {doc.status !== 'Processing' && doc.status !== 'Waiting' && (
                           <button
                             type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRemoveDoc(doc.id);
-                            }}
+                            onClick={() => onRemoveDoc(doc.id)}
                             aria-label={`Remove ${doc.name}`}
-                            className={`text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 ${
+                            className={`min-h-6 text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 ${
                               doc.status === 'Failed'
                                 ? 'text-red-300/80 hover:text-red-300 hover:bg-red-500/15 opacity-100'
-                                : 'text-white/40 hover:text-red-400 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100'
+                                : 'text-white/55 hover:text-red-400 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100'
                             }`}
                           >
                             Remove
@@ -373,19 +360,21 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     </div>
 
                     {doc.status === 'Processing' && (
-                      <div className="h-1 bg-white/10 rounded-full overflow-hidden mt-1.5 relative">
-                        <div
-                          className="h-full bg-[#2563EB] transition-all duration-300 relative overflow-hidden"
-                          style={{ width: `${progressPercent}%` }}
-                        >
-                          <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent animate-shimmer" />
+                      <div className="px-2.5 pb-2">
+                        <div className="h-1 bg-white/10 rounded-full overflow-hidden relative">
+                          <div
+                            className="h-full bg-[#2563EB] transition-all duration-300 relative overflow-hidden"
+                            style={{ width: `${progressPercent}%` }}
+                          >
+                            <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/40 to-transparent animate-shimmer" />
+                          </div>
                         </div>
                       </div>
                     )}
-                  </div>
+                  </li>
                 );
               })}
-            </div>
+            </ul>
           )}
         </div>
       )}

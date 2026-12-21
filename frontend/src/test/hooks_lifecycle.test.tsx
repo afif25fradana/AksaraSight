@@ -1,7 +1,7 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, waitFor, act } from '@testing-library/react';
-import { ToastProvider, useToastContext } from '../context/ToastContext';
+import { ToastProvider, useToastState } from '../context/ToastContext';
 import { useDownloads } from '../hooks/useDownloads';
 import { useServerStatus } from '../hooks/useServerStatus';
 import { useSettings } from '../hooks/useSettings';
@@ -471,7 +471,7 @@ describe('Hook Lifecycle & Async IPC Races', () => {
     const { result } = renderHook(
       () => ({
         queue: useExtractionQueue(100),
-        toasts: useToastContext().toasts,
+        toasts: useToastState(),
       }),
       { wrapper }
     );
@@ -609,7 +609,7 @@ describe('Hook Lifecycle & Async IPC Races', () => {
     const { result } = renderHook(
       () => ({
         downloads: useDownloads(),
-        toasts: useToastContext().toasts,
+        toasts: useToastState(),
       }),
       { wrapper }
     );

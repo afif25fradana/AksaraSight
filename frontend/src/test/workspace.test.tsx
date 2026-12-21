@@ -1291,7 +1291,7 @@ describe('Workspace Components', () => {
             },
           ]);
         default:
-          return Promise.resolve(null);
+          return Promise.reject(new Error(`Unexpected IPC command: ${cmd}`));
       }
     });
 

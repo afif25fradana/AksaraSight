@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import App from '../App';
 import { computeTaskbarProgressState } from '../hooks/useDownloads';
 import { ProgressBarStatus, setTaskbarProgress } from '../ipc/window';
@@ -358,7 +358,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
     fireEvent.click(downloadBtn);
 
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
     expect(invokeMock).not.toHaveBeenCalledWith('download_vlm_model', undefined);
     expect(invokeMock).not.toHaveBeenCalledWith('download_layout_model', undefined);
@@ -457,7 +457,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /download/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
 
     act(() => {
@@ -497,7 +497,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /download/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
 
     // Cancel immediately while runtime is still in startingRef window (no progress event yet)
@@ -530,7 +530,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /download/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
 
     act(() => {
@@ -568,7 +568,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /download/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
 
     act(() => {
@@ -709,7 +709,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /^download$/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
   });
 
@@ -804,7 +804,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /^download$/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
   });
 
@@ -815,7 +815,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /^download$/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
 
     vi.useFakeTimers();
@@ -898,7 +898,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /^download$/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
 
     vi.useFakeTimers();
@@ -961,7 +961,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /^download$/i }));
     await waitFor(() => {
-      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda', force: undefined });
+      expect(invokeMock).toHaveBeenCalledWith('download_runtime', { backend: 'cuda' });
     });
 
     vi.useFakeTimers();
@@ -995,5 +995,65 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
     expect(screen.getByText('8.0 MB/s · Working...')).toBeInTheDocument();
     expect(screen.getByText('4.00 MB · 8.0 MB/s')).toBeInTheDocument();
     expect(screen.queryByText(/\b0%/)).toBeNull();
+  });
+
+  it('surfaces layout_corrupt recovery alerts in SetupView and Settings and invokes download_layout_model on repair', async () => {
+    const corruptReason = 'SHA-256 mismatch for pp_doclayout_v3.onnx';
+    setupDefaultMocks({
+      downloadStatus: () =>
+        Promise.resolve(
+          makeSnapshot({
+            runtime_installed: { cuda: false, vulkan: false, cpu: false },
+            vlm_installed: false,
+            layout_installed: true,
+            layout_corrupt: corruptReason,
+          })
+        ),
+    });
+
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(corruptReason);
+    expect(screen.queryByText('Ready')).toBeNull();
+
+    const retryLayoutBtn = screen.getByRole('button', { name: /Retry PP-DocLayoutV3/i });
+    fireEvent.click(retryLayoutBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_layout_model', undefined);
+    });
+
+    // Settle the in-flight layout download before re-triggering repair from Settings
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'layout_model',
+          stage: 'Failed',
+          done: true,
+          error: 'Network interrupted',
+        })
+      );
+    });
+
+    // Open Settings and verify ManagedArtifactsSection exposes repair controls
+    const setupRegion = screen.getByRole('region', { name: 'Model setup' });
+    fireEvent.click(within(setupRegion).getByRole('button', { name: 'Settings' }));
+    await waitFor(() => {
+      expect(screen.getByText('Corrupt (Repair Required)')).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText('Existing ONNX weights failed validation and must be repaired.')
+    ).toBeInTheDocument();
+
+    const repairBtn = screen.getByRole('button', { name: 'Repair Layout Model' });
+    fireEvent.click(repairBtn);
+
+    await waitFor(() => {
+      expect(
+        invokeMock.mock.calls.filter(([cmd]) => cmd === 'download_layout_model')
+      ).toHaveLength(2);
+    });
   });
 });

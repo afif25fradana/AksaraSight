@@ -5,13 +5,21 @@ import App from '../App';
 import { ToastProvider, useToastContext, useToastState } from '../context/ToastContext';
 import { useServerStatus } from '../hooks/useServerStatus';
 import { saveExportDialog } from '../ipc/dialogs';
+import tauriConf from '../../../src-tauri/tauri.conf.json';
 
 const invokeMock = vi.fn();
 const listenHandlers: Record<string, Set<(ev: { payload: unknown }) => void>> = {};
 const dragDropHandlers = new Set<(ev: { payload: unknown }) => void>();
-let listenerDelayMs = 0;
+let deferListeners = false;
+const pendingListenerResolvers: Array<() => void> = [];
 const openDialogMock = vi.fn();
 const saveDialogMock = vi.fn();
+
+function flushDeferredListeners() {
+  while (pendingListenerResolvers.length > 0) {
+    pendingListenerResolvers.shift()?.();
+  }
+}
 
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
@@ -19,8 +27,10 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 vi.mock('@tauri-apps/api/event', () => ({
   listen: vi.fn(async (event: string, cb: (ev: { payload: unknown }) => void) => {
-    if (listenerDelayMs > 0) {
-      await new Promise((resolve) => setTimeout(resolve, listenerDelayMs));
+    if (deferListeners) {
+      await new Promise<void>((resolve) => {
+        pendingListenerResolvers.push(resolve);
+      });
     }
     if (!listenHandlers[event]) {
       listenHandlers[event] = new Set();
@@ -35,8 +45,10 @@ vi.mock('@tauri-apps/api/event', () => ({
 vi.mock('@tauri-apps/api/webviewWindow', () => ({
   getCurrentWebviewWindow: () => ({
     onDragDropEvent: async (cb: (ev: { payload: unknown }) => void) => {
-      if (listenerDelayMs > 0) {
-        await new Promise((resolve) => setTimeout(resolve, listenerDelayMs));
+      if (deferListeners) {
+        await new Promise<void>((resolve) => {
+          pendingListenerResolvers.push(resolve);
+        });
       }
       dragDropHandlers.add(cb);
       return () => {
@@ -71,7 +83,8 @@ describe('App Tauri IPC Integration', () => {
     saveDialogMock.mockReset();
     for (const k of Object.keys(listenHandlers)) delete listenHandlers[k];
     dragDropHandlers.clear();
-    listenerDelayMs = 0;
+    deferListeners = false;
+    pendingListenerResolvers.length = 0;
 
     invokeMock.mockImplementation((cmd: string, args?: unknown) => {
       switch (cmd) {
@@ -282,7 +295,7 @@ describe('App Tauri IPC Integration', () => {
   });
 
   it('cleans up async Tauri listeners under StrictMode without duplicating drag-drop', async () => {
-    listenerDelayMs = 5;
+    deferListeners = true;
     render(
       <StrictMode>
         <App />
@@ -290,14 +303,17 @@ describe('App Tauri IPC Integration', () => {
     );
 
     await waitFor(() => {
-      expect(dragDropHandlers.size).toBeGreaterThan(0);
-    });
-    // Allow delayed listener promises from mount 1 and mount 2 to settle
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(pendingListenerResolvers.length).toBeGreaterThan(0);
     });
 
-    expect(dragDropHandlers.size).toBe(1);
+    await act(async () => {
+      flushDeferredListeners();
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(dragDropHandlers.size).toBe(1);
+    });
 
     await act(async () => {
       emitDragDropEvent({
@@ -761,5 +777,31 @@ describe('App Tauri IPC Integration', () => {
         'true'
       );
     });
+  });
+
+  it('enforces hardened CSP directives in tauri.conf.json without img-src data: or blob:', () => {
+    const csp = tauriConf.app.security.csp;
+    const directives = new Map(
+      csp
+        .split(';')
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => {
+          const [name, ...values] = part.split(/\s+/);
+          return [name, values] as const;
+        })
+    );
+
+    expect(directives.get('base-uri')).toEqual(["'self'"]);
+    expect(directives.get('form-action')).toEqual(["'none'"]);
+    expect(directives.get('frame-ancestors')).toEqual(["'none'"]);
+    expect(directives.get('object-src')).toEqual(["'none'"]);
+    expect(directives.get('style-src')).toEqual(["'self'", "'unsafe-inline'"]);
+
+    const imgSrc = directives.get('img-src') ?? [];
+    expect(imgSrc).toContain("'self'");
+    expect(imgSrc).toContain('http://aksara.localhost');
+    expect(imgSrc).not.toContain('data:');
+    expect(imgSrc).not.toContain('blob:');
   });
 });

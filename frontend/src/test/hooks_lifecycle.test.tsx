@@ -621,4 +621,235 @@ describe('Hook Lifecycle & Async IPC Races', () => {
 
     warnSpy.mockRestore();
   });
+
+  it('handles start_server and stop_server success/failure paths and live server-status transitions', async () => {
+    let failNextStart = false;
+    let failNextStop = false;
+
+    invokeMock.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'get_server_status':
+          return Promise.resolve({
+            status: 'OFFLINE',
+            message: 'Offline',
+            endpoint: 'http://127.0.0.1:8080/v1',
+            pid: null,
+            recent_logs: [],
+          });
+        case 'start_server':
+          if (failNextStart) {
+            return Promise.reject(new Error('Port 8080 already in use'));
+          }
+          return Promise.resolve({
+            status: 'READY',
+            message: 'Ready',
+            endpoint: 'http://127.0.0.1:8080/v1',
+            pid: 5150,
+            recent_logs: [],
+          });
+        case 'stop_server':
+          if (failNextStop) {
+            return Promise.reject(new Error('Process terminate denied'));
+          }
+          return Promise.resolve({
+            status: 'OFFLINE',
+            message: 'Stopped',
+            endpoint: 'http://127.0.0.1:8080/v1',
+            pid: null,
+            recent_logs: [],
+          });
+        default:
+          return Promise.reject(new Error(`Unexpected IPC command: ${cmd}`));
+      }
+    });
+
+    const { result, rerender } = renderHook(
+      ({ activeJob }: { activeJob: string | null }) => ({
+        server: useServerStatus(activeJob),
+        toasts: useToastState(),
+      }),
+      { wrapper, initialProps: { activeJob: null as string | null } }
+    );
+
+    await waitFor(() => expect(result.current.server.serverStatus?.status).toBe('OFFLINE'));
+    expect(result.current.server.isEngineOnline).toBe(false);
+
+    // start_server failure resets transition and surfaces error toast
+    failNextStart = true;
+    await act(async () => {
+      await result.current.server.handleToggleServer();
+    });
+    expect(result.current.server.isTransitioning).toBe(false);
+    expect(result.current.server.isEngineOnline).toBe(false);
+    expect(
+      result.current.toasts.some(
+        (t) => t.type === 'error' && t.message.includes('Port 8080 already in use')
+      )
+    ).toBe(true);
+
+    // start_server success transitions to READY
+    failNextStart = false;
+    await act(async () => {
+      await result.current.server.handleToggleServer();
+    });
+    expect(result.current.server.serverStatus?.status).toBe('READY');
+    expect(result.current.server.isEngineOnline).toBe(true);
+    expect(result.current.server.isTransitioning).toBe(false);
+
+    // Stopping while an extraction is running is blocked with warning toast
+    rerender({ activeJob: 'doc-running' });
+    await act(async () => {
+      await result.current.server.handleToggleServer();
+    });
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'stop_server')).toHaveLength(0);
+    expect(
+      result.current.toasts.some(
+        (t) => t.type === 'warning' && t.message.includes('Cannot stop engine')
+      )
+    ).toBe(true);
+
+    // stop_server failure resets transition and surfaces error toast
+    rerender({ activeJob: null });
+    failNextStop = true;
+    await act(async () => {
+      await result.current.server.handleToggleServer();
+    });
+    expect(result.current.server.isTransitioning).toBe(false);
+    expect(result.current.server.serverStatus?.status).toBe('READY');
+    expect(
+      result.current.toasts.some(
+        (t) => t.type === 'error' && t.message.includes('Process terminate denied')
+      )
+    ).toBe(true);
+
+    // stop_server success transitions back to OFFLINE
+    failNextStop = false;
+    await act(async () => {
+      await result.current.server.handleToggleServer();
+    });
+    expect(result.current.server.serverStatus?.status).toBe('OFFLINE');
+    expect(result.current.server.isEngineOnline).toBe(false);
+
+    // Live server-status events drive ERROR and READY states deterministically
+    act(() => {
+      emitListenEvent('server-status', {
+        status: 'ERROR',
+        message: 'CUDA out of memory',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: null,
+        recent_logs: ['OOM'],
+      });
+    });
+    expect(result.current.server.serverStatus?.status).toBe('ERROR');
+    expect(result.current.server.serverStatus?.message).toBe('CUDA out of memory');
+    expect(result.current.server.isEngineOnline).toBe(false);
+  });
+
+  it('merges page-extracted payloads into matching documents and routes extraction-finished statuses to toasts', async () => {
+    const initialDoc: DocumentItem = {
+      id: 'doc-ev-1',
+      name: 'contract.pdf',
+      path: 'C:\\docs\\contract.pdf',
+      pages: 2,
+      processedPages: 0,
+      currentPage: 1,
+      size: '240 KB',
+      status: 'Processing',
+      statusNote: null,
+      extractedText: '',
+      pagesData: {},
+      promptMode: 'text',
+      queuePosition: 1,
+    };
+
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === 'list_documents') return Promise.resolve([initialDoc]);
+      return Promise.reject(new Error(`Unexpected IPC command: ${cmd}`));
+    });
+
+    const { result } = renderHook(
+      () => ({
+        queue: useExtractionQueue(100),
+        toasts: useToastState(),
+      }),
+      { wrapper }
+    );
+
+    await waitFor(() => expect(result.current.queue.documents).toHaveLength(1));
+
+    // Emit page-extracted for matching doc and verify processedPages + pagesData update
+    act(() => {
+      emitListenEvent('page-extracted', {
+        doc_id: 'doc-ev-1',
+        page_num: 1,
+        page: {
+          pageNumber: 1,
+          text: '# Clause 1',
+          isTruncated: false,
+          error: null,
+          status: 'SUCCESS',
+          latency: 0.42,
+          tokens: 18,
+        },
+      });
+      // Unrelated doc_id must be ignored without corrupting tracked documents
+      emitListenEvent('page-extracted', {
+        doc_id: 'doc-unknown',
+        page_num: 1,
+        page: {
+          pageNumber: 1,
+          text: 'Ignored',
+          isTruncated: false,
+          error: null,
+          status: 'SUCCESS',
+          latency: 0.1,
+          tokens: 2,
+        },
+      });
+    });
+
+    expect(result.current.queue.documents[0].processedPages).toBe(1);
+    expect(result.current.queue.documents[0].pagesData[1]?.text).toBe('# Clause 1');
+
+    // Verify extraction-finished status routing: Done, Done with notice, Truncated, Failed
+    act(() => {
+      emitListenEvent('extraction-finished', { doc_id: 'doc-ev-1', status: 'Done', error: null });
+      emitListenEvent('extraction-finished', {
+        doc_id: 'doc-ev-1',
+        status: 'Done',
+        error: 'Fallback to single-stage OCR',
+      });
+      emitListenEvent('extraction-finished', {
+        doc_id: 'doc-ev-1',
+        status: 'Truncated',
+        error: 'Max tokens reached on page 2',
+      });
+      emitListenEvent('extraction-finished', {
+        doc_id: 'doc-ev-1',
+        status: 'Failed',
+        error: 'Engine crashed mid-page',
+      });
+    });
+
+    expect(
+      result.current.toasts.some(
+        (t) => t.type === 'success' && t.message === 'Document extraction completed'
+      )
+    ).toBe(true);
+    expect(
+      result.current.toasts.some(
+        (t) => t.type === 'warning' && t.message.includes('Fallback to single-stage OCR')
+      )
+    ).toBe(true);
+    expect(
+      result.current.toasts.some(
+        (t) => t.type === 'warning' && t.message.includes('Max tokens reached on page 2')
+      )
+    ).toBe(true);
+    expect(
+      result.current.toasts.some(
+        (t) => t.type === 'error' && t.message.includes('Engine crashed mid-page')
+      )
+    ).toBe(true);
+  });
 });

@@ -1,0 +1,267 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    name: Build Windows x64 NSIS Installer
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate version parity and extract changelog
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tauriConf = Get-Content -Path 'src-tauri/tauri.conf.json' -Raw | ConvertFrom-Json
+          $tauriVersion = [string]$tauriConf.version
+
+          $cargoVersion = ''
+          $inPackage = $false
+          foreach ($line in Get-Content -Path 'src-tauri/Cargo.toml') {
+            if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+              $inPackage = ($Matches[1].Trim() -eq 'package')
+              continue
+            }
+            if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"\s*(?:#.*)?$') {
+              $cargoVersion = $Matches[1]
+              break
+            }
+          }
+
+          $pkgJson = Get-Content -Path 'frontend/package.json' -Raw | ConvertFrom-Json
+          $pkgVersion = [string]$pkgJson.version
+
+          if ([string]::IsNullOrWhiteSpace($tauriVersion) -or [string]::IsNullOrWhiteSpace($cargoVersion) -or [string]::IsNullOrWhiteSpace($pkgVersion)) {
+            Write-Error "Missing version in one or more manifests: tauri.conf.json='$tauriVersion', Cargo.toml='$cargoVersion', package.json='$pkgVersion'."
+            exit 1
+          }
+          if ($tauriVersion -ne $cargoVersion -or $tauriVersion -ne $pkgVersion) {
+            Write-Error "Version mismatch: tauri.conf.json='$tauriVersion', Cargo.toml='$cargoVersion', package.json='$pkgVersion'."
+            exit 1
+          }
+          $version = $tauriVersion
+
+          if ($env:EVENT_NAME -eq 'push') {
+            if ([string]::IsNullOrWhiteSpace($env:REF_NAME) -or -not $env:REF_NAME.StartsWith('v') -or $env:REF_NAME.Substring(1) -ne $version) {
+              Write-Error "Tag '$($env:REF_NAME)' does not match manifest version '$version'."
+              exit 1
+            }
+            $tag = $env:REF_NAME
+          } elseif ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $tag = "v$version"
+          } else {
+            Write-Error "Unsupported event '$($env:EVENT_NAME)'."
+            exit 1
+          }
+
+          if (-not (Test-Path -Path 'CHANGELOG.md' -PathType Leaf)) {
+            Write-Error 'CHANGELOG.md not found.'
+            exit 1
+          }
+
+          $headingPattern = '^## \[' + [regex]::Escape($version) + '\](?:\s+-\s+.*)?$'
+          $capturing = $false
+          $foundHeading = $false
+          $sectionLines = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in Get-Content -Path 'CHANGELOG.md') {
+            if (-not $capturing) {
+              if ($line -match $headingPattern) {
+                $capturing = $true
+                $foundHeading = $true
+              }
+              continue
+            }
+            if ($line -match '^## ') {
+              break
+            }
+            $sectionLines.Add($line)
+          }
+
+          if (-not $foundHeading) {
+            Write-Error "CHANGELOG.md is missing a section for version '$version'."
+            exit 1
+          }
+          while ($sectionLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($sectionLines[0])) {
+            $sectionLines.RemoveAt(0)
+          }
+          while ($sectionLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($sectionLines[$sectionLines.Count - 1])) {
+            $sectionLines.RemoveAt($sectionLines.Count - 1)
+          }
+          if ($sectionLines.Count -eq 0) {
+            Write-Error "CHANGELOG.md section for version '$version' is empty."
+            exit 1
+          }
+
+          $notes = ($sectionLines -join "`n")
+          if ($notes -notmatch 'SmartScreen' -or $notes -notmatch 'SHA256SUMS\.txt') {
+            $verificationNote = @(
+              ''
+              '### Verification & SmartScreen Note'
+              ''
+              'This Windows installer is unsigned. If Windows SmartScreen warns about an unrecognized app, select **More info** and then **Run anyway**.'
+              ''
+              'Verify the installer checksum against `SHA256SUMS.txt` before running:'
+              ''
+              '```powershell'
+              "Get-FileHash .\AksaraSight_${version}_x64-setup.exe -Algorithm SHA256"
+              '```'
+            ) -join "`n"
+            $notes = $notes + "`n" + $verificationNote
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $notesPath = Join-Path (Get-Location) 'release-notes.md'
+          [System.IO.File]::WriteAllText($notesPath, ($notes -replace "`r`n", "`n") + "`n", $utf8NoBom)
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "frontend/package-lock.json"
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "src-tauri -> target"
+          save-if: ${{ github.event_name == 'push' }}
+
+      - name: Cache staged native DLLs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src-tauri/resources
+          key: ${{ runner.os }}-native-dlls-${{ hashFiles('scripts/stage_native_dlls.ps1') }}
+
+      - name: Stage native runtime DLLs
+        run: pwsh -NoProfile -File scripts/stage_native_dlls.ps1
+
+      - name: Install Tauri CLI v2
+        uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          tool: tauri-cli@2.13.1
+
+      - name: Build Windows x64 NSIS installer
+        run: cargo tauri build --bundles nsis -- --locked
+
+      - name: Stage release assets and generate SHA256SUMS.txt
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $bundleDir = 'src-tauri/target/release/bundle/nsis'
+          $installers = @(Get-ChildItem -Path $bundleDir -Filter '*-setup.exe' -File)
+          if ($installers.Count -ne 1) {
+            Write-Error "Expected exactly 1 NSIS installer in '$bundleDir', found $($installers.Count)."
+            exit 1
+          }
+
+          $installer = $installers[0]
+          if (-not $installer.Name.Contains($env:EXPECTED_VERSION)) {
+            Write-Error "Installer filename '$($installer.Name)' does not contain expected version '$($env:EXPECTED_VERSION)'."
+            exit 1
+          }
+
+          $artifactsDir = Join-Path (Get-Location) 'release-artifacts'
+          New-Item -ItemType Directory -Path $artifactsDir -Force | Out-Null
+          Copy-Item -Path $installer.FullName -Destination (Join-Path $artifactsDir $installer.Name)
+          Copy-Item -Path 'release-notes.md' -Destination (Join-Path $artifactsDir 'release-notes.md')
+
+          $hash = (Get-FileHash -Path (Join-Path $artifactsDir $installer.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $artifactsDir 'SHA256SUMS.txt'), "$hash  $($installer.Name)`n", $utf8NoBom)
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: AksaraSight-${{ steps.meta.outputs.version }}-windows-x64-nsis
+          path: release-artifacts/
+          retention-days: 14
+          if-no-files-found: error
+
+  publish-draft-release:
+    name: Publish Draft GitHub Release
+    runs-on: windows-latest
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: AksaraSight-${{ needs.build.outputs.version }}-windows-x64-nsis
+          path: release-artifacts
+
+      - name: Create Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $installers = @(Get-ChildItem -Path 'release-artifacts' -Filter '*-setup.exe' -File)
+          if ($installers.Count -ne 1) {
+            Write-Error "Expected exactly 1 installer in 'release-artifacts', found $($installers.Count)."
+            exit 1
+          }
+
+          $checksumFile = Join-Path 'release-artifacts' 'SHA256SUMS.txt'
+          $notesFile = Join-Path 'release-artifacts' 'release-notes.md'
+          if (-not (Test-Path -Path $checksumFile -PathType Leaf)) {
+            Write-Error "Missing '$checksumFile'."
+            exit 1
+          }
+          if (-not (Test-Path -Path $notesFile -PathType Leaf)) {
+            Write-Error "Missing '$notesFile'."
+            exit 1
+          }
+
+          gh release create $env:RELEASE_TAG $installers[0].FullName $checksumFile --repo $env:GH_REPO --draft --verify-tag --title "AksaraSight v$env:RELEASE_VERSION" --notes-file $notesFile
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }

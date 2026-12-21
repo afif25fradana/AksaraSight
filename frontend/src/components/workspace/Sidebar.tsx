@@ -296,7 +296,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     className={`group relative rounded-xl transition-colors ${
                       isSelected
                         ? 'bg-white/[0.07] text-[#F3F3F3]'
-                        : 'text-white/70 hover:bg-white/[0.04] hover:text-[#F3F3F3]'
+                        : 'text-white/70 hover:bg-white/[0.04] focus-within:bg-white/[0.04] hover:text-[#F3F3F3]'
                     }`}
                   >
                     <div className="flex items-center gap-2 px-2.5 py-2">
@@ -319,44 +319,62 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </span>
                       </button>
 
-                      <div className="flex items-center gap-2 shrink-0">
-                        {doc.status === 'Waiting' && (
-                          <button
-                            type="button"
-                            onClick={() => onCancelWait(doc.id)}
-                            aria-label={`Cancel wait for ${doc.name}`}
-                            className="min-h-6 text-[11px] font-medium text-white/55 hover:text-red-400 px-1.5 py-0.5 rounded-md hover:bg-red-500/10 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
-                          >
-                            Cancel wait
-                          </button>
-                        )}
+                      {(doc.status === 'Waiting' || doc.status === 'Failed') && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          {doc.status === 'Waiting' && (
+                            <button
+                              type="button"
+                              onClick={() => onCancelWait(doc.id)}
+                              aria-label={`Cancel wait for ${doc.name}`}
+                              className="min-h-6 text-[11px] font-medium text-white/55 hover:text-red-400 px-1.5 py-0.5 rounded-md hover:bg-red-500/10 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                            >
+                              Cancel wait
+                            </button>
+                          )}
 
-                        {doc.status === 'Failed' && (
-                          <button
-                            type="button"
-                            onClick={() => onRetryDoc(doc.id)}
-                            aria-label={`Retry ${doc.name}`}
-                            className="min-h-6 text-[11px] font-medium text-red-300 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-red-500/15 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
-                          >
-                            Retry
-                          </button>
-                        )}
+                          {doc.status === 'Failed' && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => onRetryDoc(doc.id)}
+                                aria-label={`Retry ${doc.name}`}
+                                className="min-h-6 text-[11px] font-medium text-red-300 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-red-500/15 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                              >
+                                Retry
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onRemoveDoc(doc.id)}
+                                aria-label={`Remove ${doc.name}`}
+                                className="min-h-6 text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer transition-colors text-red-300/80 hover:text-red-300 hover:bg-red-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                              >
+                                Remove
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      )}
 
-                        {doc.status !== 'Processing' && doc.status !== 'Waiting' && (
-                          <button
-                            type="button"
-                            onClick={() => onRemoveDoc(doc.id)}
-                            aria-label={`Remove ${doc.name}`}
-                            className={`min-h-6 text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer transition-opacity focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 ${
-                              doc.status === 'Failed'
-                                ? 'text-red-300/80 hover:text-red-300 hover:bg-red-500/15 opacity-100'
-                                : 'text-white/55 hover:text-red-400 hover:bg-red-500/10 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100'
+                      {doc.status !== 'Processing' &&
+                        doc.status !== 'Waiting' &&
+                        doc.status !== 'Failed' && (
+                          <div
+                            className={`pointer-events-none absolute inset-y-0 right-0 flex items-center pl-6 pr-2 rounded-r-xl opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity ${
+                              isSelected
+                                ? 'bg-gradient-to-l from-[#222222] via-[#222222]/95 to-transparent'
+                                : 'bg-gradient-to-l from-[#1B1B1B] via-[#1B1B1B]/95 to-transparent'
                             }`}
                           >
-                            Remove
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => onRemoveDoc(doc.id)}
+                              aria-label={`Remove ${doc.name}`}
+                              className="pointer-events-auto min-h-6 text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer text-white/60 hover:text-red-400 hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 transition-colors"
+                            >
+                              Remove
+                            </button>
+                          </div>
                         )}
-                      </div>
                     </div>
 
                     {doc.status === 'Processing' && (

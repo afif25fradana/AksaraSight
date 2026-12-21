@@ -1313,4 +1313,266 @@ describe('Workspace Components', () => {
     fireEvent.click(backdrop);
     expect(screen.queryByRole('dialog', { name: /Document preview: lightbox\.pdf/i })).toBeNull();
   });
+
+  it('renders SegmentedControl with jsdom fallback, ResizeObserver guard, and sliding indicator on measured layouts', () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: undefined,
+    });
+
+    try {
+      // 1. Default jsdom (offsetWidth === 0) & ResizeObserver === undefined
+      const { container, unmount } = render(
+        <ExtractedTextPanel
+          document={sampleDoc}
+          runningJobDocId={null}
+          isEngineOnline={true}
+          selectedDpi={150}
+          onDpiChange={vi.fn()}
+          onStartEngine={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onExportDocument={vi.fn()}
+          onRunDocumentExtraction={vi.fn()}
+          onCancelExtraction={vi.fn()}
+        />
+      );
+
+      const formattedTab = screen.getByRole('tab', { name: 'Formatted Preview' });
+      expect(container.querySelector('[data-segmented-indicator]')).toBeNull();
+      expect(formattedTab.className).toContain('bg-white/[0.10]');
+      unmount();
+
+      // 2. Measured layout: mock offsetWidth/offsetLeft/offsetHeight/offsetTop on role="tab" buttons
+      const widthSpy = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (
+        this: HTMLElement
+      ) {
+        if (this.getAttribute('role') === 'tab') {
+          return this.id === 'preview-tab-formatted' ? 88 : 56;
+        }
+        return 0;
+      });
+      const leftSpy = vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(function (
+        this: HTMLElement
+      ) {
+        if (this.getAttribute('role') === 'tab') {
+          return this.id === 'preview-tab-formatted' ? 2 : 92;
+        }
+        return 0;
+      });
+      const heightSpy = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (
+        this: HTMLElement
+      ) {
+        return this.getAttribute('role') === 'tab' ? 28 : 0;
+      });
+      const topSpy = vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (
+        this: HTMLElement
+      ) {
+        return this.getAttribute('role') === 'tab' ? 2 : 0;
+      });
+
+      try {
+        const measured = render(
+          <ExtractedTextPanel
+            document={sampleDoc}
+            runningJobDocId={null}
+            isEngineOnline={true}
+            selectedDpi={150}
+            onDpiChange={vi.fn()}
+            onStartEngine={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onExportDocument={vi.fn()}
+            onRunDocumentExtraction={vi.fn()}
+            onCancelExtraction={vi.fn()}
+          />
+        );
+
+        const indicator = measured.container.querySelector(
+          '[data-segmented-indicator]'
+        ) as HTMLElement | null;
+        expect(indicator).not.toBeNull();
+        expect(indicator).toHaveAttribute('aria-hidden', 'true');
+        expect(indicator?.className).toContain('transition-none');
+        expect(indicator?.style.width).toBe('88px');
+        expect(indicator?.style.transform).toMatch(/^translate3d\(2px,\s*2px,\s*0(px)?\)$/);
+
+        const rawTab = screen.getByRole('tab', { name: 'Raw Markdown' });
+        fireEvent.click(rawTab);
+
+        expect(indicator?.className).toContain('motion-reduce:transition-none');
+        expect(indicator?.style.width).toBe('56px');
+        expect(indicator?.style.transform).toMatch(/^translate3d\(92px,\s*2px,\s*0(px)?\)$/);
+      } finally {
+        widthSpy.mockRestore();
+        leftSpy.mockRestore();
+        heightSpy.mockRestore();
+        topSpy.mockRestore();
+      }
+    } finally {
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        configurable: true,
+        writable: true,
+        value: originalResizeObserver,
+      });
+    }
+  });
+
+  it('preserves SegmentedControl sliding transition when spec-compliant ResizeObserver fires synchronously on observe', () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    class SyncInitialResizeObserver {
+      private callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        this.callback([{ target } as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: SyncInitialResizeObserver,
+    });
+
+    const widthSpy = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (
+      this: HTMLElement
+    ) {
+      if (this.getAttribute('role') === 'tab') {
+        return this.id === 'preview-tab-formatted' ? 88 : 56;
+      }
+      return 0;
+    });
+    const leftSpy = vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(function (
+      this: HTMLElement
+    ) {
+      if (this.getAttribute('role') === 'tab') {
+        return this.id === 'preview-tab-formatted' ? 2 : 92;
+      }
+      return 0;
+    });
+    const heightSpy = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (
+      this: HTMLElement
+    ) {
+      return this.getAttribute('role') === 'tab' ? 28 : 0;
+    });
+    const topSpy = vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (
+      this: HTMLElement
+    ) {
+      return this.getAttribute('role') === 'tab' ? 2 : 0;
+    });
+
+    try {
+      const { container } = render(
+        <ExtractedTextPanel
+          document={sampleDoc}
+          runningJobDocId={null}
+          isEngineOnline={true}
+          selectedDpi={150}
+          onDpiChange={vi.fn()}
+          onStartEngine={vi.fn()}
+          onOpenSettings={vi.fn()}
+          onExportDocument={vi.fn()}
+          onRunDocumentExtraction={vi.fn()}
+          onCancelExtraction={vi.fn()}
+        />
+      );
+
+      const indicator = container.querySelector('[data-segmented-indicator]') as HTMLElement | null;
+      expect(indicator).not.toBeNull();
+      expect(indicator?.classList.contains('transition-none')).toBe(true);
+
+      const rawTab = screen.getByRole('tab', { name: 'Raw Markdown' });
+      fireEvent.click(rawTab);
+
+      expect(indicator?.classList.contains('transition-[transform,width,height]')).toBe(true);
+      expect(indicator?.classList.contains('duration-[190ms]')).toBe(true);
+      expect(indicator?.classList.contains('ease-tactile')).toBe(true);
+      expect(indicator?.classList.contains('motion-reduce:transition-none')).toBe(true);
+      expect(indicator?.classList.contains('transition-none')).toBe(false);
+      expect(indicator?.style.width).toBe('56px');
+      expect(indicator?.style.transform).toMatch(/^translate3d\(92px,\s*2px,\s*0(px)?\)$/);
+    } finally {
+      widthSpy.mockRestore();
+      leftSpy.mockRestore();
+      heightSpy.mockRestore();
+      topSpy.mockRestore();
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        configurable: true,
+        writable: true,
+        value: originalResizeObserver,
+      });
+    }
+  });
+
+  it('renders unified bottom floating dock in DocumentPreviewPanel variant="expanded" with pb-20 clearance and intact controls', () => {
+    const onPageChange = vi.fn();
+    const { container } = render(
+      <DocumentPreviewPanel
+        variant="expanded"
+        document={sampleDoc}
+        onPageChange={onPageChange}
+      />
+    );
+
+    const dock = screen.getByRole('toolbar', { name: 'Document preview controls' });
+    expect(dock).toBeInTheDocument();
+    expect(container.querySelector('.h-11')).toBeNull();
+    expect(container.querySelector('.pb-20')).not.toBeNull();
+    expect(within(dock).getByText('1 / 2')).toBeInTheDocument();
+
+    const prevBtn = within(dock).getByRole('button', { name: 'Previous' });
+    const nextBtn = within(dock).getByRole('button', { name: 'Next' });
+    const zoomOutBtn = within(dock).getByRole('button', { name: 'Zoom out' });
+    const zoomInBtn = within(dock).getByRole('button', { name: 'Zoom in' });
+    const fitBtn = within(dock).getByRole('button', { name: 'Fit' });
+
+    expect(prevBtn).toBeDisabled();
+    fireEvent.click(nextBtn);
+    expect(onPageChange).toHaveBeenCalledWith(2);
+
+    expect(within(dock).getByLabelText('Current zoom level 100%')).toBeInTheDocument();
+    fireEvent.click(zoomInBtn);
+    expect(within(dock).getByLabelText('Current zoom level 125%')).toBeInTheDocument();
+    const zoomWrapper = container.querySelector('[style*="width: 125%"]') as HTMLElement | null;
+    expect(zoomWrapper).not.toBeNull();
+    expect(zoomWrapper?.className).toContain('mx-auto');
+
+    fireEvent.click(fitBtn);
+    expect(within(dock).getByLabelText('Current zoom level 100%')).toBeInTheDocument();
+    fireEvent.click(zoomOutBtn);
+    expect(within(dock).getByLabelText('Current zoom level 75%')).toBeInTheDocument();
+  });
+
+  it('places @container on ExtractedTextPanel toolbar wrapper (not root section) and keeps Cancel extraction non-wrapping', () => {
+    render(
+      <ExtractedTextPanel
+        document={{ ...sampleDoc, status: 'Processing' }}
+        runningJobDocId={sampleDoc.id}
+        isEngineOnline={true}
+        selectedDpi={150}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportDocument={vi.fn()}
+        onRunDocumentExtraction={vi.fn()}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+
+    const section = screen.getByLabelText('Extracted text editor');
+    expect(section.className).not.toContain('@container');
+
+    const toolbar = section.firstElementChild as HTMLElement | null;
+    expect(toolbar).not.toBeNull();
+    expect(toolbar?.className).toContain('@container');
+    expect(toolbar?.className).not.toContain('overflow-hidden');
+    expect(toolbar?.className).not.toContain('overflow-x-auto');
+
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel extraction' });
+    expect(cancelBtn.className).toContain('whitespace-nowrap');
+  });
 });

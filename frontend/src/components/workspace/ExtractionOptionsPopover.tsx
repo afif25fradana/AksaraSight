@@ -150,31 +150,34 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
         ref={triggerButtonRef}
         type="button"
         onClick={onToggleOpen}
-        className="h-8 px-2.5 bg-white/[0.04] hover:bg-white/[0.08] text-[#F3F3F3] rounded-md text-xs font-medium flex items-center gap-1.5 border border-white/8 active:scale-[0.98] transition-all duration-100 ease-out cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+        className="h-8 px-2 bg-white/[0.04] hover:bg-white/[0.08] text-[#F3F3F3] rounded-md text-xs font-medium flex items-center gap-1 border border-white/[0.08] whitespace-nowrap active:scale-[0.98] transition-all duration-100 ease-out cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
         title="Extraction Options (Target Mode & Scan Detail)"
         aria-haspopup="dialog"
         aria-expanded={isOpen}
         aria-label="Extraction Options"
       >
-        <SlidersHorizontal className="w-3.5 h-3.5 text-[#3B82F6]" aria-hidden="true" />
-        <span className="font-semibold">{activeMode?.shortLabel || 'Full Document'}</span>
-        <span className="text-2xs font-mono px-1.5 py-0.5 rounded-sm bg-white/5 text-[#A6A6A6] border border-white/8">
-          {currentDpi} DPI
+        <SlidersHorizontal className="w-3.5 h-3.5 text-[#3B82F6] shrink-0" aria-hidden="true" />
+        <span className="font-semibold max-w-[96px] @[640px]:max-w-none truncate">
+          {activeMode?.shortLabel || 'Full Document'}
         </span>
-        <ChevronDown className="w-3 h-3 text-[#A6A6A6]" aria-hidden="true" />
+        <span className="text-2xs font-mono px-1.5 py-0.5 rounded-sm bg-white/5 text-[#A6A6A6] border border-white/[0.08] shrink-0">
+          {currentDpi}
+          <span className="hidden @[560px]:inline"> DPI</span>
+        </span>
+        <ChevronDown className="w-3 h-3 text-[#A6A6A6] shrink-0" aria-hidden="true" />
       </button>
 
       {isOpen && (
         <div
-          className="absolute left-0 top-9 w-[290px] bg-[#1E1E1E] rounded-lg border border-white/10 shadow-[0_8px_16px_rgba(0,0,0,0.36)] py-1.5 z-30 text-[13px] origin-top-left animate-dropdown"
+          className="absolute left-0 top-9 w-[290px] bg-[#1E1E1E] rounded-lg border border-white/[0.08] shadow-popover py-1.5 z-30 text-[13px] origin-top-left animate-dropdown"
           role="dialog"
           aria-modal="false"
           aria-label="Extraction Options"
         >
-          <div className="px-3 py-1 text-2xs font-semibold uppercase tracking-wider text-[#A6A6A6] border-b border-white/8 mb-1">
+          <div className="px-3 py-1 text-2xs font-semibold uppercase tracking-wider text-[#A6A6A6] border-b border-white/[0.08] mb-1">
             EXTRACTION TARGET
           </div>
-          <div role="radiogroup" aria-label="Extraction Target Modes">
+          <div role="radiogroup" aria-label="Extraction Target Modes" className="px-1.5 space-y-0.5">
             {TARGET_MODES.map((tm, idx) => (
               <button
                 key={tm.mode}
@@ -187,7 +190,7 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
                 tabIndex={idx === tabbableModeIdx ? 0 : -1}
                 onClick={() => onSelectMode(tm.mode)}
                 onKeyDown={(e) => handleTargetModeKeyDown(e, idx)}
-                className={`w-full text-left px-3 py-1.5 hover:bg-white/[0.08] flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors ${
+                className={`w-full text-left px-2.5 py-1.5 rounded-md hover:bg-white/[0.08] flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors ${
                   taskMode === tm.mode ? 'bg-[#2563EB]/15' : ''
                 }`}
               >
@@ -202,13 +205,13 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
             ))}
           </div>
 
-          <div className="px-3 pt-2 pb-1 flex items-center justify-between text-2xs font-semibold uppercase tracking-wider text-[#A6A6A6] border-t border-b border-white/8 my-1">
+          <div className="px-3 pt-2 pb-1 flex items-center justify-between text-2xs font-semibold uppercase tracking-wider text-[#A6A6A6] border-t border-b border-white/[0.08] my-1">
             <span>SCAN DETAIL / RESOLUTION</span>
             <span className="font-normal normal-case text-[10px] text-[#93C5FD] font-mono">
               Syncs with Settings
             </span>
           </div>
-          <div role="radiogroup" aria-label="Scan Detail Resolution">
+          <div role="radiogroup" aria-label="Scan Detail Resolution" className="px-1.5 space-y-0.5">
             {RESOLUTION_OPTIONS.map((res, idx) => (
               <button
                 key={res.dpi}
@@ -221,7 +224,7 @@ export const ExtractionOptionsPopover: React.FC<ExtractionOptionsPopoverProps> =
                 tabIndex={idx === tabbableDpiIdx ? 0 : -1}
                 onClick={() => onSelectDpi(res.dpi)}
                 onKeyDown={(e) => handleResolutionKeyDown(e, idx)}
-                className={`w-full text-left px-3 py-1.5 hover:bg-white/[0.08] flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors ${
+                className={`w-full text-left px-2.5 py-1.5 rounded-md hover:bg-white/[0.08] flex items-center justify-between cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors ${
                   currentDpi === res.dpi ? 'bg-[#2563EB]/15' : ''
                 }`}
               >

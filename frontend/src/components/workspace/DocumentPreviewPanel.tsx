@@ -205,129 +205,218 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
         {headerActions && <div className="flex items-center gap-1 shrink-0">{headerActions}</div>}
       </div>
 
-      <div className="h-11 px-3 flex items-center justify-between border-b border-white/[0.06] shrink-0">
-        <div className="flex items-center gap-1">
-          <button
-            disabled={currentPage <= 1}
-            onClick={() => onPageChange(Math.max(1, currentPage - 1))}
-            className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/60 active:scale-[0.96] transition-all duration-100 ease-tactile flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
-            type="button"
-            aria-label="Previous"
-          >
-            <ChevronLeft className="w-4 h-4 leading-none" aria-hidden="true" />
-            <span>Previous</span>
-          </button>
-
-          <span className="text-[12.5px] tabular-nums font-medium px-1.5 text-[#E5E5E5] select-none" aria-live="polite">
-            {currentPage} of {totalPages}
-          </span>
-
-          <button
-            disabled={currentPage >= totalPages}
-            onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
-            className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/60 active:scale-[0.96] transition-all duration-100 ease-tactile flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
-            type="button"
-            aria-label="Next"
-          >
-            <span>Next</span>
-            <ChevronRight className="w-4 h-4 leading-none" aria-hidden="true" />
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1">
-          <div className="inline-flex items-center rounded-lg p-0.5 bg-[#1E1E1E] border border-white/[0.06]">
+      {!isExpanded && (
+        <div className="h-11 px-3 flex items-center justify-between border-b border-white/[0.06] shrink-0">
+          <div className="flex items-center gap-1">
             <button
-              disabled={zoomLevel <= 50}
-              onClick={() => setZoomLevel((prev) => Math.max(prev - 25, 50))}
-              className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
-              title="Zoom out"
-              aria-label="Zoom out"
+              disabled={currentPage <= 1}
+              onClick={() => onPageChange(Math.max(1, currentPage - 1))}
+              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/60 active:scale-[0.96] transition-all duration-100 ease-tactile flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               type="button"
+              aria-label="Previous"
             >
-              <Minus className="w-4 h-4 leading-none" aria-hidden="true" />
+              <ChevronLeft className="w-4 h-4 leading-none" aria-hidden="true" />
+              <span>Previous</span>
             </button>
-            <span
-              className="text-[12px] tabular-nums font-medium text-[#E5E5E5] px-1.5 min-w-[42px] text-center select-none"
-              aria-label={`Current zoom level ${zoomLevel}%`}
-            >
-              {zoomLevel}%
+
+            <span className="text-[12.5px] tabular-nums font-medium px-1.5 text-[#E5E5E5] select-none" aria-live="polite">
+              {currentPage} of {totalPages}
             </span>
+
             <button
-              disabled={zoomLevel >= 200}
-              onClick={() => setZoomLevel((prev) => Math.min(prev + 25, 200))}
-              className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
-              title="Zoom in"
-              aria-label="Zoom in"
+              disabled={currentPage >= totalPages}
+              onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
+              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/60 active:scale-[0.96] transition-all duration-100 ease-tactile flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               type="button"
+              aria-label="Next"
             >
-              <Plus className="w-4 h-4 leading-none" aria-hidden="true" />
+              <span>Next</span>
+              <ChevronRight className="w-4 h-4 leading-none" aria-hidden="true" />
             </button>
           </div>
 
-          <div className="w-px h-3.5 bg-white/[0.08] mx-0.5" aria-hidden="true" />
-
-          <button
-            onClick={() => setZoomLevel(100)}
-            className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] active:scale-90 transition-all duration-100 ease-out flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
-            title="Fit"
-            aria-label="Fit"
-            type="button"
-          >
-            <Maximize2 className="w-3.5 h-3.5 leading-none" aria-hidden="true" />
-            <span>Fit</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="flex-1 p-4 bg-[#121212] overflow-auto min-h-0">
-        <div
-          style={{ width: `${zoomLevel}%` }}
-          className="mx-auto transition-[width] duration-150 flex justify-center"
-        >
-          {effectivePreviewUrl && !imageLoadError ? (
-            <div
-              className={`w-full bg-[#171717] border border-white/[0.06] rounded-xl p-3 flex justify-center min-h-[300px] relative ${
-                isExpanded || zoomLevel > 100 ? '' : 'max-w-[560px]'
-              }`}
-            >
-              {!imageLoaded && (
-                <div
-                  className="absolute inset-3 bg-white/[0.03] rounded-lg flex items-center justify-center animate-pulse"
-                  aria-hidden="true"
-                >
-                  <span className="text-2xs text-white/45 font-mono">Rendering page...</span>
-                </div>
-              )}
-              <img
-                key={retryNonce}
-                ref={imgRef}
-                src={effectivePreviewUrl}
-                alt={`${document.name} page ${currentPage}`}
-                className={`max-w-full h-auto object-contain rounded-lg transition-opacity duration-200 ease-tactile ${
-                  imageLoaded ? 'opacity-100' : 'opacity-0'
-                }`}
-                onLoad={() => setImageLoaded(true)}
-                onError={handleImageError}
-              />
-            </div>
-          ) : (
-            <div
-              role="region"
-              aria-label={`Document preview unavailable for ${document.name}`}
-              className="w-full max-w-[480px] bg-[#1E1E1E]/60 border border-white/[0.06] rounded-xl p-6 text-white/55 text-xs text-center flex flex-col items-center gap-3"
-            >
-              <span>Preview raster could not be loaded.</span>
+          <div className="flex items-center gap-1">
+            <div className="inline-flex items-center rounded-lg p-0.5 bg-[#1E1E1E] border border-white/[0.06]">
               <button
+                disabled={zoomLevel <= 50}
+                onClick={() => setZoomLevel((prev) => Math.max(prev - 25, 50))}
+                className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                title="Zoom out"
+                aria-label="Zoom out"
                 type="button"
-                onClick={handleRetryImage}
-                className="h-7 px-3 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
               >
-                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Retry</span>
+                <Minus className="w-4 h-4 leading-none" aria-hidden="true" />
+              </button>
+              <span
+                className="text-[12px] tabular-nums font-medium text-[#E5E5E5] px-1.5 min-w-[42px] text-center select-none"
+                aria-label={`Current zoom level ${zoomLevel}%`}
+              >
+                {zoomLevel}%
+              </span>
+              <button
+                disabled={zoomLevel >= 200}
+                onClick={() => setZoomLevel((prev) => Math.min(prev + 25, 200))}
+                className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                title="Zoom in"
+                aria-label="Zoom in"
+                type="button"
+              >
+                <Plus className="w-4 h-4 leading-none" aria-hidden="true" />
               </button>
             </div>
-          )}
+
+            <div className="w-px h-3.5 bg-white/[0.08] mx-0.5" aria-hidden="true" />
+
+            <button
+              onClick={() => setZoomLevel(100)}
+              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] active:scale-90 transition-all duration-100 ease-out flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+              title="Fit"
+              aria-label="Fit"
+              type="button"
+            >
+              <Maximize2 className="w-3.5 h-3.5 leading-none" aria-hidden="true" />
+              <span>Fit</span>
+            </button>
+          </div>
         </div>
+      )}
+
+      <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden bg-[#121212]">
+        <div
+          className={`flex-1 p-4 bg-[#121212] overflow-auto min-h-0 ${isExpanded ? 'pb-20' : ''}`}
+        >
+          <div
+            style={{ width: `${zoomLevel}%` }}
+            className="mx-auto transition-[width] duration-150 flex justify-center"
+          >
+            {effectivePreviewUrl && !imageLoadError ? (
+              <div
+                className={`w-full bg-[#171717] border border-white/[0.06] rounded-xl shadow-card p-3 flex justify-center min-h-[300px] relative ${
+                  isExpanded || zoomLevel > 100 ? '' : 'max-w-[560px]'
+                }`}
+              >
+                {!imageLoaded && (
+                  <div
+                    className="absolute inset-3 bg-white/[0.03] rounded-lg flex items-center justify-center animate-pulse"
+                    aria-hidden="true"
+                  >
+                    <span className="text-2xs text-white/45 font-mono">Rendering page...</span>
+                  </div>
+                )}
+                <img
+                  key={retryNonce}
+                  ref={imgRef}
+                  src={effectivePreviewUrl}
+                  alt={`${document.name} page ${currentPage}`}
+                  className={`max-w-full h-auto object-contain rounded-lg transition-opacity duration-200 ease-tactile ${
+                    imageLoaded ? 'opacity-100' : 'opacity-0'
+                  }`}
+                  onLoad={() => setImageLoaded(true)}
+                  onError={handleImageError}
+                />
+              </div>
+            ) : (
+              <div
+                role="region"
+                aria-label={`Document preview unavailable for ${document.name}`}
+                className="w-full max-w-[480px] bg-[#1E1E1E]/60 border border-white/[0.06] rounded-xl p-6 text-white/55 text-xs text-center flex flex-col items-center gap-3"
+              >
+                <span>Preview raster could not be loaded.</span>
+                <button
+                  type="button"
+                  onClick={handleRetryImage}
+                  className="h-7 px-3 rounded-md hover:bg-white/[0.06] text-[#E5E5E5] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none transition-colors"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Retry</span>
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {isExpanded && (
+          <div className="pointer-events-none absolute inset-x-0 bottom-4 z-20 flex justify-center px-3">
+            <div
+              role="toolbar"
+              aria-label="Document preview controls"
+              className="pointer-events-auto inline-flex items-center gap-0.5 h-10 px-1.5 rounded-full bg-[#1E1E1E]/92 backdrop-blur-md border border-white/[0.10] shadow-dock"
+            >
+              <button
+                disabled={currentPage <= 1}
+                onClick={() => onPageChange(Math.max(1, currentPage - 1))}
+                className="w-7 h-7 rounded-full hover:bg-white/[0.08] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/65 active:scale-[0.94] transition-all duration-100 ease-tactile flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                type="button"
+                aria-label="Previous"
+                title="Previous page"
+              >
+                <ChevronLeft className="w-4 h-4 leading-none" aria-hidden="true" />
+              </button>
+
+              <span
+                className="text-[12px] tabular-nums font-medium px-1.5 text-[#E5E5E5] select-none whitespace-nowrap"
+                aria-live="polite"
+              >
+                {currentPage} / {totalPages}
+              </span>
+
+              <button
+                disabled={currentPage >= totalPages}
+                onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
+                className="w-7 h-7 rounded-full hover:bg-white/[0.08] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/65 active:scale-[0.94] transition-all duration-100 ease-tactile flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                type="button"
+                aria-label="Next"
+                title="Next page"
+              >
+                <ChevronRight className="w-4 h-4 leading-none" aria-hidden="true" />
+              </button>
+
+              <div className="w-px h-4 bg-white/[0.10] mx-1" aria-hidden="true" />
+
+              <button
+                disabled={zoomLevel <= 50}
+                onClick={() => setZoomLevel((prev) => Math.max(prev - 25, 50))}
+                className="w-7 h-7 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                title="Zoom out"
+                aria-label="Zoom out"
+                type="button"
+              >
+                <Minus className="w-4 h-4 leading-none" aria-hidden="true" />
+              </button>
+
+              <span
+                className="text-[12px] tabular-nums font-medium text-[#E5E5E5] px-1 min-w-[40px] text-center select-none"
+                aria-label={`Current zoom level ${zoomLevel}%`}
+              >
+                {zoomLevel}%
+              </span>
+
+              <button
+                disabled={zoomLevel >= 200}
+                onClick={() => setZoomLevel((prev) => Math.min(prev + 25, 200))}
+                className="w-7 h-7 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                title="Zoom in"
+                aria-label="Zoom in"
+                type="button"
+              >
+                <Plus className="w-4 h-4 leading-none" aria-hidden="true" />
+              </button>
+
+              <div className="w-px h-4 bg-white/[0.10] mx-1" aria-hidden="true" />
+
+              <button
+                onClick={() => setZoomLevel(100)}
+                className="h-7 px-2.5 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] active:scale-95 transition-all duration-100 ease-out flex items-center gap-1 text-[12px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none whitespace-nowrap"
+                title="Fit"
+                aria-label="Fit"
+                type="button"
+              >
+                <Maximize2 className="w-3.5 h-3.5 leading-none" aria-hidden="true" />
+                <span>Fit</span>
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </section>
   );

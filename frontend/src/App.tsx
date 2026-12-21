@@ -301,7 +301,7 @@ function AppContent() {
           onClick={openSplit}
           aria-label="Split view"
           title="Split view"
-          className="w-6 h-6 rounded-md text-white/55 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+          className="w-7 h-7 rounded-md text-white/55 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
         >
           <Columns2 className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
@@ -310,7 +310,7 @@ function AppContent() {
           onClick={openLightbox}
           aria-label="Open preview lightbox"
           title="Expand preview"
-          className="w-6 h-6 rounded-md text-white/55 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+          className="w-7 h-7 rounded-md text-white/55 hover:text-[#F3F3F3] hover:bg-white/[0.06] flex items-center justify-center cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
         >
           <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
@@ -324,7 +324,7 @@ function AppContent() {
       selectedDocument ? (
         <aside
           aria-label="Source document preview"
-          className="hidden @[920px]:flex w-[264px] shrink-0 sticky top-6 self-start flex-col bg-[#121212] border border-white/[0.06] focus-within:border-[#2563EB]/60 rounded-xl overflow-hidden"
+          className="hidden @[920px]:flex w-[264px] shrink-0 sticky top-6 self-start flex-col bg-[#121212] border border-white/[0.06] focus-within:border-[#2563EB]/60 rounded-xl shadow-card overflow-hidden"
         >
           <MemoizedDocumentPreviewPanel
             variant="compact"
@@ -551,7 +551,7 @@ function AppContent() {
             aria-modal="true"
             aria-label={`Document preview: ${selectedDocument.name}`}
             tabIndex={-1}
-            className="w-full max-w-5xl h-[90vh] bg-[#121212] border border-white/[0.08] rounded-xl overflow-hidden flex flex-col shadow-[0_16px_48px_rgba(0,0,0,0.6)] animate-modal-window focus:outline-none"
+            className="w-full max-w-5xl h-[90vh] bg-[#121212] border border-white/[0.08] rounded-xl overflow-hidden flex flex-col shadow-modal animate-modal-window focus:outline-none"
           >
             <MemoizedDocumentPreviewPanel
               variant="expanded"

@@ -6,6 +6,7 @@ import type { ExportDocumentOptions } from '../../ipc/commands';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { useOptionalToast } from '../../context/ToastContext';
 import { MarkdownRenderer } from '../renderers/MarkdownRenderer';
+import { SegmentedControl } from '../common/SegmentedControl';
 
 export interface ExportModalProps {
   isOpen: boolean;
@@ -258,7 +259,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         aria-modal="true"
         aria-labelledby="export-modal-title"
         tabIndex={-1}
-        className="w-full max-w-[900px] max-h-[85vh] bg-[#1E1E1E] border border-white/[0.08] rounded-2xl shadow-[0_24px_64px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden animate-modal-window focus:outline-none text-[#F3F3F3]"
+        className="w-full max-w-[900px] max-h-[85vh] bg-[#1E1E1E] border border-white/[0.08] rounded-2xl shadow-modal flex flex-col overflow-hidden animate-modal-window focus:outline-none text-[#F3F3F3]"
       >
         <div className="px-6 pt-5 pb-4 border-b border-white/[0.06] flex items-start justify-between gap-4 shrink-0">
           <div className="min-w-0">
@@ -337,41 +338,22 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <p className="text-[11px] font-semibold tracking-wider uppercase text-white/55 mb-2.5">
                 EXPORT OPTIONS
               </p>
-              <div className="bg-[#121212] border border-white/[0.06] rounded-xl divide-y divide-white/[0.06]">
+              <div className="bg-[#121212] border border-white/[0.06] rounded-xl shadow-recessed divide-y divide-white/[0.06]">
                 <div className="px-4 py-3 flex items-center justify-between gap-3">
                   <span className="text-[13px] font-medium text-[#E5E5E5]">Scope</span>
-                  <div
+                  <SegmentedControl<ExportScope>
+                    options={[
+                      { value: 'all', label: 'All pages' },
+                      { value: 'current', label: `Page ${currentPage}` },
+                    ]}
+                    value={scope}
+                    onChange={setScope}
+                    ariaLabel="Export scope"
                     role="group"
-                    aria-label="Export scope"
-                    className="inline-flex p-0.5 rounded-lg bg-[#1E1E1E] border border-white/[0.06] gap-0.5"
-                  >
-                    <button
-                      type="button"
-                      disabled={!isMultiPage}
-                      aria-pressed={scope === 'all'}
-                      onClick={() => setScope('all')}
-                      className={`h-7 px-2.5 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
-                        scope === 'all'
-                          ? 'bg-white/[0.10] text-[#F3F3F3]'
-                          : 'text-white/55 hover:text-[#E5E5E5]'
-                      }`}
-                    >
-                      All pages
-                    </button>
-                    <button
-                      type="button"
-                      disabled={!isMultiPage}
-                      aria-pressed={scope === 'current'}
-                      onClick={() => setScope('current')}
-                      className={`h-7 px-2.5 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
-                        scope === 'current'
-                          ? 'bg-white/[0.10] text-[#F3F3F3]'
-                          : 'text-white/55 hover:text-[#E5E5E5]'
-                      }`}
-                    >
-                      Page {currentPage}
-                    </button>
-                  </div>
+                    size="sm"
+                    trackVariant="elevated"
+                    disabled={!isMultiPage}
+                  />
                 </div>
 
                 <div className="px-4 py-3 flex items-center justify-between gap-3">
@@ -506,7 +488,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             type="button"
             disabled={!hasScopedContent || isSaving}
             onClick={handleSave}
-            className="h-9 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+            className="h-9 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs font-medium shadow-cta inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
           >
             {isSaving ? (
               <>

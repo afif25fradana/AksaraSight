@@ -293,7 +293,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             aria-modal="true"
             aria-labelledby="reinstall-runtime-title"
             aria-describedby="reinstall-runtime-desc"
-            className="w-full max-w-md bg-[#1E1E1E] rounded-xl shadow-xl border border-white/[0.08] p-5 space-y-4 text-[#F3F3F3] animate-modal-window"
+            className="w-full max-w-md bg-[#1E1E1E] rounded-xl shadow-modal border border-white/[0.08] p-5 space-y-4 text-[#F3F3F3] animate-modal-window"
           >
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-lg bg-amber-500/15 flex items-center justify-center text-[#fcd34d] shrink-0">
@@ -330,7 +330,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 type="button"
                 onClick={handleConfirmReinstall}
-                className="h-8 px-4 text-[12.5px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-lg font-semibold cursor-pointer active:scale-[0.98] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                className="h-8 px-4 text-[12.5px] bg-[#2563EB] hover:bg-[#1D4ED8] text-white rounded-lg shadow-cta font-semibold cursor-pointer active:scale-[0.98] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               >
                 Reinstall Runtime
               </button>
@@ -685,7 +685,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               saveSuccess
                 ? 'bg-[#78c697] text-[#121212]'
                 : isDirty
-                  ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white cursor-pointer'
+                  ? 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white shadow-cta cursor-pointer'
                   : 'bg-white/[0.06] text-white/55 cursor-not-allowed'
             }`}
           >

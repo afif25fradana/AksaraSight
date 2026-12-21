@@ -24,6 +24,14 @@ html {
   --ease-fluent: cubic-bezier(0, 0, 0, 1);
   --ease-tactile: cubic-bezier(0.16, 1, 0.3, 1);
 
+  --shadow-recessed: inset 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.02);
+  --shadow-pill: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 1px 2px rgba(0, 0, 0, 0.42);
+  --shadow-cta: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 2px rgba(0, 0, 0, 0.45), 0 4px 12px rgba(37, 99, 235, 0.18);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 6px 20px rgba(0, 0, 0, 0.36), 0 1px 3px rgba(0, 0, 0, 0.28);
+  --shadow-popover: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 12px 28px rgba(0, 0, 0, 0.50), 0 2px 6px rgba(0, 0, 0, 0.32);
+  --shadow-dock: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 10px 28px rgba(0, 0, 0, 0.56), 0 2px 6px rgba(0, 0, 0, 0.36);
+  --shadow-modal: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 24px 64px rgba(0, 0, 0, 0.68), 0 4px 16px rgba(0, 0, 0, 0.40);
+
   --animate-fade-in: fadeIn 200ms var(--ease-fluent);
   --animate-modal-backdrop: modal-backdrop 200ms ease-out;
   --animate-modal-window: modal-window 240ms var(--ease-tactile);

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Upload, RefreshCw } from 'lucide-react';
 import type { DpiOption, PromptMode } from '../../types';
+import { SegmentedControl } from '../common/SegmentedControl';
 
 export interface IntakeViewProps {
   selectedPromptMode: PromptMode;
@@ -16,13 +17,17 @@ export interface IntakeViewProps {
   onStartEngine: () => void;
 }
 
-const PROMPT_MODE_OPTIONS: { mode: PromptMode; label: string }[] = [
-  { mode: 'text', label: 'Text' },
-  { mode: 'table', label: 'Table' },
-  { mode: 'formula', label: 'Formula' },
+const PROMPT_MODE_OPTIONS: { value: PromptMode; label: string }[] = [
+  { value: 'text', label: 'Text' },
+  { value: 'table', label: 'Table' },
+  { value: 'formula', label: 'Formula' },
 ];
 
-const DPI_OPTIONS: DpiOption[] = [100, 150, 200];
+const DPI_OPTIONS: { value: DpiOption; label: string; ariaLabel: string }[] = [
+  { value: 100, label: '100', ariaLabel: '100 DPI' },
+  { value: 150, label: '150', ariaLabel: '150 DPI' },
+  { value: 200, label: '200', ariaLabel: '200 DPI' },
+];
 
 export const IntakeView: React.FC<IntakeViewProps> = ({
   selectedPromptMode,
@@ -46,17 +51,17 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
         <button
           type="button"
           onClick={onOpenFilesDialog}
-          className={`w-full min-h-[240px] px-8 py-12 rounded-xl border border-dashed flex flex-col items-center justify-center text-center cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#171717] ${
+          className={`group w-full min-h-[240px] px-8 py-12 rounded-xl border border-dashed flex flex-col items-center justify-center text-center cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#171717] ${
             isDragOver
               ? 'border-[#2563EB] bg-[#2563EB]/10'
-              : 'border-white/[0.12] bg-[#121212]/50 hover:border-white/[0.24] hover:bg-[#1E1E1E]/60'
+              : 'border-white/[0.12] bg-[#121212]/50 shadow-recessed hover:border-white/[0.24] hover:bg-[#1E1E1E]/60'
           }`}
         >
           <span
-            className={`w-12 h-12 rounded-full border flex items-center justify-center mb-4 transition-colors ${
+            className={`w-12 h-12 rounded-full border flex items-center justify-center mb-4 transition-all duration-150 ease-tactile ${
               isDragOver
-                ? 'bg-[#2563EB]/15 border-[#3B82F6]/40 text-[#3B82F6]'
-                : 'bg-[#1E1E1E] border-white/[0.06] text-white/70'
+                ? 'bg-[#2563EB]/15 border-[#3B82F6]/40 text-[#3B82F6] scale-[1.04]'
+                : 'bg-[#1E1E1E] border-white/[0.06] text-white/70 group-hover:border-white/[0.16] group-hover:text-[#F3F3F3] group-hover:scale-[1.04]'
             }`}
           >
             <Upload className="w-5 h-5" aria-hidden="true" />
@@ -73,30 +78,15 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
         </button>
 
         <div className="flex flex-wrap items-center justify-center gap-3">
-          <div
+          <SegmentedControl
+            options={PROMPT_MODE_OPTIONS}
+            value={selectedPromptMode}
+            onChange={onPromptModeChange}
+            ariaLabel="Extraction mode"
             role="group"
-            aria-label="Extraction mode"
-            className="inline-flex items-center p-0.5 rounded-lg bg-[#1E1E1E] border border-white/[0.06] gap-0.5"
-          >
-            {PROMPT_MODE_OPTIONS.map((opt) => {
-              const isSelected = selectedPromptMode === opt.mode;
-              return (
-                <button
-                  key={opt.mode}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() => onPromptModeChange(opt.mode)}
-                  className={`h-8 px-3 rounded-md text-[12.5px] font-medium cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
-                    isSelected
-                      ? 'bg-white/[0.10] text-white'
-                      : 'text-white/55 hover:text-white/90'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
-          </div>
+            size="md"
+            trackVariant="elevated"
+          />
 
           <div className="hidden sm:block w-px h-5 bg-white/[0.08]" aria-hidden="true" />
 
@@ -104,31 +94,16 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
             <span className="text-[12px] text-white/55 select-none" aria-hidden="true">
               DPI
             </span>
-            <div
+            <SegmentedControl
+              options={DPI_OPTIONS}
+              value={selectedDpi as DpiOption}
+              onChange={onDpiChange}
+              ariaLabel="Scan resolution"
               role="group"
-              aria-label="Scan resolution"
-              className="inline-flex items-center p-0.5 rounded-lg bg-[#1E1E1E] border border-white/[0.06] gap-0.5"
-            >
-              {DPI_OPTIONS.map((dpi) => {
-                const isSelected = selectedDpi === dpi;
-                return (
-                  <button
-                    key={dpi}
-                    type="button"
-                    aria-pressed={isSelected}
-                    aria-label={`${dpi} DPI`}
-                    onClick={() => onDpiChange(dpi)}
-                    className={`h-8 px-2.5 rounded-md text-[12.5px] font-mono tabular-nums font-medium cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
-                      isSelected
-                        ? 'bg-white/[0.10] text-white'
-                        : 'text-white/50 hover:text-white/90'
-                    }`}
-                  >
-                    {dpi}
-                  </button>
-                );
-              })}
-            </div>
+              size="md"
+              trackVariant="elevated"
+              buttonClassName="px-2.5 font-mono tabular-nums"
+            />
           </div>
         </div>
 

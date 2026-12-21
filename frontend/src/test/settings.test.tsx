@@ -418,4 +418,14 @@ describe('SettingsView', () => {
 
     expect(container.innerHTML).not.toMatch(/#(?:202020|272727|2d2d2d|0091e6|60cdff|4cc2ff)/i);
   });
+
+  it('renders hardwareError fallback instead of infinite Detecting local hardware...', () => {
+    renderSettings({
+      hardwareHint: null,
+      hardwareError: 'NVML probe unavailable',
+    });
+
+    expect(screen.queryByText('Detecting local hardware...')).toBeNull();
+    expect(screen.getByText(/NVML probe unavailable/i)).toBeInTheDocument();
+  });
 });

@@ -136,8 +136,13 @@ describe('App Tauri IPC Integration', () => {
           return Promise.resolve(
             (args as { destPath?: string } | undefined)?.destPath ?? 'C:\\exports\\invoice.md'
           );
+        case 'enqueue_extraction':
+        case 'download_runtime':
+          return Promise.resolve();
+        case 'save_settings':
+          return Promise.resolve((args as { settings: unknown }).settings);
         default:
-          return Promise.resolve(null);
+          return Promise.reject(new Error(`Unexpected IPC command: ${cmd}`));
       }
     });
   });
@@ -720,5 +725,40 @@ describe('App Tauri IPC Integration', () => {
       observer.disconnect();
       host.remove();
     }
+  });
+
+  it('syncs post-boot default_prompt_mode changes saved in Settings into active workspace prompt mode', async () => {
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Text' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    const nav = screen.getByRole('navigation', { name: 'Application Navigation' });
+    fireEvent.click(within(nav).getByRole('button', { name: 'Settings' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText(/settings view/i)).toBeInTheDocument();
+    });
+
+    const promptGroup = screen.getByRole('radiogroup', { name: 'Default Prompt Mode' });
+    fireEvent.click(within(promptGroup).getByRole('radio', { name: /Math & Formulas/i }));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith(
+        'save_settings',
+        expect.objectContaining({
+          settings: expect.objectContaining({ prompt_mode: 'formula' }),
+        })
+      );
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Formula' })).toHaveAttribute(
+        'aria-pressed',
+        'true'
+      );
+    });
   });
 });

@@ -129,7 +129,7 @@ function setupDefaultMocks(options?: {
       case 'cancel_download':
         return Promise.resolve(true);
       default:
-        return Promise.resolve();
+        return Promise.reject(new Error(`Unexpected IPC command: ${cmd}`));
     }
   });
 }
@@ -675,7 +675,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
         case 'download_layout_model':
           return Promise.resolve();
         default:
-          return Promise.resolve();
+          return Promise.reject(new Error(`Unexpected IPC command: ${cmd}`));
       }
     });
 
@@ -762,7 +762,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
         case 'download_runtime':
           return Promise.resolve();
         default:
-          return Promise.resolve();
+          return Promise.reject(new Error(`Unexpected IPC command: ${cmd}`));
       }
     });
 

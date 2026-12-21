@@ -16,6 +16,7 @@ import {
   onExtractionFinished,
   onPageExtracted,
   onQueueUpdated,
+  safeUnlisten,
   subscribeDragDrop,
 } from '../ipc/events';
 import { pickDocumentsDialog, saveExportDialog } from '../ipc/dialogs';
@@ -40,6 +41,7 @@ export function useExtractionQueue(selectedDpi: number) {
   const [currentPageByDoc, setCurrentPageByDoc] = useState<Record<string, number>>({});
   const [isDragOver, setIsDragOver] = useState(false);
   const explicitSelectionRef = useRef(false);
+  const hasReceivedLiveQueueUpdateRef = useRef(false);
   const { toast } = useToastContext();
 
   const setSelectedDocId = useCallback((id: string | null) => {
@@ -50,6 +52,19 @@ export function useExtractionQueue(selectedDpi: number) {
   const applyQueueSnapshot = useCallback((docs: DocumentItem[], autoSelectFirst = false) => {
     setRawDocuments(docs);
     setSelectedDocIdState((prev) => resolveNextSelectedDocId(prev, docs, autoSelectFirst));
+    setCurrentPageByDoc((prev) => {
+      const validIds = new Set(docs.map((d) => d.id));
+      let changed = false;
+      const next: Record<string, number> = {};
+      for (const [id, page] of Object.entries(prev)) {
+        if (validIds.has(id)) {
+          next[id] = page;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   const handleRegisterPaths = useCallback(
@@ -75,29 +90,38 @@ export function useExtractionQueue(selectedDpi: number) {
 
   useEffect(() => {
     let disposed = false;
-    const cleanups: Array<() => void> = [];
+    hasReceivedLiveQueueUpdateRef.current = false;
+    const cleanups: Array<{ fn: () => void; label: string }> = [];
 
     const track = (promise: Promise<() => void>, label: string) => {
       promise
         .then((unlisten) => {
           if (disposed) {
-            unlisten();
+            safeUnlisten(unlisten, label);
           } else {
-            cleanups.push(unlisten);
+            cleanups.push({ fn: unlisten, label });
           }
         })
-        .catch((err) => console.warn(`Failed to subscribe to ${label}:`, err));
+        .catch((err) => {
+          console.warn(`Failed to subscribe to ${label}:`, err);
+          if (!disposed) {
+            toast.warning(`Live updates unavailable (${label}). Restart the app if this persists.`);
+          }
+        });
     };
 
     listDocuments()
       .then((docs) => {
-        if (!disposed) applyQueueSnapshot(docs, !explicitSelectionRef.current);
+        if (!disposed && !hasReceivedLiveQueueUpdateRef.current) {
+          applyQueueSnapshot(docs, !explicitSelectionRef.current);
+        }
       })
       .catch((err) => console.warn('Failed to list documents:', err));
 
     track(
       onQueueUpdated((docs) => {
         if (disposed) return;
+        hasReceivedLiveQueueUpdateRef.current = true;
         applyQueueSnapshot(docs, false);
       }),
       'queue-updated'
@@ -122,8 +146,8 @@ export function useExtractionQueue(selectedDpi: number) {
     track(
       onExtractionFinished((ev) => {
         if (disposed) return;
-        if (ev.status === 'Failed' && ev.error) {
-          toast.error(ev.error);
+        if (ev.status === 'Failed') {
+          toast.error(ev.error?.trim() || 'Document extraction failed');
         } else if (ev.status === 'Done') {
           if (ev.error) {
             toast.warning(`Extraction completed with notice: ${ev.error}`);
@@ -168,29 +192,24 @@ export function useExtractionQueue(selectedDpi: number) {
 
     return () => {
       disposed = true;
-      cleanups.forEach((fn) => fn());
+      cleanups.forEach(({ fn, label }) => safeUnlisten(fn, label));
     };
   }, [applyQueueSnapshot, handleRegisterPaths, toast]);
 
-  const documents = useMemo(() => {
-    return rawDocuments.map((doc) => {
-      const page = Math.min(Math.max(1, currentPageByDoc[doc.id] ?? 1), Math.max(1, doc.pages));
-      return {
-        ...doc,
-        currentPage: page,
-        previewImageUrl: getPreviewUrl(doc.id, page, selectedDpi),
-      };
-    });
-  }, [rawDocuments, currentPageByDoc, selectedDpi]);
-
-  const selectedDocument = useMemo(
-    () => documents.find((d) => d.id === selectedDocId) ?? null,
-    [documents, selectedDocId]
-  );
+  const selectedDocument = useMemo(() => {
+    const doc = rawDocuments.find((d) => d.id === selectedDocId);
+    if (!doc) return null;
+    const page = Math.min(Math.max(1, currentPageByDoc[doc.id] ?? 1), Math.max(1, doc.pages));
+    return {
+      ...doc,
+      currentPage: page,
+      previewImageUrl: getPreviewUrl(doc.id, page, selectedDpi),
+    };
+  }, [rawDocuments, selectedDocId, currentPageByDoc, selectedDpi]);
 
   const runningJobDocId = useMemo(
-    () => documents.find((d) => d.status === 'Processing')?.id ?? null,
-    [documents]
+    () => rawDocuments.find((d) => d.status === 'Processing')?.id ?? null,
+    [rawDocuments]
   );
 
   const handleOpenFilesDialog = useCallback(async () => {
@@ -273,14 +292,13 @@ export function useExtractionQueue(selectedDpi: number) {
   );
 
   return {
-    documents,
+    documents: rawDocuments,
     selectedDocId,
     setSelectedDocId,
     selectedDocument,
     runningJobDocId,
     isDragOver,
     handleOpenFilesDialog,
-    handleRegisterPaths,
     handlePageChange,
     handleRunDocumentExtraction,
     handleCancelExtraction,

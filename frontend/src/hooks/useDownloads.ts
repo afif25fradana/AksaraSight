@@ -12,7 +12,7 @@ import {
   downloadVlmModel,
   getDownloadStatus,
 } from '../ipc/commands';
-import { onDownloadProgress } from '../ipc/events';
+import { onDownloadProgress, safeUnlisten } from '../ipc/events';
 import { ProgressBarStatus, setTaskbarProgress, type ProgressBarState } from '../ipc/window';
 import { useToastContext } from '../context/ToastContext';
 import { isNetworkDownloadStage } from '../utils/formatBytes';
@@ -109,6 +109,8 @@ export function useDownloads() {
   const startingRef = useRef<Partial<Record<DownloadTarget, boolean>>>({});
   const progressByTargetRef = useRef<Partial<Record<DownloadTarget, DownloadProgressEvent>>>({});
   const speedTrackerRef = useRef<Map<DownloadTarget, SpeedTrackerEntry>>(new Map());
+  const refreshSeqRef = useRef(0);
+  const liveEventEpochRef = useRef(0);
   const batchRef = useRef<BatchControlRef>({
     active: false,
     total: 0,
@@ -238,14 +240,22 @@ export function useDownloads() {
 
   const refreshStatus = useCallback(
     async (isInitial = false) => {
+      const seq = ++refreshSeqRef.current;
+      const startEpoch = liveEventEpochRef.current;
       try {
         const snap = await getDownloadStatus();
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || seq !== refreshSeqRef.current) return;
         setSnapshot(snap);
-        if (snap.active_downloads) {
-          setProgressByTarget(
-            snap.active_downloads as Partial<Record<DownloadTarget, DownloadProgressEvent>>
-          );
+        if (snap.active_downloads && startEpoch === liveEventEpochRef.current) {
+          const nextActive = snap.active_downloads as Partial<
+            Record<DownloadTarget, DownloadProgressEvent>
+          >;
+          for (const target of Array.from(speedTrackerRef.current.keys())) {
+            if (!(target in nextActive)) {
+              clearTargetSpeed(target);
+            }
+          }
+          setProgressByTarget(nextActive);
         }
       } catch (err) {
         console.warn('Failed to fetch download status:', err);
@@ -258,24 +268,24 @@ export function useDownloads() {
         }
       }
     },
-    [toast]
+    [toast, clearTargetSpeed]
   );
 
-  const startRuntimeDownload = useCallback(
-    async (backend: BackendKind, force?: boolean): Promise<boolean> => {
-      if (startingRef.current.runtime) return false;
-      setTargetStarting('runtime', true);
-      clearTargetError('runtime');
+  const startTargetDownload = useCallback(
+    async (target: DownloadTarget, invokeDownload: () => Promise<void>): Promise<boolean> => {
+      if (startingRef.current[target]) return false;
+      setTargetStarting(target, true);
+      clearTargetError(target);
       try {
-        await downloadRuntime(backend, force);
+        await invokeDownload();
         return true;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (mountedRef.current) {
-          setTargetStarting('runtime', false);
-          setTargetError('runtime', msg);
+          setTargetStarting(target, false);
+          setTargetError(target, msg);
         } else {
-          startingRef.current.runtime = false;
+          startingRef.current[target] = false;
         }
         toast.error(msg);
         return false;
@@ -284,45 +294,21 @@ export function useDownloads() {
     [toast, clearTargetError, setTargetError, setTargetStarting]
   );
 
-  const startVlmDownload = useCallback(async (): Promise<boolean> => {
-    if (startingRef.current.vlm_model) return false;
-    setTargetStarting('vlm_model', true);
-    clearTargetError('vlm_model');
-    try {
-      await downloadVlmModel();
-      return true;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (mountedRef.current) {
-        setTargetStarting('vlm_model', false);
-        setTargetError('vlm_model', msg);
-      } else {
-        startingRef.current.vlm_model = false;
-      }
-      toast.error(msg);
-      return false;
-    }
-  }, [toast, clearTargetError, setTargetError, setTargetStarting]);
+  const startRuntimeDownload = useCallback(
+    (backend: BackendKind, force?: boolean): Promise<boolean> =>
+      startTargetDownload('runtime', () => downloadRuntime(backend, force)),
+    [startTargetDownload]
+  );
 
-  const startLayoutDownload = useCallback(async (): Promise<boolean> => {
-    if (startingRef.current.layout_model) return false;
-    setTargetStarting('layout_model', true);
-    clearTargetError('layout_model');
-    try {
-      await downloadLayoutModel();
-      return true;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (mountedRef.current) {
-        setTargetStarting('layout_model', false);
-        setTargetError('layout_model', msg);
-      } else {
-        startingRef.current.layout_model = false;
-      }
-      toast.error(msg);
-      return false;
-    }
-  }, [toast, clearTargetError, setTargetError, setTargetStarting]);
+  const startVlmDownload = useCallback(
+    (): Promise<boolean> => startTargetDownload('vlm_model', () => downloadVlmModel()),
+    [startTargetDownload]
+  );
+
+  const startLayoutDownload = useCallback(
+    (): Promise<boolean> => startTargetDownload('layout_model', () => downloadLayoutModel()),
+    [startTargetDownload]
+  );
 
   const launchBatchTarget = useCallback(
     async (target: DownloadTarget, backend: BackendKind, generation: number) => {
@@ -343,6 +329,7 @@ export function useDownloads() {
 
   const startBatchDownload = useCallback(
     (targets: DownloadTarget[], backend: BackendKind) => {
+      if (batchRef.current.active) return;
       const uniqueTargets = Array.from(new Set(targets));
       if (uniqueTargets.length === 0) return;
 
@@ -375,6 +362,7 @@ export function useDownloads() {
     let unlisten: (() => void) | null = null;
     onDownloadProgress((ev) => {
       if (disposed) return;
+      liveEventEpochRef.current += 1;
       setTargetStarting(ev.target, false);
       updateTargetSpeed(ev);
       if (ev.done) {
@@ -431,12 +419,17 @@ export function useDownloads() {
     })
       .then((fn) => {
         if (disposed) {
-          fn();
+          safeUnlisten(fn, 'download-progress');
         } else {
           unlisten = fn;
         }
       })
-      .catch((err) => console.warn('Failed to subscribe to download-progress:', err));
+      .catch((err) => {
+        console.warn('Failed to subscribe to download-progress:', err);
+        if (!disposed) {
+          toast.warning('Live download progress updates are unavailable. Restart the app if this persists.');
+        }
+      });
 
     return () => {
       disposed = true;
@@ -447,7 +440,7 @@ export function useDownloads() {
         }
       }
       speedTrackerRef.current.clear();
-      unlisten?.();
+      safeUnlisten(unlisten, 'download-progress');
     };
   }, [
     refreshStatus,
@@ -479,6 +472,10 @@ export function useDownloads() {
 
   const handleCancelDownload = useCallback(
     async (target: DownloadTarget) => {
+      liveEventEpochRef.current += 1;
+      if (batchRef.current.active && batchRef.current.currentTarget === target) {
+        resetBatchSync();
+      }
       setTargetStarting(target, false);
       clearTargetError(target);
       clearTargetSpeed(target);
@@ -488,10 +485,11 @@ export function useDownloads() {
         toast.error(err instanceof Error ? err.message : String(err));
       }
     },
-    [toast, clearTargetError, clearTargetSpeed, setTargetStarting]
+    [toast, resetBatchSync, clearTargetError, clearTargetSpeed, setTargetStarting]
   );
 
   const cancelBatchDownload = useCallback(async () => {
+    liveEventEpochRef.current += 1;
     const targetsToCancel = new Set<DownloadTarget>();
     for (const target of Object.keys(progressByTargetRef.current) as DownloadTarget[]) {
       targetsToCancel.add(target);

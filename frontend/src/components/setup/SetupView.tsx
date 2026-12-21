@@ -351,7 +351,8 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <button
                 type="button"
                 onClick={onDownloadAll}
-                className="h-9 px-4 rounded-md bg-[#2563EB] hover:bg-[#3B82F6] text-white text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+                disabled={isAnyDownloading}
+                className="h-9 px-4 rounded-md bg-[#2563EB] hover:bg-[#3B82F6] text-white text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Download</span>

@@ -27,6 +27,7 @@ import { formatTransferProgress, isNetworkDownloadStage } from '../../utils/form
 export interface SettingsViewProps {
   settings: AppSettings;
   hardwareHint: HardwareHint | null;
+  hardwareError?: string | null;
   downloadSnapshot: DownloadSnapshot | null;
   progressByTarget: Partial<Record<DownloadTarget, DownloadProgressEvent>>;
   errorByTarget?: Partial<Record<DownloadTarget, string>>;
@@ -239,6 +240,7 @@ const ArtifactDownloadCard: React.FC<ArtifactDownloadCardProps> = ({
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   hardwareHint,
+  hardwareError = null,
   downloadSnapshot,
   progressByTarget,
   errorByTarget = {},
@@ -348,6 +350,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const hardwareSummary = (() => {
     if (!hardwareHint) {
+      if (hardwareError) {
+        return `Hardware detection unavailable (${hardwareError})`;
+      }
       return 'Detecting local hardware...';
     }
     if (!hardwareHint.gpu_name) {
@@ -436,8 +441,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#121212] rounded-xl border border-white/[0.06]">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
               <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#3B82F6] opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-[#3B82F6]" />
+                {!(hardwareError && !hardwareHint && !isDetectingHardware) && (
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#3B82F6] opacity-75" />
+                )}
+                <span
+                  className={`relative inline-flex rounded-full h-2 w-2 ${
+                    hardwareError && !hardwareHint ? 'bg-amber-400' : 'bg-[#3B82F6]'
+                  }`}
+                />
               </span>
               <span className="text-xs font-medium text-white/55 shrink-0">
                 Detected Hardware:

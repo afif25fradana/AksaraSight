@@ -31,6 +31,7 @@ function AppContent() {
   const {
     settings,
     hardwareHint,
+    hardwareError,
     isLoading: isSettingsLoading,
     saveError,
     clearSaveError,
@@ -42,11 +43,24 @@ function AppContent() {
 
   const [selectedPromptMode, setSelectedPromptMode] = useState<PromptMode>(settings.prompt_mode);
   const hasSeededPromptModeRef = useRef(false);
+  const prevSettingsPromptModeRef = useRef<PromptMode | null>(null);
 
   useEffect(() => {
-    if (!isSettingsLoading && !hasSeededPromptModeRef.current) {
+    if (isSettingsLoading) return;
+    if (!hasSeededPromptModeRef.current) {
       hasSeededPromptModeRef.current = true;
+      prevSettingsPromptModeRef.current = settings.prompt_mode;
       setSelectedPromptMode(settings.prompt_mode);
+      return;
+    }
+    if (
+      prevSettingsPromptModeRef.current !== null &&
+      prevSettingsPromptModeRef.current !== settings.prompt_mode
+    ) {
+      prevSettingsPromptModeRef.current = settings.prompt_mode;
+      setSelectedPromptMode(settings.prompt_mode);
+    } else {
+      prevSettingsPromptModeRef.current = settings.prompt_mode;
     }
   }, [isSettingsLoading, settings.prompt_mode]);
 
@@ -296,6 +310,7 @@ function AppContent() {
             <SettingsView
               settings={settings}
               hardwareHint={hardwareHint}
+              hardwareError={hardwareError}
               downloadSnapshot={downloadSnapshot}
               progressByTarget={progressByTarget}
               errorByTarget={errorByTarget}

@@ -63,7 +63,16 @@ export interface DragDropCallbacks {
   onUnsupportedFilesDropped?: (paths: string[]) => void;
 }
 
-export function subscribeDragDrop(callbacks: DragDropCallbacks): Promise<UnlistenFn> {
+export function safeUnlisten(fn: UnlistenFn | null | undefined, label: string): void {
+  if (!fn) return;
+  Promise.resolve()
+    .then(() => fn())
+    .catch((err) => {
+      console.warn(`Failed to unsubscribe from ${label}:`, err);
+    });
+}
+
+export async function subscribeDragDrop(callbacks: DragDropCallbacks): Promise<UnlistenFn> {
   return getCurrentWebviewWindow().onDragDropEvent((event) => {
     const payload = event.payload;
     if (payload.type === 'enter' || payload.type === 'over') {

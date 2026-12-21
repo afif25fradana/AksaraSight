@@ -1,19 +1,108 @@
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
 
 use aksarasight_lib::ocr::docx_export::{ExportPage, generate_docx_bytes};
 use aksarasight_lib::ocr::engine::JobStatus;
 use aksarasight_lib::ocr::formatter::convert_otsl_to_html;
+use quick_xml::Reader;
+use quick_xml::events::Event as XmlEvent;
+use zip::ZipArchive;
+
+const REQUIRED_OOXML_PARTS: &[&str] = &[
+    "[Content_Types].xml",
+    "_rels/.rels",
+    "word/_rels/document.xml.rels",
+    "word/styles.xml",
+    "word/numbering.xml",
+    "word/document.xml",
+];
+
+fn validate_docx_fixture(name: &str, bytes: &[u8], expected_markers: &[&str]) {
+    let mut archive =
+        ZipArchive::new(Cursor::new(bytes)).unwrap_or_else(|e| panic!("{name}: invalid ZIP: {e}"));
+    for part in REQUIRED_OOXML_PARTS {
+        assert!(
+            archive.by_name(part).is_ok(),
+            "{name}: missing required OOXML part {part}"
+        );
+    }
+
+    let mut document_xml = String::new();
+    archive
+        .by_name("word/document.xml")
+        .expect("word/document.xml")
+        .read_to_string(&mut document_xml)
+        .expect("read word/document.xml");
+
+    let mut reader = Reader::from_str(&document_xml);
+    let mut tag_stack: Vec<String> = Vec::new();
+    let mut in_body = false;
+    let mut saw_sect_pr = false;
+    let mut saw_para_before_sect_pr = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(ref e)) => {
+                let tag = e.name().as_ref().to_owned();
+                if tag == "w:body" {
+                    in_body = true;
+                } else if in_body && tag == "w:p" && !saw_sect_pr {
+                    saw_para_before_sect_pr = true;
+                } else if in_body && tag == "w:sectPr" {
+                    saw_sect_pr = true;
+                }
+                tag_stack.push(tag);
+            }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let qname = e.name();
+                let tag = qname.as_ref();
+                if in_body && tag == "w:p" && !saw_sect_pr {
+                    saw_para_before_sect_pr = true;
+                } else if in_body && tag == "w:sectPr" {
+                    saw_sect_pr = true;
+                }
+            }
+            Ok(XmlEvent::End(ref e)) => {
+                let qname = e.name();
+                let tag = qname.as_ref();
+                let open = tag_stack
+                    .pop()
+                    .unwrap_or_else(|| panic!("{name}: unexpected closing tag </{tag}>"));
+                assert_eq!(
+                    open, tag,
+                    "{name}: mismatched XML tag <{open}> vs </{tag}>"
+                );
+                if tag == "w:body" {
+                    in_body = false;
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(err) => panic!("{name}: malformed word/document.xml: {err}"),
+            _ => {}
+        }
+    }
+
+    assert!(
+        tag_stack.is_empty(),
+        "{name}: unclosed XML tags: {tag_stack:?}"
+    );
+    assert!(saw_sect_pr, "{name}: missing <w:sectPr> in <w:body>");
+    assert!(
+        saw_para_before_sect_pr,
+        "{name}: expected at least one <w:p> before <w:sectPr> in <w:body>"
+    );
+
+    for marker in expected_markers {
+        assert!(
+            document_xml.contains(marker),
+            "{name}: missing expected marker {marker:?}"
+        );
+    }
+}
 
 #[test]
 fn generate_word_verification_fixtures() {
-    let Ok(dir_str) = std::env::var("AKSARASIGHT_WORD_FIXTURES_DIR") else {
-        return;
-    };
-    let dir = PathBuf::from(dir_str);
-    fs::create_dir_all(&dir).expect("create fixtures dir");
-
-    // 1. 01_multipage_features.docx
     let multipage = vec![
         ExportPage {
             page_num: 1,
@@ -40,9 +129,19 @@ fn generate_word_verification_fixtures() {
         },
     ];
     let bytes_1 = generate_docx_bytes(&multipage, None, None).expect("generate fixture 01");
-    fs::write(dir.join("01_multipage_features.docx"), bytes_1).expect("write fixture 01");
+    validate_docx_fixture(
+        "01_multipage_features.docx",
+        &bytes_1,
+        &[
+            "Main Title",
+            "cli.main",
+            "Nested Bullet",
+            "Supervised by Region Admin.",
+            "Final page paragraph.",
+            "<w:br w:type=\"page\"/>",
+        ],
+    );
 
-    // 2. 02_otsl_merged_tables.docx
     let peserta_otsl = "No<fcel>Peserta<fcel>Jumlah<lcel><fcel>Total<fcel>Keterangan<nl>\
                         <ucel><ucel><fcel>Lk<fcel>Pr<ucel><ucel><nl>\
                         <fcel>1<fcel>Siswa<fcel>12<fcel>15<fcel>27<fcel>Aktif<nl>\
@@ -68,9 +167,18 @@ fn generate_word_verification_fixtures() {
         },
     ];
     let bytes_2 = generate_docx_bytes(&otsl_pages, None, None).expect("generate fixture 02");
-    fs::write(dir.join("02_otsl_merged_tables.docx"), bytes_2).expect("write fixture 02");
+    validate_docx_fixture(
+        "02_otsl_merged_tables.docx",
+        &bytes_2,
+        &[
+            "<w:tbl>",
+            "<w:gridSpan",
+            "<w:vMerge",
+            "Peserta",
+            "Komponen 15",
+        ],
+    );
 
-    // 3. 03_clamped_wide_hostile.docx
     let cells_65: String = (0..65).map(|i| format!("<td>C{i}</td>")).collect();
     let wide_html = format!("<table><tr>{cells_65}</tr></table>");
     let hostile_html = "<table>\n\
@@ -84,5 +192,23 @@ fn generate_word_verification_fixtures() {
         status: JobStatus::Success,
     }];
     let bytes_3 = generate_docx_bytes(&clamped_pages, None, None).expect("generate fixture 03");
-    fs::write(dir.join("03_clamped_wide_hostile.docx"), bytes_3).expect("write fixture 03");
+    validate_docx_fixture(
+        "03_clamped_wide_hostile.docx",
+        &bytes_3,
+        &[
+            "<w:tbl>",
+            "[Table truncated: 2 columns omitted to fit document limits]",
+            "Header",
+            "Tall",
+            "Wide",
+        ],
+    );
+
+    if let Ok(dir_str) = std::env::var("AKSARASIGHT_WORD_FIXTURES_DIR") {
+        let dir = PathBuf::from(dir_str);
+        fs::create_dir_all(&dir).expect("create fixtures dir");
+        fs::write(dir.join("01_multipage_features.docx"), &bytes_1).expect("write fixture 01");
+        fs::write(dir.join("02_otsl_merged_tables.docx"), &bytes_2).expect("write fixture 02");
+        fs::write(dir.join("03_clamped_wide_hostile.docx"), &bytes_3).expect("write fixture 03");
+    }
 }

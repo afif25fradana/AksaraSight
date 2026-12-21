@@ -17,7 +17,8 @@ const MAX_ATTR_COLSPAN: usize = 1000;
 const CONTENT_WIDTH_TWIPS: u32 = 9360;
 
 const TABLE_TAG_FRAGMENTS: &[&str] = &[
-    "<tr", "<td", "<th", "</table", "<tbody", "</tbody", "<thead", "</thead", "<tfoot", "</tfoot",
+    "<tr", "</tr", "<td", "</td", "<th", "</th", "</table", "<tbody", "</tbody", "<thead",
+    "</thead", "<tfoot", "</tfoot",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -632,21 +633,19 @@ impl HtmlTableExtractor {
 
     fn handle_starttag(&mut self, tag: &str, attrs: &BTreeMap<String, String>) {
         if tag == "table" {
-            self.table_depth += 1;
-            if self.table_depth > 1 {
+            if self.in_cell || self.table_depth > 1 {
+                self.table_depth += 1;
                 self.nested_table_rows = 0;
                 return;
-            }
-            if self.in_cell {
-                self.flush_cell();
             }
             if self.in_tr {
                 self.flush_row();
             }
-            if self.in_table {
+            if self.in_table || !self.current_table.is_empty() {
                 self.flush_table();
             }
             self.in_table = true;
+            self.table_depth = 1;
             self.current_table.clear();
             self.in_tr = false;
             self.in_cell = false;
@@ -674,6 +673,11 @@ impl HtmlTableExtractor {
                 }
                 return;
             }
+        }
+
+        if matches!(tag, "tr" | "th" | "td") && !self.in_table {
+            self.in_table = true;
+            self.table_depth = 1;
         }
 
         match tag {
@@ -771,7 +775,7 @@ impl HtmlTableExtractor {
             if self.in_tr {
                 self.flush_row();
             }
-            if self.in_table {
+            if self.in_table || !self.current_table.is_empty() {
                 self.flush_table();
             }
             return;
@@ -895,7 +899,7 @@ impl HtmlTableExtractor {
         if self.in_tr {
             self.flush_row();
         }
-        if self.in_table {
+        if self.in_table || !self.current_table.is_empty() {
             self.flush_table();
         }
         self.table_depth = 0;
@@ -1006,12 +1010,19 @@ fn render_parsed_html_table(
     w.write_event(XmlEvent::Start(BytesStart::new("w:tbl")))?;
     write_tbl_pr_and_grid(w, &col_widths)?;
 
+    let mut header_contiguous = true;
     for (r_idx, row_slots) in grid.iter().enumerate() {
         w.write_event(XmlEvent::Start(BytesStart::new("w:tr")))?;
         w.write_event(XmlEvent::Start(BytesStart::new("w:trPr")))?;
         w.write_event(XmlEvent::Empty(BytesStart::new("w:cantSplit")))?;
-        if r_idx < table_data.len() && table_data[r_idx].iter().any(|c| c.is_header) {
+        let is_header_row = header_contiguous
+            && table_data
+                .get(r_idx)
+                .is_some_and(|row| !row.is_empty() && row.iter().all(|c| c.is_header));
+        if is_header_row {
             w.write_event(XmlEvent::Empty(BytesStart::new("w:tblHeader")))?;
+        } else {
+            header_contiguous = false;
         }
         w.write_event(XmlEvent::End(BytesEnd::new("w:trPr")))?;
 
@@ -1254,10 +1265,14 @@ impl MdDocxRenderer {
             if matches!(events[idx], MdEvent::Start(Tag::HtmlBlock)) {
                 let (block_html, next_idx) = collect_html_block(&events, idx);
                 idx = next_idx;
-                if block_html.to_ascii_lowercase().contains("<table") {
+                let block_lower = block_html.to_ascii_lowercase();
+                let mut open_tables = update_open_table_balance(0, &block_lower);
+                self.close_tight_list_para_before_block(w)?;
+                self.flush_active_para(w)?;
+                if open_tables > 0 {
                     let mut accumulated = vec![block_html];
                     while idx < events.len()
-                        && !accumulated.join("\n").to_ascii_lowercase().contains("</table>")
+                        && open_tables > 0
                         && matches!(events[idx], MdEvent::Start(Tag::HtmlBlock))
                     {
                         let (peek_html, peek_next) = collect_html_block(&events, idx);
@@ -1265,6 +1280,7 @@ impl MdDocxRenderer {
                         if TABLE_TAG_FRAGMENTS.iter().any(|f| peek_lower.contains(f))
                             && !peek_lower.trim_start().starts_with("<table")
                         {
+                            open_tables = update_open_table_balance(open_tables, &peek_lower);
                             accumulated.push(peek_html);
                             idx = peek_next;
                         } else {
@@ -1272,10 +1288,8 @@ impl MdDocxRenderer {
                         }
                     }
                     let combined = accumulated.join("\n");
-                    self.flush_active_para(w)?;
                     self.render_html_block(w, &combined)?;
                 } else {
-                    self.flush_active_para(w)?;
                     self.render_html_block(w, &block_html)?;
                 }
                 continue;
@@ -1589,6 +1603,38 @@ impl MdDocxRenderer {
     }
 }
 
+fn update_open_table_balance(mut open_tables: usize, html_lower: &str) -> usize {
+    let bytes = html_lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &html_lower[i..];
+            if rest.starts_with("<table")
+                && rest
+                    .as_bytes()
+                    .get(6)
+                    .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+            {
+                open_tables = open_tables.saturating_add(1);
+                i += 6;
+                continue;
+            }
+            if rest.starts_with("</table")
+                && rest
+                    .as_bytes()
+                    .get(7)
+                    .is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+            {
+                open_tables = open_tables.saturating_sub(1);
+                i += 7;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    open_tables
+}
+
 fn collect_html_block(events: &[MdEvent<'_>], start_idx: usize) -> (String, usize) {
     let mut out = String::new();
     let mut i = start_idx + 1;
@@ -1626,6 +1672,7 @@ fn build_document_xml(
     ));
     w.write_event(XmlEvent::Start(doc_el))?;
     w.write_event(XmlEvent::Start(BytesStart::new("w:body")))?;
+    let body_start_len = w.get_ref().len();
 
     let valid_pages: Vec<&ExportPage> = pages
         .iter()
@@ -1688,6 +1735,11 @@ fn build_document_xml(
                 write_para(&mut w, &ParaSpec::default(), &[InlinePiece::PageBreak])?;
             }
         }
+    }
+
+    let wrote_body_block = w.get_ref().len() > body_start_len;
+    if !wrote_body_block {
+        write_para(&mut w, &ParaSpec::default(), &[])?;
     }
 
     w.write_event(XmlEvent::Start(BytesStart::new("w:sectPr")))?;
@@ -2567,7 +2619,8 @@ mod tests {
     fn test_render_markdown_page_empty_and_fallback_node() {
         let bytes_ws = generate_docx_bytes(&[page(1, "   \n\t  \n")], None, None).unwrap();
         let doc_ws = parse_docx_bytes(&bytes_ws);
-        assert!(doc_ws.paragraphs.is_empty());
+        assert_eq!(doc_ws.paragraphs.len(), 1);
+        assert!(doc_ws.paragraphs[0].text().is_empty());
 
         let bytes_div =
             generate_docx_bytes(&[page(1, "<div>Fallback raw content string</div>")], None, None)
@@ -3406,5 +3459,91 @@ mod tests {
                 .iter()
                 .any(|p| p.text() == "Second page")
         );
+    }
+
+    #[test]
+    fn continuation_table_after_closed_table_preserves_all_rows() {
+        let md = "<table><tr><th>A</th></tr><tr><td>1</td></tr></table>\n\
+                  <table>\n\
+                  <tr><td>2</td></tr>\n\n\
+                  <tr><td>3</td></tr>\n\
+                  </table>";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert_eq!(doc.tables.len(), 2);
+        assert_eq!(doc.tables[0].grid_texts(), vec![vec!["A"], vec!["1"]]);
+        assert_eq!(doc.tables[1].grid_texts(), vec![vec!["2"], vec!["3"]]);
+    }
+
+    #[test]
+    fn orphan_tr_fragment_is_flushed() {
+        let md = "<tr><td>Orphan 1</td><td>Orphan 2</td></tr>";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert_eq!(doc.tables.len(), 1);
+        assert_eq!(doc.tables[0].grid_texts(), vec![vec!["Orphan 1", "Orphan 2"]]);
+
+        let md_before_table = "<tr><td>Before</td></tr><table><tr><td>Inside</td></tr></table>";
+        let bytes2 = generate_docx_bytes(&[page(1, md_before_table)], None, None).unwrap();
+        let doc2 = parse_docx_bytes(&bytes2);
+        assert_eq!(doc2.tables.len(), 2);
+        assert_eq!(doc2.tables[0].grid_texts(), vec![vec!["Before"]]);
+        assert_eq!(doc2.tables[1].grid_texts(), vec![vec!["Inside"]]);
+    }
+
+    #[test]
+    fn row_header_th_does_not_mark_body_rows_as_tbl_header() {
+        let html = "<table>\n\
+                    <tr><th>Metric</th><th>Value</th></tr>\n\
+                    <tr><th>Revenue</th><td>100</td></tr>\n\
+                    <tr><th>Total</th><th>100</th></tr>\n\
+                    </table>";
+        let bytes = generate_docx_bytes(&[page(1, html)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert_eq!(doc.tables.len(), 1);
+        assert_eq!(doc.tables[0].rows.len(), 3);
+        assert!(doc.tables[0].rows[0].has_tbl_header);
+        assert!(!doc.tables[0].rows[1].has_tbl_header);
+        assert!(!doc.tables[0].rows[2].has_tbl_header);
+    }
+
+    #[test]
+    fn html_table_in_tight_list_item_emits_no_trailing_empty_bullet() {
+        let md = "- <table><tr><td>Cell</td></tr></table>\n- Next item";
+        let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+        let doc = parse_docx_bytes(&bytes);
+        assert_eq!(doc.tables.len(), 1);
+        let empty_bullets = doc
+            .paragraphs
+            .iter()
+            .filter(|p| p.style.as_deref() == Some("ListBullet") && p.text().trim().is_empty())
+            .count();
+        assert_eq!(empty_bullets, 0);
+        assert!(
+            doc.paragraphs
+                .iter()
+                .any(|p| p.style.as_deref() == Some("ListBullet") && p.text() == "Next item")
+        );
+    }
+
+    #[test]
+    fn empty_table_page_still_emits_body_paragraph_before_sectpr() {
+        for bytes in [
+            generate_docx_bytes(&[page(1, "<table></table>")], None, None).unwrap(),
+            generate_docx_bytes(&[], None, None).unwrap(),
+        ] {
+            let doc = parse_docx_bytes(&bytes);
+            assert!(doc.tables.is_empty());
+            assert_eq!(doc.paragraphs.len(), 1);
+            let p_pos = doc
+                .raw_document_xml
+                .find("<w:p")
+                .expect("expected fallback paragraph in body");
+            let sect_pos = doc
+                .raw_document_xml
+                .find("<w:sectPr>")
+                .expect("expected sectPr in body");
+            assert!(p_pos < sect_pos);
+        }
     }
 }

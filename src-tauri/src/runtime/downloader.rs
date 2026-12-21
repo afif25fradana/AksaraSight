@@ -109,14 +109,23 @@ pub fn pinned_runtime_hash(asset_name: &str) -> Option<&'static str> {
         .map(|(_, hash)| *hash)
 }
 
-pub fn compute_sha256_file(path: &Path) -> Result<String, std::io::Error> {
+fn compute_sha256_inner(
+    path: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<String, DownloaderError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DownloaderError::Cancelled);
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(DownloaderError::Cancelled);
         }
         hasher.update(&buf[..n]);
     }
@@ -124,32 +133,22 @@ pub fn compute_sha256_file(path: &Path) -> Result<String, std::io::Error> {
     Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+pub fn compute_sha256_file(path: &Path) -> Result<String, std::io::Error> {
+    compute_sha256_inner(path, None).map_err(|err| match err {
+        DownloaderError::Io(io_err) => io_err,
+        other => std::io::Error::other(other.to_string()),
+    })
+}
+
 pub async fn compute_sha256_cancellable(
     path: PathBuf,
     cancel: CancellationToken,
 ) -> Result<String, DownloaderError> {
-    tokio::task::spawn_blocking(move || {
-        let mut file = File::open(&path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            if cancel.is_cancelled() {
-                return Err(DownloaderError::Cancelled);
-            }
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            if cancel.is_cancelled() {
-                return Err(DownloaderError::Cancelled);
-            }
-            hasher.update(&buf[..n]);
-        }
-        let digest = hasher.finalize();
-        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
-    })
-    .await
-    .map_err(|e| DownloaderError::Io(std::io::Error::other(format!("SHA-256 task failed: {e}"))))?
+    tokio::task::spawn_blocking(move || compute_sha256_inner(&path, Some(&cancel)))
+        .await
+        .map_err(|e| {
+            DownloaderError::Io(std::io::Error::other(format!("SHA-256 task failed: {e}")))
+        })?
 }
 
 pub fn is_runtime_installed(tag: &str, backend: BackendKind) -> bool {
@@ -403,7 +402,7 @@ pub(crate) fn validate_binary_with_args_and_timeout(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        cmd.creation_flags(crate::constants::CREATE_NO_WINDOW);
     }
 
     // CreateProcessW inherits the process error mode, so serialize and scope SetErrorMode strictly around spawn.
@@ -1840,5 +1839,26 @@ mod tests {
             "expected Cancelled, got {inner:?}"
         );
         assert!(elapsed < Duration::from_secs(1), "took too long: {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn sha256_helpers_fail_loud_on_missing_file_and_pinned_hash_rejects_unknown() {
+        let dir = tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.bin");
+
+        let sync_err = compute_sha256_file(&missing).unwrap_err();
+        assert_eq!(sync_err.kind(), std::io::ErrorKind::NotFound);
+
+        let async_err = compute_sha256_cancellable(missing, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            async_err,
+            DownloaderError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        assert!(pinned_runtime_hash("unknown-asset.zip").is_none());
+        let known = pinned_runtime_hash("llama-b11361-bin-win-cpu-x64.zip").expect("known hash");
+        assert_eq!(known.len(), 64);
     }
 }

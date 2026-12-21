@@ -74,7 +74,6 @@ pub struct StoredDocument {
     pub prompt_mode: PromptMode,
     pub dpi: u16,
     pub pages_data: HashMap<u32, PageResult>,
-    pub last_result: Option<OcrResult>,
     pub cancel_token: CancellationToken,
 }
 
@@ -101,23 +100,32 @@ impl StoredDocument {
         self.to_dto_with_position(None)
     }
 
-    pub fn to_dto_with_position(&self, queue_position: Option<usize>) -> DocumentItemDto {
-        let mut sorted_pages: Vec<(&u32, &PageResult)> = self.pages_data.iter().collect();
-        sorted_pages.sort_by_key(|(k, _)| **k);
-
-        let extracted_text = sorted_pages
-            .iter()
-            .filter(|(_, p)| {
+    fn valid_sorted_pages(&self, page_number: Option<u32>) -> Vec<&PageResult> {
+        let mut sorted: Vec<&PageResult> = self
+            .pages_data
+            .values()
+            .filter(|p| {
                 matches!(p.status, JobStatus::Success | JobStatus::Partial)
                     && !p.markdown.trim().is_empty()
+                    && page_number.is_none_or(|n| p.page_num == n)
             })
-            .map(|(_, p)| p.markdown.as_str())
+            .collect();
+        sorted.sort_by_key(|p| p.page_num);
+        sorted
+    }
+
+    pub fn to_dto_with_position(&self, queue_position: Option<usize>) -> DocumentItemDto {
+        let extracted_text = self
+            .valid_sorted_pages(None)
+            .into_iter()
+            .map(|p| p.markdown.as_str())
             .collect::<Vec<_>>()
             .join("\n\n---\n\n");
 
-        let pages_dto = sorted_pages
-            .into_iter()
-            .map(|(num, p)| (*num, page_result_to_dto(p)))
+        let pages_dto = self
+            .pages_data
+            .iter()
+            .map(|(&num, p)| (num, page_result_to_dto(p)))
             .collect();
 
         DocumentItemDto {
@@ -178,6 +186,7 @@ impl DocumentRegistry {
         dto
     }
 
+    #[cfg(test)]
     pub fn get_path(&self, doc_id: &str) -> Option<PathBuf> {
         let inner = self.inner.lock().expect("queue lock");
         inner
@@ -185,15 +194,6 @@ impl DocumentRegistry {
             .iter()
             .find(|d| d.id == doc_id)
             .map(|d| d.path.clone())
-    }
-
-    pub fn get_page_count(&self, doc_id: &str) -> Option<u32> {
-        let inner = self.inner.lock().expect("queue lock");
-        inner
-            .docs
-            .iter()
-            .find(|d| d.id == doc_id)
-            .map(|d| d.page_count)
     }
 
     pub fn get_preview_target(&self, doc_id: &str) -> Option<(PathBuf, u32)> {
@@ -205,6 +205,7 @@ impl DocumentRegistry {
             .map(|d| (d.path.clone(), d.page_count))
     }
 
+    #[cfg(test)]
     pub fn get_dto(&self, doc_id: &str) -> Option<DocumentItemDto> {
         let inner = self.inner.lock().expect("queue lock");
         let pos = inner
@@ -233,29 +234,6 @@ impl DocumentRegistry {
                 d.to_dto_with_position(pos)
             })
             .collect()
-    }
-
-    pub fn enqueue(&self, doc_id: &str) -> bool {
-        let mut inner = self.inner.lock().expect("queue lock");
-        if let Some(d) = inner.docs.iter_mut().find(|d| d.id == doc_id) {
-            if d.status == QueueDocStatus::Processing {
-                return false;
-            }
-            if d.status == QueueDocStatus::Waiting {
-                if !inner.pending.iter().any(|id| id == doc_id) {
-                    inner.pending.push_back(doc_id.to_string());
-                }
-                return true;
-            }
-            d.status = QueueDocStatus::Waiting;
-            d.status_note = None;
-            d.cancel_token = CancellationToken::new();
-            if !inner.pending.iter().any(|id| id == doc_id) {
-                inner.pending.push_back(doc_id.to_string());
-            }
-            return true;
-        }
-        false
     }
 
     pub fn enqueue_with_options(
@@ -300,7 +278,6 @@ impl DocumentRegistry {
                 d.status = QueueDocStatus::Processing;
                 d.status_note = None;
                 d.pages_data.clear();
-                d.last_result = None;
                 return Some((
                     d.id.clone(),
                     d.path.clone(),
@@ -362,7 +339,6 @@ impl DocumentRegistry {
         };
         d.status = status;
         d.status_note = note.clone();
-        d.last_result = Some(result);
         Some((status, note))
     }
 
@@ -378,10 +354,6 @@ impl DocumentRegistry {
         Some((QueueDocStatus::Failed, Some(error)))
     }
 
-    pub fn get_export_markdown(&self, doc_id: &str) -> Option<(String, String)> {
-        self.get_export_markdown_scoped(doc_id, None, true)
-    }
-
     pub fn get_export_markdown_scoped(
         &self,
         doc_id: &str,
@@ -390,16 +362,7 @@ impl DocumentRegistry {
     ) -> Option<(String, String)> {
         let inner = self.inner.lock().expect("queue lock");
         let d = inner.docs.iter().find(|d| d.id == doc_id)?;
-        let mut sorted: Vec<&PageResult> = d
-            .pages_data
-            .values()
-            .filter(|p| {
-                matches!(p.status, JobStatus::Success | JobStatus::Partial)
-                    && !p.markdown.trim().is_empty()
-                    && page_number.is_none_or(|n| p.page_num == n)
-            })
-            .collect();
-        sorted.sort_by_key(|p| p.page_num);
+        let sorted = d.valid_sorted_pages(page_number);
 
         let separator = if include_page_breaks {
             "\n\n---\n\n"
@@ -418,6 +381,7 @@ impl DocumentRegistry {
     /// Returns `(doc_name, sorted_valid_pages, partial_notice)` for `.docx` export.
     /// Filters to `JobStatus::Success | JobStatus::Partial` with non-whitespace markdown,
     /// sorted ascending by `page_num`. Only sets `partial_notice` for `Truncated` or `Failed`.
+    #[cfg(test)]
     pub fn get_export_pages(
         &self,
         doc_id: &str,
@@ -432,16 +396,7 @@ impl DocumentRegistry {
     ) -> Option<(String, Vec<ExportPage>, Option<String>)> {
         let inner = self.inner.lock().expect("queue lock");
         let d = inner.docs.iter().find(|d| d.id == doc_id)?;
-        let mut sorted: Vec<&PageResult> = d
-            .pages_data
-            .values()
-            .filter(|p| {
-                matches!(p.status, JobStatus::Success | JobStatus::Partial)
-                    && !p.markdown.trim().is_empty()
-                    && page_number.is_none_or(|n| p.page_num == n)
-            })
-            .collect();
-        sorted.sort_by_key(|p| p.page_num);
+        let sorted = d.valid_sorted_pages(page_number);
 
         let notice = match page_number {
             None => {
@@ -540,13 +495,12 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
         assert_eq!(reg.get_path("doc-1"), Some(PathBuf::from(r"C:\docs\a.pdf")));
         assert_eq!(reg.get_path("unknown"), None);
 
-        assert!(reg.enqueue("doc-1"));
+        assert!(reg.enqueue_with_options("doc-1", PromptMode::Text, 100).is_ok());
         assert_eq!(reg.list()[0].status, QueueDocStatus::Waiting);
 
         assert!(reg.cancel("doc-1"));
@@ -568,7 +522,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
         assert_eq!(reg.clear_finished(), 1);
@@ -589,11 +542,10 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
 
-        assert!(reg.enqueue("doc-1"));
+        assert!(reg.enqueue_with_options("doc-1", PromptMode::Text, 100).is_ok());
         let (_, _, _, _, active_token) = reg.pop_next_pending().expect("popped pending doc");
         assert!(!active_token.is_cancelled());
 
@@ -605,7 +557,7 @@ mod tests {
             reg.enqueue_with_options("missing", PromptMode::Text, 100),
             Err(EnqueueError::NotFound)
         );
-        assert!(!reg.enqueue("doc-1"));
+        assert!(reg.enqueue_with_options("doc-1", PromptMode::Text, 100).is_err());
         assert_eq!(reg.get_dto("doc-1").unwrap().status, QueueDocStatus::Processing);
         assert_eq!(reg.get_dto("doc-1").unwrap().queue_position, None);
 
@@ -627,7 +579,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
         assert_eq!(
@@ -653,12 +604,11 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
         assert!(!reg.has_active_job());
 
-        assert!(reg.enqueue("doc-1"));
+        assert!(reg.enqueue_with_options("doc-1", PromptMode::Text, 100).is_ok());
         assert!(reg.has_active_job());
 
         let _ = reg.pop_next_pending().unwrap();
@@ -682,7 +632,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         };
 
@@ -800,7 +749,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: pages_done.clone(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
 
@@ -834,7 +782,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: pages_done.clone(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
         let (_, _, notice_trunc) = reg.get_export_pages("doc-trunc").unwrap();
@@ -851,7 +798,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: pages_done,
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
         let (_, _, notice_failed) = reg.get_export_pages("doc-failed").unwrap();
@@ -927,7 +873,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: pages,
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
 
@@ -1019,7 +964,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: pages,
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
 

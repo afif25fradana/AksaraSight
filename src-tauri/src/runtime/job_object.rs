@@ -103,7 +103,7 @@ mod tests {
         let job = WinJobObject::create_kill_on_close().expect("create job");
         let mut child = Command::new("cmd.exe")
             .args(["/C", "ping -n 30 127.0.0.1 >nul"])
-            .creation_flags(0x0800_0000)
+            .creation_flags(crate::constants::CREATE_NO_WINDOW)
             .spawn()
             .expect("spawn dummy child");
 
@@ -138,5 +138,18 @@ mod tests {
         let invalid_handle = unsafe { BorrowedHandle::borrow_raw(-1isize as *mut c_void) };
         let invalid_err = job.assign_process(invalid_handle).unwrap_err();
         assert_eq!(invalid_err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn empty_job_drops_cleanly_and_rejects_bogus_kernel_handle() {
+        use std::os::windows::io::BorrowedHandle;
+
+        let empty_job = WinJobObject::create_kill_on_close().expect("create empty job");
+        drop(empty_job);
+
+        let job = WinJobObject::create_kill_on_close().expect("create job");
+        let bogus_handle = unsafe { BorrowedHandle::borrow_raw(0x1234_usize as *mut c_void) };
+        let err = job.assign_process(bogus_handle).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

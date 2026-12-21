@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
-pub const APP_VERSION: &str = "2.0.0";
 pub const APP_DIR_NAME: &str = "AksaraSight";
+
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "tiff", "tif", "bmp", "webp", "pdf",
@@ -52,7 +54,6 @@ pub const VLM_MMPROJ_FILENAME: &str = "PaddleOCR-VL-1.6-GGUF-mmproj.gguf";
 pub const VLM_MMPROJ_SHA256: &str =
     "204d757d7610d9b3faab10d506d69e5b244e32bf765e2bab2d0167e65e0a058a";
 pub const VLM_MMPROJ_SIZE_BYTES: u64 = 881_770_560;
-pub const TOTAL_VLM_MODEL_BYTES: u64 = VLM_MODEL_SIZE_BYTES + VLM_MMPROJ_SIZE_BYTES;
 pub const REQUIRED_EXTRA_DISK_BYTES: u64 = 500_000_000;
 
 // Pinned Layout ONNX model (PP-DocLayoutV3)
@@ -66,6 +67,10 @@ pub const LAYOUT_MODEL_SHA256: &str =
 pub fn is_supported_extension(ext_without_dot: &str) -> bool {
     let lower = ext_without_dot.trim_start_matches('.').to_ascii_lowercase();
     SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+}
+
+pub fn is_supported_dpi(dpi: u16) -> bool {
+    matches!(dpi, 100 | 150 | 200)
 }
 
 pub fn huggingface_resolve_url(repo: &str, revision: &str, filename: &str) -> String {

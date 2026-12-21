@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 
-use crate::commands::AppState;
+use crate::commands::{AppState, emit_or_warn};
 use crate::commands::downloads::DownloadCoordinator;
 use crate::runtime::downloader::DownloadTarget;
 use crate::runtime::server::{ServerStatus, ServerStatusInfo};
@@ -49,7 +49,7 @@ pub async fn start_server(
         .map_err(|e| format!("Failed to join server start task: {e}"))?;
 
     let snapshot = state.server.status_snapshot();
-    let _ = app.emit("server-status", snapshot.clone());
+    emit_or_warn(&app, "server-status", snapshot.clone());
     state.server_poll_notify.notify_one();
 
     start_res.map_err(|e| e.to_string())?;
@@ -72,7 +72,7 @@ pub async fn stop_server(
         .map_err(|e| format!("Failed to join server stop task: {e}"))?;
 
     let snapshot = state.server.status_snapshot();
-    let _ = app.emit("server-status", snapshot.clone());
+    emit_or_warn(&app, "server-status", snapshot.clone());
     state.server_poll_notify.notify_one();
     Ok(snapshot)
 }
@@ -91,7 +91,7 @@ pub fn spawn_server_status_monitor(app: AppHandle) {
             let key = (info.status, info.pid, info.message.clone());
             if last_key.as_ref() != Some(&key) {
                 last_key = Some(key);
-                let _ = app.emit("server-status", info.clone());
+                emit_or_warn(&app, "server-status", info.clone());
             }
 
             match info.status {

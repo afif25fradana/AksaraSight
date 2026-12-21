@@ -84,7 +84,6 @@ pub struct RegionResult {
     pub status: RegionStatus,
     pub truncated: bool,
     pub error: Option<String>,
-    pub raw_json: Option<serde_json::Value>,
 }
 
 pub fn prompt_for_label(label: &str) -> &'static str {
@@ -446,10 +445,6 @@ impl LayoutDetector {
             score_threshold,
             session: Mutex::new(None),
         }
-    }
-
-    pub fn model_path(&self) -> &Path {
-        &self.model_path
     }
 
     pub fn ensure_session(&self) -> Result<(), LayoutError> {

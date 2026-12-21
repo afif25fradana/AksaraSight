@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::constants::{
     DEFAULT_MAX_IMAGE_DIMENSION, DEFAULT_MAX_RETRIES, DEFAULT_MAX_TOKENS, DEFAULT_PORT,
-    DEFAULT_TIMEOUT_SECS,
+    DEFAULT_TIMEOUT_SECS, is_supported_dpi,
 };
 
 #[derive(Debug, Error)]
@@ -56,14 +56,6 @@ pub enum PromptMode {
 }
 
 impl PromptMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Text => "text",
-            Self::Table => "table",
-            Self::Formula => "formula",
-        }
-    }
-
     pub fn preset_prompt(self) -> &'static str {
         match self {
             Self::Text => "OCR:",
@@ -105,7 +97,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn validate(&self) -> Result<(), SettingsError> {
-        if !matches!(self.dpi, 100 | 150 | 200) {
+        if !is_supported_dpi(self.dpi) {
             return Err(SettingsError::InvalidDpi(self.dpi));
         }
         if self.port == 0 {

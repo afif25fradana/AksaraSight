@@ -34,7 +34,7 @@ fn is_valid_doc_id(id: &str) -> bool {
 pub fn parse_preview_route(uri: &Uri) -> Result<PreviewRoute, StatusCode> {
     let raw_uri = uri.to_string();
     let path = uri.path();
-    if contains_traversal_markers(&raw_uri) || contains_traversal_markers(path) {
+    if contains_traversal_markers(&raw_uri) {
         return Err(StatusCode::NOT_FOUND);
     }
 
@@ -174,7 +174,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         }
     }
@@ -264,5 +263,44 @@ mod tests {
             .unwrap();
         let post_resp = handle_preview_request(&post_req, registry).await;
         assert_eq!(post_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[test]
+    fn parse_preview_route_enforces_host_id_page_traversal_and_dpi_bounds() {
+        let ok_scheme: Uri = "aksara://preview/doc_1-a/2?dpi=10".parse().unwrap();
+        assert_eq!(
+            parse_preview_route(&ok_scheme),
+            Ok(PreviewRoute {
+                doc_id: "doc_1-a".to_string(),
+                page_num: 2,
+                dpi: 72,
+            })
+        );
+
+        let clamped_high: Uri = "http://aksara.localhost/preview/doc_1/3?dpi=999".parse().unwrap();
+        assert_eq!(parse_preview_route(&clamped_high).unwrap().dpi, 300);
+
+        let bad_dpi: Uri = "http://aksara.localhost/preview/doc_1/1?dpi=abc".parse().unwrap();
+        assert_eq!(parse_preview_route(&bad_dpi), Err(StatusCode::BAD_REQUEST));
+
+        let long_id = "a".repeat(129);
+        let long_uri = format!("http://aksara.localhost/preview/{long_id}/1");
+        for bad in [
+            "aksara://other/doc-1/1",
+            "http://aksara.localhost/preview/doc$bad/1",
+            "http://aksara.localhost/preview/doc-1/notanumber",
+            "http://aksara.localhost/preview/doc-1/0",
+            "http://aksara.localhost/preview/doc-1/99999999999999999999",
+            "http://aksara.localhost/preview/doc-1/1?q=%2fetc",
+            "http://aksara.localhost/preview/doc-1/1?q=%2E%2E",
+            long_uri.as_str(),
+        ] {
+            let uri: Uri = bad.parse().unwrap();
+            assert_eq!(
+                parse_preview_route(&uri),
+                Err(StatusCode::NOT_FOUND),
+                "URI should be rejected with 404: {bad}"
+            );
+        }
     }
 }

@@ -302,7 +302,7 @@ impl ServerManager {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
+            cmd.creation_flags(crate::constants::CREATE_NO_WINDOW);
         }
 
         #[cfg(windows)]
@@ -336,17 +336,30 @@ impl ServerManager {
         };
 
         let log_file_path = logs_dir().join("llama-server.log");
-        if let Some(parent) = log_file_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if let Some(parent) = log_file_path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            tracing::warn!(
+                "Failed to create llama-server log directory '{}': {err}",
+                parent.display()
+            );
         }
-        let log_file = Arc::new(Mutex::new(
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&log_file_path)
-                .ok(),
-        ));
+        let opened_log = match OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_file_path)
+        {
+            Ok(file) => Some(file),
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to open llama-server log '{}': {err}",
+                    log_file_path.display()
+                );
+                None
+            }
+        };
+        let log_file = Arc::new(Mutex::new(opened_log));
 
         if let Some(stdout) = child.stdout.take() {
             spawn_log_reader(stdout, Arc::clone(&logs_ref), Arc::clone(&log_file));
@@ -543,8 +556,10 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
             }
             if let Ok(mut f_guard) = file.lock()
                 && let Some(ref mut f) = *f_guard
+                && let Err(err) = writeln!(f, "{cleaned}")
             {
-                let _ = writeln!(f, "{cleaned}");
+                tracing::warn!("Failed to write to llama-server.log: {err}");
+                *f_guard = None;
             }
         }
     });
@@ -702,7 +717,7 @@ mod tests {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
-                    .creation_flags(0x0800_0000);
+                    .creation_flags(crate::constants::CREATE_NO_WINDOW);
                 let child = cmd.spawn().unwrap();
                 {
                     let mut guard = mgr.inner.lock().unwrap();

@@ -18,6 +18,18 @@ pub struct HardwareHint {
     pub recommended_backend: BackendKind,
 }
 
+impl HardwareHint {
+    fn cpu_fallback() -> Self {
+        Self {
+            gpu_name: None,
+            vram_mb: None,
+            driver_version: None,
+            cuda_supported: false,
+            recommended_backend: BackendKind::Cpu,
+        }
+    }
+}
+
 pub fn parse_driver_version(raw: &str) -> Option<(u32, u32)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -74,11 +86,16 @@ pub(crate) fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> O
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(crate::constants::CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd.spawn().ok()?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!("Failed to spawn hardware probe command: {err}");
+            return None;
+        }
+    };
     let stdout = child.stdout.take()?;
     // Drain stdout concurrently on a bounded 64 KiB reader to prevent pipe-buffer deadlock.
     let reader = std::thread::spawn(move || {
@@ -94,13 +111,15 @@ pub(crate) fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> O
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    tracing::warn!("Hardware probe command timed out after {timeout:?}");
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(20).min(deadline - now));
             }
-            Err(_) => {
+            Err(err) => {
+                tracing::warn!("Failed waiting on hardware probe command: {err}");
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;
@@ -108,22 +127,27 @@ pub(crate) fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> O
         }
     };
 
-    let bytes = reader.join().ok()?;
-    status
-        .filter(|s| s.success())
-        .map(|_| String::from_utf8_lossy(&bytes).into_owned())
+    let bytes = match reader.join() {
+        Ok(b) => b,
+        Err(_) => {
+            tracing::warn!("Hardware probe stdout reader thread panicked");
+            return None;
+        }
+    };
+    match status {
+        Some(s) if s.success() => Some(String::from_utf8_lossy(&bytes).into_owned()),
+        Some(s) => {
+            tracing::warn!("Hardware probe command exited with non-zero status: {s}");
+            None
+        }
+        None => None,
+    }
 }
 
 /// Lightweight default hardware check using `nvidia-smi.exe` only.
 pub fn detect_hardware_default() -> HardwareHint {
     let Some(nvsmi) = find_nvidia_smi() else {
-        return HardwareHint {
-            gpu_name: None,
-            vram_mb: None,
-            driver_version: None,
-            cuda_supported: false,
-            recommended_backend: BackendKind::Cpu,
-        };
+        return HardwareHint::cpu_fallback();
     };
 
     let mut cmd = Command::new(nvsmi);
@@ -133,13 +157,7 @@ pub fn detect_hardware_default() -> HardwareHint {
     ]);
 
     let Some(stdout) = run_command_with_timeout(cmd, NVIDIA_SMI_TIMEOUT) else {
-        return HardwareHint {
-            gpu_name: None,
-            vram_mb: None,
-            driver_version: None,
-            cuda_supported: false,
-            recommended_backend: BackendKind::Cpu,
-        };
+        return HardwareHint::cpu_fallback();
     };
 
     match parse_nvidia_smi_csv(&stdout) {
@@ -159,13 +177,10 @@ pub fn detect_hardware_default() -> HardwareHint {
                 },
             }
         }
-        None => HardwareHint {
-            gpu_name: None,
-            vram_mb: None,
-            driver_version: None,
-            cuda_supported: false,
-            recommended_backend: BackendKind::Cpu,
-        },
+        None => {
+            tracing::warn!("Failed to parse nvidia-smi CSV output; falling back to CPU");
+            HardwareHint::cpu_fallback()
+        }
     }
 }
 

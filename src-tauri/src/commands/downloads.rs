@@ -2,10 +2,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, State};
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::AppState;
+use crate::commands::{AppState, emit_or_warn};
 use crate::constants::{PINNED_LLAMA_BUILD, layout_models_dir, vlm_models_dir};
 use crate::runtime::downloader::{
     DownloadProgress, DownloadTarget, DownloaderError, download_layout_model as dl_layout,
@@ -140,41 +140,83 @@ pub(crate) fn guard_no_active_extraction(
     Ok(())
 }
 
-fn emit_throttled(
-    app: &AppHandle,
-    downloads: &Arc<Mutex<DownloadCoordinator>>,
-    prog: DownloadProgress,
-    last_emit: &mut Instant,
-    last_stage: &mut String,
-    last_pct: &mut f64,
-) {
-    let now = Instant::now();
-    let stage_changed = prog.stage != *last_stage;
-    let pct_delta = (prog.percent - *last_pct).abs();
-    if stage_changed
-        || pct_delta >= 1.0
-        || now.duration_since(*last_emit) >= PROGRESS_EMIT_INTERVAL
-        || prog.percent >= 100.0
-    {
-        *last_emit = now;
-        *last_stage = prog.stage.clone();
-        *last_pct = prog.percent;
+struct ProgressEmitter {
+    app: AppHandle,
+    downloads: Arc<Mutex<DownloadCoordinator>>,
+    last_emit: Instant,
+    last_stage: String,
+    last_pct: f64,
+}
 
-        let ev = DownloadProgressEvent {
-            target: prog.target,
-            stage: prog.stage,
-            current_file: prog.current_file,
-            bytes_downloaded: prog.bytes_downloaded,
-            total_bytes: prog.total_bytes,
-            percent: prog.percent,
-            done: false,
-            error: None,
-        };
-        if let Ok(mut guard) = downloads.lock() {
-            guard.update_progress(ev.clone());
+impl ProgressEmitter {
+    fn new(app: AppHandle, downloads: Arc<Mutex<DownloadCoordinator>>) -> Self {
+        Self {
+            app,
+            downloads,
+            last_emit: Instant::now() - PROGRESS_EMIT_INTERVAL,
+            last_stage: String::new(),
+            last_pct: -1.0,
         }
-        let _ = app.emit("download-progress", ev);
     }
+
+    fn report(&mut self, prog: DownloadProgress) {
+        let now = Instant::now();
+        let stage_changed = prog.stage != self.last_stage;
+        let pct_delta = (prog.percent - self.last_pct).abs();
+        if stage_changed
+            || pct_delta >= 1.0
+            || now.duration_since(self.last_emit) >= PROGRESS_EMIT_INTERVAL
+            || prog.percent >= 100.0
+        {
+            self.last_emit = now;
+            self.last_stage = prog.stage.clone();
+            self.last_pct = prog.percent;
+
+            let ev = DownloadProgressEvent {
+                target: prog.target,
+                stage: prog.stage,
+                current_file: prog.current_file,
+                bytes_downloaded: prog.bytes_downloaded,
+                total_bytes: prog.total_bytes,
+                percent: prog.percent,
+                done: false,
+                error: None,
+            };
+            if let Ok(mut guard) = self.downloads.lock() {
+                guard.update_progress(ev.clone());
+            }
+            emit_or_warn(&self.app, "download-progress", ev);
+        }
+    }
+}
+
+fn spawn_download_task<F, Fut>(
+    app: AppHandle,
+    state: &AppState,
+    target: DownloadTarget,
+    work: F,
+) -> Result<(), String>
+where
+    F: FnOnce(CancellationToken, ProgressEmitter) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), DownloaderError>> + Send + 'static,
+{
+    let token = {
+        let mut guard = state
+            .downloads
+            .lock()
+            .map_err(|_| "Downloads lock poisoned".to_string())?;
+        guard.try_start(target, &state.app_shutdown)?
+    };
+    emit_or_warn(&app, "download-progress", initial_progress_event(target));
+    let downloads = Arc::clone(&state.downloads);
+
+    tauri::async_runtime::spawn(async move {
+        let slot_guard = DownloadSlotGuard::new(app.clone(), Arc::clone(&downloads), target);
+        let progress = ProgressEmitter::new(app, downloads);
+        let res = work(token, progress).await;
+        slot_guard.complete(res);
+    });
+    Ok(())
 }
 
 fn finish_and_emit(
@@ -212,7 +254,7 @@ fn finish_and_emit(
             error: Some(err.to_string()),
         },
     };
-    let _ = app.emit("download-progress", event);
+    emit_or_warn(app, "download-progress", event);
 }
 
 struct DownloadSlotGuard {
@@ -274,7 +316,14 @@ pub async fn get_download_status(state: State<'_, AppState>) -> Result<DownloadS
                 is_runtime_installed(PINNED_LLAMA_BUILD, b),
             );
         }
-        let vlm_installed = matches!(get_local_vlm_model_paths(None, false), Ok(Some(_)));
+        let vlm_installed = match get_local_vlm_model_paths(None, false) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(err) => {
+                tracing::warn!("VLM model integrity/IO check failed: {err}");
+                false
+            }
+        };
         let (layout_installed, layout_corrupt) = match get_local_layout_model_path(None, false) {
             Ok(Some(_)) => (true, None),
             Ok(None) => (false, None),
@@ -301,86 +350,36 @@ pub async fn download_runtime(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     guard_server_inactive(&state.server)?;
-    let token = {
-        let mut guard = state
-            .downloads
-            .lock()
-            .map_err(|_| "Downloads lock poisoned".to_string())?;
-        guard.try_start(DownloadTarget::Runtime, &state.app_shutdown)?
-    };
-    let _ = app.emit(
-        "download-progress",
-        initial_progress_event(DownloadTarget::Runtime),
-    );
     let client = state.http_client.clone();
-    let downloads = Arc::clone(&state.downloads);
     let force_reinstall = force.unwrap_or(false);
-
-    tauri::async_runtime::spawn(async move {
-        let slot_guard =
-            DownloadSlotGuard::new(app.clone(), Arc::clone(&downloads), DownloadTarget::Runtime);
-        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-        let mut last_stage = String::new();
-        let mut last_pct = -1.0;
-
-        let res = ensure_runtime(&client, backend, force_reinstall, &token, |prog| {
-            emit_throttled(
-                &app,
-                &downloads,
-                prog,
-                &mut last_emit,
-                &mut last_stage,
-                &mut last_pct,
-            );
-        })
-        .await
-        .map(|_| ());
-
-        slot_guard.complete(res);
-    });
-    Ok(())
+    spawn_download_task(
+        app,
+        &state,
+        DownloadTarget::Runtime,
+        move |token, mut progress| async move {
+            ensure_runtime(&client, backend, force_reinstall, &token, |p| {
+                progress.report(p)
+            })
+            .await
+            .map(|_| ())
+        },
+    )
 }
 
 #[tauri::command]
 pub async fn download_vlm_model(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     guard_server_inactive(&state.server)?;
-    let token = {
-        let mut guard = state
-            .downloads
-            .lock()
-            .map_err(|_| "Downloads lock poisoned".to_string())?;
-        guard.try_start(DownloadTarget::VlmModel, &state.app_shutdown)?
-    };
-    let _ = app.emit(
-        "download-progress",
-        initial_progress_event(DownloadTarget::VlmModel),
-    );
     let client = state.http_client.clone();
-    let downloads = Arc::clone(&state.downloads);
-
-    tauri::async_runtime::spawn(async move {
-        let slot_guard =
-            DownloadSlotGuard::new(app.clone(), Arc::clone(&downloads), DownloadTarget::VlmModel);
-        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-        let mut last_stage = String::new();
-        let mut last_pct = -1.0;
-
-        let res = dl_vlm(&client, &vlm_models_dir(), &token, |prog| {
-            emit_throttled(
-                &app,
-                &downloads,
-                prog,
-                &mut last_emit,
-                &mut last_stage,
-                &mut last_pct,
-            );
-        })
-        .await
-        .map(|_| ());
-
-        slot_guard.complete(res);
-    });
-    Ok(())
+    spawn_download_task(
+        app,
+        &state,
+        DownloadTarget::VlmModel,
+        move |token, mut progress| async move {
+            dl_vlm(&client, &vlm_models_dir(), &token, |p| progress.report(p))
+                .await
+                .map(|_| ())
+        },
+    )
 }
 
 #[tauri::command]
@@ -389,49 +388,23 @@ pub async fn download_layout_model(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     guard_no_active_extraction(&state.registry)?;
-    let token = {
-        let mut guard = state
-            .downloads
-            .lock()
-            .map_err(|_| "Downloads lock poisoned".to_string())?;
-        guard.try_start(DownloadTarget::LayoutModel, &state.app_shutdown)?
-    };
-    let _ = app.emit(
-        "download-progress",
-        initial_progress_event(DownloadTarget::LayoutModel),
-    );
-    state.engine.invalidate_layout_cache();
     let client = state.http_client.clone();
-    let downloads = Arc::clone(&state.downloads);
     let engine = Arc::clone(&state.engine);
-
-    tauri::async_runtime::spawn(async move {
-        let slot_guard = DownloadSlotGuard::new(
-            app.clone(),
-            Arc::clone(&downloads),
-            DownloadTarget::LayoutModel,
-        );
-        let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
-        let mut last_stage = String::new();
-        let mut last_pct = -1.0;
-
-        let res = dl_layout(&client, &layout_models_dir(), &token, |prog| {
-            emit_throttled(
-                &app,
-                &downloads,
-                prog,
-                &mut last_emit,
-                &mut last_stage,
-                &mut last_pct,
-            );
-        })
-        .await
-        .map(|_| ());
-
-        engine.invalidate_layout_cache();
-        slot_guard.complete(res);
-    });
-    Ok(())
+    spawn_download_task(
+        app,
+        &state,
+        DownloadTarget::LayoutModel,
+        move |token, mut progress| async move {
+            engine.invalidate_layout_cache();
+            let res = dl_layout(&client, &layout_models_dir(), &token, |p| {
+                progress.report(p)
+            })
+            .await
+            .map(|_| ());
+            engine.invalidate_layout_cache();
+            res
+        },
+    )
 }
 
 #[tauri::command]
@@ -534,7 +507,6 @@ mod tests {
             prompt_mode: crate::settings::PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
         assert!(guard_no_active_extraction(&reg).is_err());

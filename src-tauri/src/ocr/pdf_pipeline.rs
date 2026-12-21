@@ -4,7 +4,6 @@ use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use pdfium_render::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use thiserror::Error;
@@ -364,6 +363,31 @@ pub fn get_page_count(path: &Path, pdfium_dll: Option<&Path>) -> Result<u32, Pip
     }
 }
 
+fn render_pdf_page_rgb(
+    doc: &PdfDocument<'_>,
+    page_idx: u32,
+    scale: f32,
+) -> Result<RgbImage, PipelineError> {
+    let page_num = page_idx + 1;
+    let page = doc.pages().get(page_idx as PdfPageIndex).map_err(|e| {
+        PipelineError::CorruptDocument(format!("Failed to access page {page_num}: {e}"))
+    })?;
+    let pw = (page.width().value * scale).round().max(1.0) as u32;
+    let ph = (page.height().value * scale).round().max(1.0) as u32;
+    check_pixel_budget(pw, ph, &format!("Page {page_num}"))?;
+
+    let cfg = PdfRenderConfig::new()
+        .set_target_width(pw as i32)
+        .set_maximum_height(ph as i32);
+    let bitmap = page.render_with_config(&cfg).map_err(|e| {
+        PipelineError::CorruptDocument(format!("Failed to render PDF page {page_num}: {e}"))
+    })?;
+    let dyn_img = bitmap
+        .as_image()
+        .map_err(|e| PipelineError::CorruptDocument(format!("Failed to convert bitmap: {e}")))?;
+    Ok(dyn_img.to_rgb8())
+}
+
 pub fn rasterize_page_png(
     path: &Path,
     page_idx: u32,
@@ -385,23 +409,8 @@ pub fn rasterize_page_png(
                     )));
                 }
                 let clamped = page_idx.min(total - 1);
-                let page = doc.pages().get(clamped as PdfPageIndex).map_err(|e| {
-                    PipelineError::CorruptDocument(format!("Failed to access page {clamped}: {e}"))
-                })?;
-                let pw = (page.width().value * scale).round().max(1.0) as u32;
-                let ph = (page.height().value * scale).round().max(1.0) as u32;
-                check_pixel_budget(pw, ph, &format!("Page {}", clamped + 1))?;
-
-                let cfg = PdfRenderConfig::new()
-                    .set_target_width(pw as i32)
-                    .set_maximum_height(ph as i32);
-                let bitmap = page.render_with_config(&cfg).map_err(|e| {
-                    PipelineError::CorruptDocument(format!("Failed to render PDF page: {e}"))
-                })?;
-                let dyn_img = bitmap.as_image().map_err(|e| {
-                    PipelineError::CorruptDocument(format!("Failed to convert bitmap: {e}"))
-                })?;
-                return rgb_to_png_bytes(&dyn_img.to_rgb8());
+                let rgb = render_pdf_page_rgb(&doc, clamped, scale)?;
+                return rgb_to_png_bytes(&rgb);
             }
             Err(err) => {
                 let mapped = map_pdf_load_error(err);
@@ -457,24 +466,9 @@ pub fn ingest_document(
                     }
                     let page_num = idx + 1;
                     let page_res = (|| -> Result<(RgbImage, String), String> {
-                        let page = doc
-                            .pages()
-                            .get(idx as PdfPageIndex)
-                            .map_err(|e| format!("Failed to open page {page_num}: {e}"))?;
-                        let pw = (page.width().value * scale).round().max(1.0) as u32;
-                        let ph = (page.height().value * scale).round().max(1.0) as u32;
-                        check_pixel_budget(pw, ph, &format!("Page {page_num}"))
+                        let rendered = render_pdf_page_rgb(&doc, idx, scale)
                             .map_err(|e| e.to_string())?;
-                        let cfg = PdfRenderConfig::new()
-                            .set_target_width(pw as i32)
-                            .set_maximum_height(ph as i32);
-                        let bitmap = page
-                            .render_with_config(&cfg)
-                            .map_err(|e| format!("Failed to rasterize page {page_num}: {e}"))?;
-                        let dyn_img = bitmap
-                            .as_image()
-                            .map_err(|e| format!("Failed to convert bitmap: {e}"))?;
-                        let rgb = downscale_if_needed(dyn_img.to_rgb8(), max_image_dimension)
+                        let rgb = downscale_if_needed(rendered, max_image_dimension)
                             .map_err(|e| e.to_string())?;
                         let b64 = rgb_to_jpeg_data_url(&rgb, DEFAULT_JPEG_QUALITY)
                             .map_err(|e| e.to_string())?;
@@ -553,11 +547,6 @@ fn ingest_image_frames(
         });
     }
     Ok(pages)
-}
-
-#[allow(dead_code)]
-fn _nonzero_u32(v: u32) -> Option<NonZeroU32> {
-    NonZeroU32::new(v)
 }
 
 #[cfg(test)]

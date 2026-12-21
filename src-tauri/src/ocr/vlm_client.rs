@@ -37,7 +37,6 @@ pub struct SamplingOptions {
 #[derive(Debug, Clone)]
 pub struct VlmCompletion {
     pub text: String,
-    pub raw_json: serde_json::Value,
     pub latency_secs: f64,
     pub truncated: bool,
     pub completion_tokens: Option<u64>,
@@ -274,22 +273,15 @@ impl VlmClient {
         body_text: &str,
         latency_secs: f64,
     ) -> Result<VlmCompletion, VlmError> {
-        let raw_json: serde_json::Value = serde_json::from_str(body_text).map_err(|_| {
+        let parsed: ApiResponse = serde_json::from_str(body_text).map_err(|e| {
             VlmError::ResponseParsing(
                 url.to_string(),
-                format!("Invalid JSON: {}", truncate_snippet(body_text, 200)),
+                format!(
+                    "Invalid JSON ({}): {}",
+                    truncate_snippet(&e.to_string(), 120),
+                    truncate_snippet(body_text, 200)
+                ),
             )
-        })?;
-
-        if !raw_json.is_object() {
-            return Err(VlmError::ResponseParsing(
-                url.to_string(),
-                "Expected JSON object in response body".to_string(),
-            ));
-        }
-
-        let parsed: ApiResponse = serde_json::from_value(raw_json.clone()).map_err(|e| {
-            VlmError::ResponseParsing(url.to_string(), truncate_snippet(&e.to_string(), 250))
         })?;
 
         let choices = parsed.choices.ok_or_else(|| {
@@ -344,7 +336,6 @@ impl VlmClient {
 
         Ok(VlmCompletion {
             text,
-            raw_json,
             latency_secs,
             truncated,
             completion_tokens,
@@ -597,5 +588,44 @@ mod tests {
             .expect("non-finite timeout_secs must fallback safely instead of panicking");
         assert_eq!(comp.text, "ok");
         ok_srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_json_and_http_500_retry_exhaustion_fail_loud() {
+        let url = "http://127.0.0.1:8080/v1/chat/completions";
+        for bad_body in [
+            "not-json",
+            "[1, 2, 3]",
+            r#"{}"#,
+            r#"{"choices":[]}"#,
+            r#"{"choices":[{}]}"#,
+            r#"{"choices":[{"message":{"content":null}}]}"#,
+            r#"{"choices":[{"message":{"content":123}}]}"#,
+        ] {
+            let err = VlmClient::parse_response(url, bad_body, 0.01).unwrap_err();
+            assert!(
+                matches!(err, VlmError::ResponseParsing(_, _)),
+                "expected ResponseParsing for body {bad_body}, got {err:?}"
+            );
+        }
+
+        let (ep, srv) = serve_sequence(vec![(500, "err1"), (500, "err2"), (500, "err3")]).await;
+        let client = VlmClient::new(0.001);
+        let cancel = CancellationToken::new();
+        let err = client
+            .complete(
+                &ep,
+                "data:image/jpeg;base64,abc",
+                "OCR:",
+                64,
+                5.0,
+                2,
+                &SamplingOptions::default(),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VlmError::ServerError(500, ref msg) if msg == "err3"));
+        assert_eq!(srv.await.unwrap().len(), 3);
     }
 }

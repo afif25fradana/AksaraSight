@@ -188,7 +188,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data,
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
     }
@@ -397,7 +396,6 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data,
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
 

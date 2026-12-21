@@ -563,7 +563,6 @@ enum HtmlSeqItem {
 
 struct HtmlTableExtractor {
     max_rows: usize,
-    tables: Vec<Vec<Vec<HtmlCell>>>,
     sequence: Vec<HtmlSeqItem>,
     current_table: Vec<Vec<HtmlCell>>,
     current_row: Vec<HtmlCell>,
@@ -585,7 +584,6 @@ impl HtmlTableExtractor {
     fn new(max_rows: usize) -> Self {
         Self {
             max_rows,
-            tables: Vec::new(),
             sequence: Vec::new(),
             current_table: Vec::new(),
             current_row: Vec::new(),
@@ -879,7 +877,6 @@ impl HtmlTableExtractor {
     fn flush_table(&mut self) {
         if !self.current_table.is_empty() {
             let table = std::mem::take(&mut self.current_table);
-            self.tables.push(table.clone());
             self.sequence.push(HtmlSeqItem::Table {
                 rows: table,
                 truncated_rows: self.current_truncated_rows,
@@ -985,22 +982,17 @@ fn render_parsed_html_table(
 
     let mut grid = vec![vec![GridSlot::Empty; max_cols]; total_rows];
     for &(r, col, cell, rowspan, colspan) in &placements {
-        if col >= max_cols {
-            continue;
-        }
-        let cspan = colspan.min(max_cols - col);
-        let rspan = rowspan.min(total_rows - r);
         grid[r][col] = GridSlot::Anchor {
             cell: cell.clone(),
-            colspan: cspan,
-            rowspan: rspan,
+            colspan,
+            rowspan,
         };
-        for dc in 1..cspan {
+        for dc in 1..colspan {
             grid[r][col + dc] = GridSlot::HorizontalCont;
         }
-        for dr in 1..rspan {
-            grid[r + dr][col] = GridSlot::VerticalCont { colspan: cspan };
-            for dc in 1..cspan {
+        for dr in 1..rowspan {
+            grid[r + dr][col] = GridSlot::VerticalCont { colspan };
+            for dc in 1..colspan {
                 grid[r + dr][col + dc] = GridSlot::HorizontalCont;
             }
         }
@@ -2966,9 +2958,14 @@ mod tests {
             .collect();
         let mut ext = HtmlTableExtractor::new(MAX_HTML_TABLE_ROWS);
         ext.feed(&format!("<table>\n{large_rows}</table>"));
-        assert_eq!(ext.tables[0].len(), 1000);
         match &ext.sequence[0] {
-            HtmlSeqItem::Table { truncated_rows, .. } => assert_eq!(*truncated_rows, 5),
+            HtmlSeqItem::Table {
+                rows,
+                truncated_rows,
+            } => {
+                assert_eq!(rows.len(), 1000);
+                assert_eq!(*truncated_rows, 5);
+            }
             _ => panic!("expected table item"),
         }
     }
@@ -3057,9 +3054,14 @@ mod tests {
         let html_1000 = format!("<table>{rows_1000}</table>");
         let mut ext_1000 = HtmlTableExtractor::new(1000);
         ext_1000.feed(&html_1000);
-        assert_eq!(ext_1000.tables[0].len(), 1000);
         match &ext_1000.sequence[0] {
-            HtmlSeqItem::Table { truncated_rows, .. } => assert_eq!(*truncated_rows, 0),
+            HtmlSeqItem::Table {
+                rows,
+                truncated_rows,
+            } => {
+                assert_eq!(rows.len(), 1000);
+                assert_eq!(*truncated_rows, 0);
+            }
             _ => panic!("expected table"),
         }
         let doc_1000 =
@@ -3075,9 +3077,14 @@ mod tests {
         let html_1001 = format!("<table>{rows_1001}</table>");
         let mut ext_1001 = HtmlTableExtractor::new(1000);
         ext_1001.feed(&html_1001);
-        assert_eq!(ext_1001.tables[0].len(), 1000);
         match &ext_1001.sequence[0] {
-            HtmlSeqItem::Table { truncated_rows, .. } => assert_eq!(*truncated_rows, 1),
+            HtmlSeqItem::Table {
+                rows,
+                truncated_rows,
+            } => {
+                assert_eq!(rows.len(), 1000);
+                assert_eq!(*truncated_rows, 1);
+            }
             _ => panic!("expected table"),
         }
         let doc_1001 =
@@ -3219,9 +3226,14 @@ mod tests {
             "<table><tr><td rowspan=\"2\">Tall</td><td rowspan=\"2\">AlsoTall</td></tr><tr></tr></table>";
         let mut ext = HtmlTableExtractor::new(MAX_HTML_TABLE_ROWS);
         ext.feed(html_spanned);
-        assert_eq!(ext.tables.len(), 1);
-        assert_eq!(ext.tables[0].len(), 2);
-        assert!(ext.tables[0][1].is_empty());
+        assert_eq!(ext.sequence.len(), 1);
+        match &ext.sequence[0] {
+            HtmlSeqItem::Table { rows, .. } => {
+                assert_eq!(rows.len(), 2);
+                assert!(rows[1].is_empty());
+            }
+            _ => panic!("expected table"),
+        }
 
         let doc =
             parse_docx_bytes(&generate_docx_bytes(&[page(1, html_spanned)], None, None).unwrap());
@@ -3234,7 +3246,10 @@ mod tests {
         let html_idle = "<table><tr><td>Only</td></tr><tr></tr></table>";
         let mut ext_idle = HtmlTableExtractor::new(MAX_HTML_TABLE_ROWS);
         ext_idle.feed(html_idle);
-        assert_eq!(ext_idle.tables[0].len(), 1);
+        match &ext_idle.sequence[0] {
+            HtmlSeqItem::Table { rows, .. } => assert_eq!(rows.len(), 1),
+            _ => panic!("expected table"),
+        }
     }
 
     // 42. test_otsl_missing_leading_fcel_docx_table_alignment

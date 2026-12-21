@@ -2,11 +2,11 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::AppState;
-use crate::constants::is_supported_extension;
+use crate::commands::{AppState, emit_or_warn};
+use crate::constants::{is_supported_dpi, is_supported_extension};
 use crate::ocr::engine::{JobConfig, JobStatus, OcrResult};
 use crate::ocr::pdf_pipeline::{check_preflight, get_page_count};
 use crate::ocr::queue::{
@@ -45,7 +45,25 @@ fn format_file_size(bytes: u64) -> String {
 
 fn emit_queue(app: &AppHandle, state: &AppState) {
     let docs = state.registry.list();
-    let _ = app.emit("queue-updated", docs);
+    emit_or_warn(app, "queue-updated", docs);
+}
+
+fn emit_finished(
+    app: &AppHandle,
+    doc_id: String,
+    finished: Option<(QueueDocStatus, Option<String>)>,
+) {
+    if let Some((status, error)) = finished {
+        emit_or_warn(
+            app,
+            "extraction-finished",
+            ExtractionFinishedEvent {
+                doc_id,
+                status,
+                error,
+            },
+        );
+    }
 }
 
 pub(crate) fn inspect_documents_batch(
@@ -92,7 +110,6 @@ pub(crate) fn inspect_documents_batch(
             prompt_mode: default_prompt,
             dpi: default_dpi,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         });
     }
@@ -134,7 +151,7 @@ pub async fn register_documents(
     }
     emit_queue(&app, &state);
     if !errors.is_empty() {
-        let _ = app.emit("documents-rejected", errors);
+        emit_or_warn(&app, "documents-rejected", errors);
     }
     Ok(inserted)
 }
@@ -192,7 +209,7 @@ pub async fn enqueue_extraction(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    if !matches!(dpi, 100 | 150 | 200) {
+    if !is_supported_dpi(dpi) {
         return Err(format!("Invalid DPI {dpi}; supported values are 100, 150, 200"));
     }
     guard_no_active_layout_download(&state.downloads)?;
@@ -295,7 +312,7 @@ pub fn spawn_extraction_worker(app: AppHandle) {
                 );
                 emit_queue(&app, &state);
                 if let Some(finished_ev) = ev {
-                    let _ = app.emit("extraction-finished", finished_ev);
+                    emit_or_warn(&app, "extraction-finished", finished_ev);
                 }
                 continue;
             }
@@ -306,16 +323,7 @@ pub fn spawn_extraction_worker(app: AppHandle) {
                     let err_msg = "Internal error: settings state lock poisoned".to_string();
                     let failed = state.registry.fail_document(&doc_id, err_msg);
                     emit_queue(&app, &state);
-                    if let Some((status, error)) = failed {
-                        let _ = app.emit(
-                            "extraction-finished",
-                            ExtractionFinishedEvent {
-                                doc_id,
-                                status,
-                                error,
-                            },
-                        );
-                    }
+                    emit_finished(&app, doc_id, failed);
                     continue;
                 }
             };
@@ -343,16 +351,7 @@ pub fn spawn_extraction_worker(app: AppHandle) {
                 cancelled_res.error = Some("Job cancelled".to_string());
                 let finished = state.registry.finish_document(&doc_id, cancelled_res);
                 emit_queue(&app, &state);
-                if let Some((final_status, final_error)) = finished {
-                    let _ = app.emit(
-                        "extraction-finished",
-                        ExtractionFinishedEvent {
-                            doc_id,
-                            status: final_status,
-                            error: final_error,
-                        },
-                    );
-                }
+                emit_finished(&app, doc_id, finished);
                 continue;
             }
 
@@ -388,30 +387,12 @@ pub fn spawn_extraction_worker(app: AppHandle) {
                             let finished =
                                 state.registry.finish_document(&doc_id, cancelled_res);
                             emit_queue(&app, &state);
-                            if let Some((final_status, final_error)) = finished {
-                                let _ = app.emit(
-                                    "extraction-finished",
-                                    ExtractionFinishedEvent {
-                                        doc_id,
-                                        status: final_status,
-                                        error: final_error,
-                                    },
-                                );
-                            }
+                            emit_finished(&app, doc_id, finished);
                         } else {
                             let msg = err.to_string();
                             let failed = state.registry.fail_document(&doc_id, msg);
                             emit_queue(&app, &state);
-                            if let Some((status, error)) = failed {
-                                let _ = app.emit(
-                                    "extraction-finished",
-                                    ExtractionFinishedEvent {
-                                        doc_id,
-                                        status,
-                                        error,
-                                    },
-                                );
-                            }
+                            emit_finished(&app, doc_id, failed);
                         }
                         continue;
                     }
@@ -435,7 +416,8 @@ pub fn spawn_extraction_worker(app: AppHandle) {
                     &combined_cancel,
                     |page_num, total_pages, page_res| {
                         if let Some(dto) = registry_ref.record_page(&doc_id_ref, page_res.clone()) {
-                            let _ = app_ref.emit(
+                            emit_or_warn(
+                                &app_ref,
                                 "page-extracted",
                                 PageExtractedEvent {
                                     doc_id: doc_id_ref.clone(),
@@ -453,16 +435,7 @@ pub fn spawn_extraction_worker(app: AppHandle) {
 
             let finished = state.registry.finish_document(&doc_id, ocr_result);
             emit_queue(&app, &state);
-            if let Some((final_status, final_error)) = finished {
-                let _ = app.emit(
-                    "extraction-finished",
-                    ExtractionFinishedEvent {
-                        doc_id,
-                        status: final_status,
-                        error: final_error,
-                    },
-                );
-            }
+            emit_finished(&app, doc_id, finished);
         }
     });
 }
@@ -568,14 +541,17 @@ mod tests {
             prompt_mode: PromptMode::Text,
             dpi: 100,
             pages_data: HashMap::new(),
-            last_result: None,
             cancel_token: CancellationToken::new(),
         };
 
         registry.insert(make_doc("doc-removed"));
         registry.insert(make_doc("doc-cancelled"));
-        registry.enqueue("doc-removed");
-        registry.enqueue("doc-cancelled");
+        registry
+            .enqueue_with_options("doc-removed", PromptMode::Text, 100)
+            .unwrap();
+        registry
+            .enqueue_with_options("doc-cancelled", PromptMode::Text, 100)
+            .unwrap();
 
         let (id1, path1, _, _, cancel1) = registry.pop_next_pending().unwrap();
         let (id2, path2, _, _, cancel2) = registry.pop_next_pending().unwrap();

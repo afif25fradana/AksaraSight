@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
-use crate::constants::{DEFAULT_JPEG_QUALITY, DEFAULT_MAX_IMAGE_DIMENSION};
+use crate::constants::DEFAULT_JPEG_QUALITY;
 use crate::ocr::formatter::{convert_otsl_to_html, has_otsl_tags, trim_repetition_loop};
 use crate::ocr::layout::{
     LayoutBackend, LayoutDetector, LayoutError, MAX_REGIONS_PER_PAGE, RegionResult, RegionStatus,
@@ -400,9 +400,7 @@ impl OcrEngine {
         let use_two_stage = detector.is_some();
         let source_buf = source.to_path_buf();
         let dpi = config.dpi;
-        let max_dim = config
-            .max_image_dimension
-            .clamp(512, DEFAULT_MAX_IMAGE_DIMENSION.max(8192));
+        let max_dim = config.max_image_dimension.clamp(512, 8192);
         let max_pages = config.max_pages;
         let pdfium_dll = self.pdfium_dll_override.clone();
         let ingest_cancel = cancel.clone();
@@ -521,8 +519,7 @@ impl OcrEngine {
                                         matching.truncate(MAX_REGIONS_PER_PAGE);
                                     }
 
-                                    let page_budget_secs =
-                                        timeout_secs.max((timeout_secs * 4.0).min(600.0));
+                                    let page_budget_secs = (timeout_secs * 4.0).min(600.0);
                                     let page_deadline =
                                         Instant::now() + Duration::from_secs_f64(page_budget_secs);
                                     let mut region_results = Vec::with_capacity(matching.len());
@@ -552,7 +549,6 @@ impl OcrEngine {
                                                     status: RegionStatus::Failed,
                                                     truncated: false,
                                                     error: Some(msg.to_string()),
-                                                    raw_json: None,
                                                 });
                                             }
                                             break;
@@ -576,7 +572,6 @@ impl OcrEngine {
                                                     status: RegionStatus::Failed,
                                                     truncated: false,
                                                     error: Some(err.to_string()),
-                                                    raw_json: None,
                                                 });
                                                 continue;
                                             }
@@ -617,7 +612,6 @@ impl OcrEngine {
                                                     },
                                                     truncated: trunc,
                                                     error: None,
-                                                    raw_json: Some(comp.raw_json),
                                                 });
                                             }
                                             Err(VlmError::Cancelled) => {
@@ -657,7 +651,6 @@ impl OcrEngine {
                                                     status: RegionStatus::Failed,
                                                     truncated: false,
                                                     error: Some(err.to_string()),
-                                                    raw_json: None,
                                                 });
                                             }
                                         }
@@ -1269,5 +1262,49 @@ mod tests {
         assert!(res.cancelled, "expected cancelled=true, got {res:?}");
         assert_eq!(res.status, JobStatus::Cancelled);
         assert!(res.pages.is_empty());
+    }
+
+    #[test]
+    fn job_config_clamps_image_dimension_and_resolve_status_handles_boundaries() {
+        let low = JobConfig::from_settings(&AppSettings {
+            max_image_dimension: 128,
+            ..Default::default()
+        });
+        assert_eq!(low.max_image_dimension, 512);
+
+        let high = JobConfig::from_settings(&AppSettings {
+            max_image_dimension: 16384,
+            ..Default::default()
+        });
+        assert_eq!(high.max_image_dimension, 8192);
+
+        let mut empty = OcrResult::new("a.pdf".into());
+        assert_eq!(empty.resolve_status(), JobStatus::Failed);
+
+        let mut cancelled_with_err = OcrResult::new("a.pdf".into());
+        cancelled_with_err.cancelled = true;
+        cancelled_with_err.error = Some("boom".into());
+        assert_eq!(cancelled_with_err.resolve_status(), JobStatus::Cancelled);
+
+        let mut mixed = OcrResult::new("a.pdf".into());
+        mixed.pages.push(PageResult {
+            page_num: 1,
+            markdown: "ok".into(),
+            latency: 0.1,
+            status: JobStatus::Success,
+            error: None,
+            truncated: false,
+            tokens: None,
+        });
+        mixed.pages.push(PageResult {
+            page_num: 2,
+            markdown: String::new(),
+            latency: 0.1,
+            status: JobStatus::Failed,
+            error: Some("err".into()),
+            truncated: false,
+            tokens: None,
+        });
+        assert_eq!(mixed.resolve_status(), JobStatus::Partial);
     }
 }

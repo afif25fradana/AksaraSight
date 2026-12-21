@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { Code, Eye, Check, Copy } from 'lucide-react';
 import { renderKatexToString, stripOuterMathDelimiters } from './mathUtils';
+import { useOptionalToast } from '../../context/ToastContext';
 
 interface FormulaRendererProps {
   latex: string;
@@ -18,11 +19,16 @@ export const FormulaRenderer: React.FC<FormulaRendererProps> = ({
   const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isMountedRef = useRef(true);
+  const toastCtx = useOptionalToast();
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (copyTimeoutRef.current) {
         clearTimeout(copyTimeoutRef.current);
+        copyTimeoutRef.current = null;
       }
     };
   }, []);
@@ -37,11 +43,20 @@ export const FormulaRenderer: React.FC<FormulaRendererProps> = ({
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(cleanLatex);
+      if (!isMountedRef.current) return;
       setCopied(true);
       if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
-      copyTimeoutRef.current = setTimeout(() => setCopied(false), 2000);
+      copyTimeoutRef.current = setTimeout(() => {
+        copyTimeoutRef.current = null;
+        if (isMountedRef.current) {
+          setCopied(false);
+        }
+      }, 2000);
     } catch (err) {
       console.warn('Failed to copy LaTeX:', err);
+      if (isMountedRef.current) {
+        toastCtx?.toast.error('Failed to copy LaTeX to clipboard');
+      }
     }
   };
 

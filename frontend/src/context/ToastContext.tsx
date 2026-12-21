@@ -99,3 +99,7 @@ export function useToastContext(): ToastContextValue {
   }
   return ctx;
 }
+
+export function useOptionalToast(): ToastContextValue | null {
+  return useContext(ToastContext);
+}

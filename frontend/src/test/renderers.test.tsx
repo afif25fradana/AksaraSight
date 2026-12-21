@@ -1,8 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { FormulaRenderer } from '../components/renderers/FormulaRenderer';
-import { TableRenderer, parseHtmlTableSnippet } from '../components/renderers/TableRenderer';
+import { TableRenderer, parseHtmlTableSnippet, parseMarkdownPipeTable } from '../components/renderers/TableRenderer';
 import { MarkdownRenderer } from '../components/renderers/MarkdownRenderer';
+import { renderKatexToString, tokenizeMathSpans } from '../components/renderers/mathUtils';
+import { ToastProvider } from '../context/ToastContext';
+import { ToastContainer } from '../components/common/ToastContainer';
 
 describe('OCR Output Renderers', () => {
   it('renders KaTeX formula and toggles raw LaTeX source', () => {
@@ -214,5 +217,184 @@ describe('OCR Output Renderers', () => {
     expect(paragraph?.querySelectorAll('.katex')).toHaveLength(1);
     expect(paragraph?.querySelectorAll('.katex-display')).toHaveLength(0);
     expect(paragraph?.querySelectorAll('.katex-error')).toHaveLength(0);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('preserves subsequent lines when <table>, $$, or \\[ blocks are unclosed', () => {
+    const cases = [
+      '<table><tr><td>Broken\nPage 2 heading\nPage 2 body',
+      '$$\n\\frac{a}{b}\nPage 2 body',
+      '\\[\n\\sum_{i=1}^n i\nPage 2 body',
+    ];
+
+    for (const content of cases) {
+      const { unmount } = render(<MarkdownRenderer content={content} />);
+      expect(screen.getByText('Page 2 body').tagName).toBe('P');
+      unmount();
+    }
+  });
+
+  it('preserves surrounding prose around inline HTML tables and renders multiple tables on one line', () => {
+    const line =
+      'Intro prose <table><tr><td>A</td></tr></table> middle prose <table><tr><td>B</td></tr></table> outro prose';
+    const { container } = render(<MarkdownRenderer content={line} />);
+    expect(screen.getByText('Intro prose')).toBeInTheDocument();
+    expect(screen.getByText('middle prose')).toBeInTheDocument();
+    expect(screen.getByText('outro prose')).toBeInTheDocument();
+    expect(container.querySelectorAll('table')).toHaveLength(2);
+    expect(screen.getByText('A')).toBeInTheDocument();
+    expect(screen.getByText('B')).toBeInTheDocument();
+  });
+
+  it('keeps single-line pipe expressions and separatorless pipe rows as text instead of dropping them', () => {
+    const { container } = render(
+      <MarkdownRenderer content={'|x + y|\n\n| A | B |\n| C | D |'} />
+    );
+    expect(container.querySelectorAll('table')).toHaveLength(0);
+    expect(screen.getByText('|x + y|').tagName).toBe('P');
+    expect(screen.getByText('| A | B |').tagName).toBe('P');
+    expect(screen.getByText('| C | D |').tagName).toBe('P');
+
+    expect(parseMarkdownPipeTable(['|x + y|']).headerRows).toHaveLength(0);
+    expect(parseMarkdownPipeTable(['| A | B |', '| C | D |']).headerRows).toHaveLength(0);
+  });
+
+  it('tokenizes repeated unclosed currency delimiters in linear time', () => {
+    const payload = '$1 '.repeat(15000);
+    const start = performance.now();
+    const segments = tokenizeMathSpans(payload);
+    const elapsedMs = performance.now() - start;
+
+    expect(segments).toHaveLength(1);
+    expect(segments[0]).toEqual({ type: 'text', value: payload });
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
+  it('falls back to escaped plain text without KaTeX expansion when math input exceeds 8,192 characters', () => {
+    const oversized = '<img src=x onerror=alert(1)>' + 'a+'.repeat(4200);
+    expect(oversized.length).toBeGreaterThan(8192);
+
+    expect(renderKatexToString(oversized, true)).toBeNull();
+
+    const { container } = render(<FormulaRenderer latex={oversized} />);
+    expect(container.querySelector('.katex')).toBeNull();
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('pre')?.textContent).toBe(oversized);
+  });
+
+  it('contains KaTeX macro bombs and strips SVG/script XSS payloads in FormulaRenderer and TableRenderer', () => {
+    const macroBomb = '\\def\\a{\\a\\a}\\a';
+    const { container: formulaContainer } = render(<FormulaRenderer latex={macroBomb} />);
+    expect(formulaContainer.querySelector('script')).toBeNull();
+    expect(formulaContainer.innerHTML.length).toBeLessThan(50000);
+
+    const xssFormula = '<svg onload="alert(1)"><script>alert(1)</script></svg>';
+    const { container: xssFormulaContainer } = render(
+      <FormulaRenderer latex={xssFormula} variant="paper" />
+    );
+    expect(xssFormulaContainer.querySelector('script')).toBeNull();
+    expect(xssFormulaContainer.querySelector('svg')).toBeNull();
+
+    const xssTable =
+      '<table><tr><td>Safe<svg onload="alert(1)"><script>alert(1)</script></svg></td></tr></table>';
+    const { container: tableContainer } = render(
+      <TableRenderer tableHtml={xssTable} variant="paper" />
+    );
+    expect(tableContainer.querySelector('script')).toBeNull();
+    expect(tableContainer.querySelector('svg')).toBeNull();
+    expect(tableContainer.querySelector('td')?.textContent).toBe('Safe');
+  });
+
+  it('surfaces an error toast on clipboard rejection when ToastProvider is present and degrades gracefully without it', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const writeTextMock = vi.fn().mockRejectedValue(new Error('Permission denied'));
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const withProvider = render(
+      <ToastProvider>
+        <FormulaRenderer latex="$$x^2$$" />
+        <TableRenderer tableHtml="<table><tr><td>Cell</td></tr></table>" />
+        <ToastContainer />
+      </ToastProvider>
+    );
+
+    fireEvent.click(screen.getByTitle('Copy LaTeX source'));
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert').length).toBeGreaterThanOrEqual(1);
+    });
+
+    fireEvent.click(screen.getByTitle('Copy table as CSV'));
+    await waitFor(() => {
+      expect(screen.getAllByRole('alert').length).toBeGreaterThanOrEqual(2);
+    });
+    withProvider.unmount();
+
+    const withoutProvider = render(
+      <>
+        <FormulaRenderer latex="$$x^2$$" />
+        <TableRenderer tableHtml="<table><tr><td>Cell</td></tr></table>" />
+      </>
+    );
+    fireEvent.click(screen.getByTitle('Copy LaTeX source'));
+    fireEvent.click(screen.getByTitle('Copy table as CSV'));
+    await waitFor(() => {
+      expect(warnSpy).toHaveBeenCalledTimes(4);
+    });
+    withoutProvider.unmount();
+  });
+
+  it('clears pending copy reset timeouts cleanly and skips post-unmount timers when unmounted mid-copy', async () => {
+    vi.useFakeTimers();
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    let resolveFormulaCopy!: () => void;
+    let resolveTableCopy!: () => void;
+    let resolveUnmountedFormulaCopy!: () => void;
+    const writeTextMock = vi
+      .fn()
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveFormulaCopy = resolve; }))
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveTableCopy = resolve; }))
+      .mockImplementationOnce(
+        () => new Promise<void>((resolve) => { resolveUnmountedFormulaCopy = resolve; })
+      );
+
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: writeTextMock },
+    });
+
+    const formulaView = render(<FormulaRenderer latex="$$x^2$$" />);
+    fireEvent.click(screen.getByTitle('Copy LaTeX source'));
+    resolveFormulaCopy();
+    await Promise.resolve();
+    await Promise.resolve();
+    formulaView.unmount();
+
+    const tableView = render(<TableRenderer tableHtml="<table><tr><td>Cell</td></tr></table>" />);
+    fireEvent.click(screen.getByTitle('Copy table as CSV'));
+    resolveTableCopy();
+    await Promise.resolve();
+    await Promise.resolve();
+    tableView.unmount();
+
+    expect(clearTimeoutSpy).toHaveBeenCalledTimes(2);
+
+    const callsBeforeUnmount = setTimeoutSpy.mock.calls.length;
+    const unmountedView = render(<FormulaRenderer latex="$$y^2$$" />);
+    fireEvent.click(screen.getByTitle('Copy LaTeX source'));
+    unmountedView.unmount();
+    resolveUnmountedFormulaCopy();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setTimeoutSpy.mock.calls.length).toBe(callsBeforeUnmount);
+
+    vi.runAllTimers();
   });
 });

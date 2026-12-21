@@ -14,9 +14,10 @@ export interface SegmentedControlProps<T extends string | number> {
   value: T;
   onChange: (value: T) => void;
   ariaLabel: string;
-  role?: 'group' | 'tablist';
+  role?: 'group' | 'tablist' | 'radiogroup';
   size?: 'sm' | 'md';
   trackVariant?: 'elevated' | 'base';
+  wrap?: boolean;
   disabled?: boolean;
   className?: string;
   buttonClassName?: string;
@@ -38,6 +39,7 @@ export function SegmentedControl<T extends string | number>({
   role = 'group',
   size = 'md',
   trackVariant = 'elevated',
+  wrap = false,
   disabled = false,
   className = '',
   buttonClassName = '',
@@ -91,7 +93,7 @@ export function SegmentedControl<T extends string | number>({
     const valueChanged = prevValueRef.current !== value;
     prevValueRef.current = value;
     measure(valueChanged);
-  }, [activeIndex, value, options.length, size, measure]);
+  }, [activeIndex, value, options.length, size, wrap, measure]);
 
   useLayoutEffect(() => {
     if (typeof ResizeObserver === 'undefined' || !containerRef.current) {
@@ -108,8 +110,8 @@ export function SegmentedControl<T extends string | number>({
     };
   }, [measure]);
 
-  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
-    if (role !== 'tablist' || options.length === 0) return;
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    if ((role !== 'tablist' && role !== 'radiogroup') || options.length === 0) return;
 
     const enabledIndices = options
       .map((opt, idx) => (!disabled && !opt.disabled ? idx : -1))
@@ -117,16 +119,16 @@ export function SegmentedControl<T extends string | number>({
     if (enabledIndices.length === 0) return;
 
     const currentEnabledPos = enabledIndices.indexOf(currentIndex);
+    const pos = currentEnabledPos === -1 ? 0 : currentEnabledPos;
+    const isRadioGroup = role === 'radiogroup';
     let nextIndex = -1;
 
-    if (e.key === 'ArrowRight') {
+    if (e.key === 'ArrowRight' || (isRadioGroup && e.key === 'ArrowDown')) {
       e.preventDefault();
-      nextIndex =
-        enabledIndices[(currentEnabledPos + 1) % enabledIndices.length];
-    } else if (e.key === 'ArrowLeft') {
+      nextIndex = enabledIndices[(pos + 1) % enabledIndices.length];
+    } else if (e.key === 'ArrowLeft' || (isRadioGroup && e.key === 'ArrowUp')) {
       e.preventDefault();
-      nextIndex =
-        enabledIndices[(currentEnabledPos - 1 + enabledIndices.length) % enabledIndices.length];
+      nextIndex = enabledIndices[(pos - 1 + enabledIndices.length) % enabledIndices.length];
     } else if (e.key === 'Home') {
       e.preventDefault();
       nextIndex = enabledIndices[0];
@@ -137,8 +139,8 @@ export function SegmentedControl<T extends string | number>({
 
     if (nextIndex !== -1) {
       const nextOption = options[nextIndex];
-      onChange(nextOption.value);
       buttonRefs.current[nextIndex]?.focus();
+      onChange(nextOption.value);
     }
   };
 
@@ -150,7 +152,7 @@ export function SegmentedControl<T extends string | number>({
       ref={containerRef}
       role={role}
       aria-label={ariaLabel}
-      className={`relative inline-flex items-center p-0.5 rounded-lg border border-white/[0.06] gap-0.5 shadow-recessed ${trackBgClass} ${className}`.trim()}
+      className={`relative inline-flex ${wrap ? 'flex-wrap ' : ''}items-center p-0.5 rounded-lg border border-white/[0.06] gap-0.5 shadow-recessed ${trackBgClass} ${className}`.trim()}
     >
       {indicator && indicator.width > 0 && (
         <span
@@ -173,6 +175,17 @@ export function SegmentedControl<T extends string | number>({
         const isSelected = opt.value === value;
         const isOptionDisabled = disabled || Boolean(opt.disabled);
         const isTab = role === 'tablist';
+        const isRadioGroup = role === 'radiogroup';
+        const itemRole = isTab ? 'tab' : isRadioGroup ? 'radio' : undefined;
+        const itemTabIndex = isTab
+          ? isSelected
+            ? 0
+            : -1
+          : isRadioGroup
+            ? isSelected || (activeIndex === -1 && idx === 0)
+              ? 0
+              : -1
+            : undefined;
 
         return (
           <button
@@ -182,15 +195,16 @@ export function SegmentedControl<T extends string | number>({
             }}
             id={opt.id}
             type="button"
-            role={isTab ? 'tab' : undefined}
+            role={itemRole}
             aria-selected={isTab ? isSelected : undefined}
-            aria-pressed={isTab ? undefined : isSelected}
+            aria-checked={isRadioGroup ? isSelected : undefined}
+            aria-pressed={!isTab && !isRadioGroup ? isSelected : undefined}
             aria-label={opt.ariaLabel}
             aria-controls={isTab ? opt.ariaControls : undefined}
-            tabIndex={isTab ? (isSelected ? 0 : -1) : undefined}
+            tabIndex={itemTabIndex}
             disabled={isOptionDisabled}
             onClick={() => onChange(opt.value)}
-            onKeyDown={isTab ? (e) => handleTabKeyDown(e, idx) : undefined}
+            onKeyDown={isTab || isRadioGroup ? (e) => handleKeyDown(e, idx) : undefined}
             className={`relative z-10 rounded-md font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${sizeClass} ${
               isSelected
                 ? indicator

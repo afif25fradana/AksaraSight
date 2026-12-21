@@ -576,4 +576,174 @@ describe('SettingsView', () => {
 
     expect(violations).toEqual([]);
   });
+
+  it('renders sliding SegmentedControl indicators for Rasterization DPI and wrapped Default Prompt Mode across click and radiogroup keyboard navigation', () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    class SyncInitialResizeObserver {
+      private callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        this.callback([{ target } as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+
+    Object.defineProperty(globalThis, 'ResizeObserver', {
+      configurable: true,
+      writable: true,
+      value: SyncInitialResizeObserver,
+    });
+
+    const dpiMetrics: Record<string, { left: number; top: number; width: number; height: number }> = {
+      '100 DPI': { left: 2, top: 2, width: 72, height: 32 },
+      '150 DPI': { left: 76, top: 2, width: 74, height: 32 },
+      '200 DPI': { left: 152, top: 2, width: 76, height: 32 },
+    };
+
+    const promptMetrics: Record<
+      string,
+      { left: number; top: number; width: number; height: number }
+    > = {
+      'Full Document': { left: 2, top: 2, width: 112, height: 32 },
+      'Single Table Crop': { left: 116, top: 2, width: 134, height: 32 },
+      // Simulates wrapped second row inside flex-wrap radiogroup track
+      'Math & Formulas': { left: 2, top: 38, width: 124, height: 32 },
+    };
+
+    const lookupMetrics = (el: HTMLElement) => {
+      const ariaLabel = el.getAttribute('aria-label') ?? '';
+      if (ariaLabel in dpiMetrics) return dpiMetrics[ariaLabel];
+      const text = el.textContent?.trim() ?? '';
+      if (el.getAttribute('role') === 'radio' && text in promptMetrics) {
+        return promptMetrics[text];
+      }
+      return null;
+    };
+
+    const widthSpy = vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (
+      this: HTMLElement
+    ) {
+      return lookupMetrics(this)?.width ?? 0;
+    });
+    const leftSpy = vi.spyOn(HTMLElement.prototype, 'offsetLeft', 'get').mockImplementation(function (
+      this: HTMLElement
+    ) {
+      return lookupMetrics(this)?.left ?? 0;
+    });
+    const heightSpy = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (
+      this: HTMLElement
+    ) {
+      return lookupMetrics(this)?.height ?? 0;
+    });
+    const topSpy = vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (
+      this: HTMLElement
+    ) {
+      return lookupMetrics(this)?.top ?? 0;
+    });
+
+    try {
+      renderSettings();
+
+      // 1. Rasterization DPI (role="group")
+      const dpiGroup = screen.getByRole('group', { name: 'Document Render Resolution' });
+      const dpiIndicator = dpiGroup.querySelector(
+        '[data-segmented-indicator]'
+      ) as HTMLElement | null;
+      expect(dpiIndicator).not.toBeNull();
+      expect(dpiIndicator?.classList.contains('transition-none')).toBe(true);
+      expect(dpiIndicator?.style.width).toBe('72px');
+      expect(dpiIndicator?.style.transform).toMatch(/^translate3d\(2px,\s*2px,\s*0(px)?\)$/);
+
+      fireEvent.click(within(dpiGroup).getByRole('button', { name: '150 DPI' }));
+      expect(dpiIndicator?.classList.contains('transition-[transform,width,height]')).toBe(true);
+      expect(dpiIndicator?.classList.contains('duration-[190ms]')).toBe(true);
+      expect(dpiIndicator?.classList.contains('ease-tactile')).toBe(true);
+      expect(dpiIndicator?.classList.contains('motion-reduce:transition-none')).toBe(true);
+      expect(dpiIndicator?.classList.contains('transition-none')).toBe(false);
+      expect(dpiIndicator?.style.width).toBe('74px');
+      expect(dpiIndicator?.style.transform).toMatch(/^translate3d\(76px,\s*2px,\s*0(px)?\)$/);
+
+      // 2. Default Prompt Mode (role="radiogroup" with wrap)
+      const promptGroup = screen.getByRole('radiogroup', { name: 'Default Prompt Mode' });
+      expect(promptGroup.classList.contains('flex-wrap')).toBe(true);
+      const promptIndicator = promptGroup.querySelector(
+        '[data-segmented-indicator]'
+      ) as HTMLElement | null;
+      expect(promptIndicator).not.toBeNull();
+      expect(promptIndicator?.classList.contains('transition-none')).toBe(true);
+      expect(promptIndicator?.style.width).toBe('112px');
+      expect(promptIndicator?.style.transform).toMatch(/^translate3d\(2px,\s*2px,\s*0(px)?\)$/);
+
+      const promptRadios = within(promptGroup).getAllByRole('radio');
+      promptRadios[0].focus();
+
+      // ArrowRight -> Single Table Crop
+      fireEvent.keyDown(promptRadios[0], { key: 'ArrowRight' });
+      expect(promptRadios[1]).toHaveFocus();
+      expect(promptRadios[1]).toHaveAttribute('aria-checked', 'true');
+      expect(promptRadios[1]).toHaveAttribute('tabindex', '0');
+      expect(promptRadios[0]).toHaveAttribute('tabindex', '-1');
+      expect(promptIndicator?.classList.contains('transition-[transform,width,height]')).toBe(true);
+      expect(promptIndicator?.classList.contains('duration-[190ms]')).toBe(true);
+      expect(promptIndicator?.classList.contains('ease-tactile')).toBe(true);
+      expect(promptIndicator?.classList.contains('transition-none')).toBe(false);
+      expect(promptIndicator?.style.width).toBe('134px');
+      expect(promptIndicator?.style.transform).toMatch(/^translate3d\(116px,\s*2px,\s*0(px)?\)$/);
+
+      // ArrowDown -> Math & Formulas (wrapped row offsetTop: 38px)
+      fireEvent.keyDown(promptRadios[1], { key: 'ArrowDown' });
+      expect(promptRadios[2]).toHaveFocus();
+      expect(promptRadios[2]).toHaveAttribute('aria-checked', 'true');
+      expect(promptIndicator?.style.width).toBe('124px');
+      expect(promptIndicator?.style.transform).toMatch(/^translate3d\(2px,\s*38px,\s*0(px)?\)$/);
+
+      // ArrowDown wraps around -> Full Document
+      fireEvent.keyDown(promptRadios[2], { key: 'ArrowDown' });
+      expect(promptRadios[0]).toHaveFocus();
+      expect(promptRadios[0]).toHaveAttribute('aria-checked', 'true');
+      expect(promptIndicator?.style.transform).toMatch(/^translate3d\(2px,\s*2px,\s*0(px)?\)$/);
+
+      // ArrowLeft wraps around -> Math & Formulas
+      fireEvent.keyDown(promptRadios[0], { key: 'ArrowLeft' });
+      expect(promptRadios[2]).toHaveFocus();
+      expect(promptRadios[2]).toHaveAttribute('aria-checked', 'true');
+      expect(promptIndicator?.style.transform).toMatch(/^translate3d\(2px,\s*38px,\s*0(px)?\)$/);
+
+      // ArrowUp -> Single Table Crop
+      fireEvent.keyDown(promptRadios[2], { key: 'ArrowUp' });
+      expect(promptRadios[1]).toHaveFocus();
+      expect(promptRadios[1]).toHaveAttribute('aria-checked', 'true');
+
+      // Home -> Full Document
+      fireEvent.keyDown(promptRadios[1], { key: 'Home' });
+      expect(promptRadios[0]).toHaveFocus();
+      expect(promptRadios[0]).toHaveAttribute('aria-checked', 'true');
+
+      // End -> Math & Formulas (wrapped row)
+      fireEvent.keyDown(promptRadios[0], { key: 'End' });
+      expect(promptRadios[2]).toHaveFocus();
+      expect(promptRadios[2]).toHaveAttribute('aria-checked', 'true');
+      expect(promptIndicator?.style.transform).toMatch(/^translate3d\(2px,\s*38px,\s*0(px)?\)$/);
+
+      // Click -> Single Table Crop
+      fireEvent.click(promptRadios[1]);
+      expect(promptRadios[1]).toHaveAttribute('aria-checked', 'true');
+      expect(promptIndicator?.classList.contains('transition-[transform,width,height]')).toBe(true);
+      expect(promptIndicator?.classList.contains('transition-none')).toBe(false);
+      expect(promptIndicator?.style.transform).toMatch(/^translate3d\(116px,\s*2px,\s*0(px)?\)$/);
+    } finally {
+      widthSpy.mockRestore();
+      leftSpy.mockRestore();
+      heightSpy.mockRestore();
+      topSpy.mockRestore();
+      Object.defineProperty(globalThis, 'ResizeObserver', {
+        configurable: true,
+        writable: true,
+        value: originalResizeObserver,
+      });
+    }
+  });
 });

@@ -12,6 +12,7 @@ import type {
   PromptMode,
 } from '../../types';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
+import { SegmentedControl } from '../common/SegmentedControl';
 import { ManagedArtifactsSection } from './ManagedArtifactsSection';
 
 export interface SettingsViewProps {
@@ -82,6 +83,17 @@ const PROMPT_MODE_OPTIONS: ReadonlyArray<{
   },
 ];
 
+const DPI_SEGMENT_OPTIONS = DPI_OPTIONS.map((option) => ({
+  value: option.dpi,
+  label: `${option.dpi} DPI`,
+  ariaLabel: `${option.dpi} DPI`,
+}));
+
+const PROMPT_SEGMENT_OPTIONS = PROMPT_MODE_OPTIONS.map((option) => ({
+  value: option.value,
+  label: option.label,
+}));
+
 function formatVramMb(vramMb: number): string {
   return `${(vramMb / 1024).toFixed(1)} GB VRAM`;
 }
@@ -120,7 +132,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelReinstallBtnRef = useRef<HTMLButtonElement | null>(null);
   const backendRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const promptRadioRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -266,10 +277,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const activeBackendIdx = Math.max(
     0,
     BACKEND_OPTIONS.findIndex((o) => o.value === draft.backend)
-  );
-  const activePromptIdx = Math.max(
-    0,
-    PROMPT_MODE_OPTIONS.findIndex((o) => o.value === draft.prompt_mode)
   );
 
   const reinstallDialog = showReinstallAlert
@@ -545,31 +552,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </p>
                 </div>
 
-                <div
-                  className="inline-flex items-center p-0.5 rounded-lg bg-[#1E1E1E] border border-white/[0.06] gap-0.5 self-start md:self-auto shrink-0"
+                <SegmentedControl
+                  options={DPI_SEGMENT_OPTIONS}
+                  value={draft.dpi}
+                  onChange={(dpi) => setDraft((prev) => ({ ...prev, dpi }))}
+                  ariaLabel="Document Render Resolution"
                   role="group"
-                  aria-label="Document Render Resolution"
-                >
-                  {DPI_OPTIONS.map((option) => {
-                    const isSelected = draft.dpi === option.dpi;
-                    return (
-                      <button
-                        key={option.dpi}
-                        type="button"
-                        aria-pressed={isSelected}
-                        aria-label={`${option.dpi} DPI`}
-                        onClick={() => setDraft((prev) => ({ ...prev, dpi: option.dpi }))}
-                        className={`h-8 px-3 rounded-md font-mono text-[12.5px] tabular-nums font-medium cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
-                          isSelected
-                            ? 'bg-white/[0.10] text-white'
-                            : 'text-white/55 hover:text-[#E5E5E5]'
-                        }`}
-                      >
-                        {option.dpi} DPI
-                      </button>
-                    );
-                  })}
-                </div>
+                  className="self-start md:self-auto shrink-0"
+                  buttonClassName="font-mono tabular-nums"
+                />
               </div>
 
               <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 px-4 sm:px-5 py-4 hover:bg-[#1E1E1E]/40 transition-colors">
@@ -587,46 +578,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </p>
                 </div>
 
-                <div
-                  className="inline-flex flex-wrap items-center p-0.5 rounded-lg bg-[#1E1E1E] border border-white/[0.06] gap-0.5 self-start lg:self-auto shrink-0"
+                <SegmentedControl
+                  options={PROMPT_SEGMENT_OPTIONS}
+                  value={draft.prompt_mode}
+                  onChange={(prompt_mode) => setDraft((prev) => ({ ...prev, prompt_mode }))}
+                  ariaLabel="Default Prompt Mode"
                   role="radiogroup"
-                  aria-label="Default Prompt Mode"
-                >
-                  {PROMPT_MODE_OPTIONS.map((option, idx) => {
-                    const isSelected = draft.prompt_mode === option.value;
-                    return (
-                      <button
-                        key={option.value}
-                        ref={(el) => {
-                          promptRadioRefs.current[idx] = el;
-                        }}
-                        type="button"
-                        role="radio"
-                        aria-checked={isSelected}
-                        tabIndex={idx === activePromptIdx ? 0 : -1}
-                        onClick={() =>
-                          setDraft((prev) => ({ ...prev, prompt_mode: option.value }))
-                        }
-                        onKeyDown={(e) =>
-                          handleRadioKeyDown(
-                            e,
-                            idx,
-                            PROMPT_MODE_OPTIONS,
-                            promptRadioRefs,
-                            (prompt_mode) => setDraft((prev) => ({ ...prev, prompt_mode }))
-                          )
-                        }
-                        className={`h-8 px-3 rounded-md text-[12.5px] font-medium cursor-pointer transition-colors whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
-                          isSelected
-                            ? 'bg-white/[0.10] text-white'
-                            : 'text-white/55 hover:text-[#E5E5E5]'
-                        }`}
-                      >
-                        {option.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                  wrap
+                  className="self-start lg:self-auto shrink-0"
+                />
               </div>
 
               <div className="flex items-center justify-between gap-4 px-4 sm:px-5 py-4 hover:bg-[#1E1E1E]/40 transition-colors">

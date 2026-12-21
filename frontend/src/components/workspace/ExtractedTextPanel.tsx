@@ -243,7 +243,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
         id="preview-tabpanel-formatted"
         role="tabpanel"
         aria-labelledby="preview-tab-formatted"
-        className="flex-1 select-text text-[#E5E5E5] leading-relaxed"
+        className="flex-1 min-w-0 [overflow-wrap:anywhere] select-text text-[#E5E5E5] leading-relaxed"
       >
         {showBlankPlaceholder &&
         currentPageData &&
@@ -280,7 +280,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
       className="flex flex-col bg-[#171717] h-full transition-colors"
     >
       <div className="min-h-12 px-4 py-1.5 border-b border-white/[0.06] bg-[#171717] flex flex-wrap items-center justify-between gap-2 shrink-0 relative z-20">
-        <div className="flex items-center gap-1.5 min-w-0 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           {canExportOrCopy && document && (
             <button
               type="button"

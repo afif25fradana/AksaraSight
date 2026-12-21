@@ -10,7 +10,7 @@ use crate::ocr::layout::{
     LayoutBackend, LayoutDetector, LayoutError, MAX_REGIONS_PER_PAGE, RegionResult, RegionStatus,
     crop_region, is_blank_page, select_regions_for_mode, stitch_regions,
 };
-use crate::ocr::pdf_pipeline::{PipelineError, ingest_document, rgb_to_jpeg_data_url};
+use crate::ocr::pdf_pipeline::{PipelineError, rgb_to_jpeg_data_url, spawn_document_stream};
 use crate::ocr::vlm_client::{SamplingOptions, VlmClient, VlmError};
 use crate::runtime::downloader::{DownloaderError, get_local_layout_model_path};
 use crate::settings::{AppSettings, PromptMode};
@@ -397,57 +397,48 @@ impl OcrEngine {
             return result;
         }
 
-        let use_two_stage = detector.is_some();
-        let source_buf = source.to_path_buf();
-        let dpi = config.dpi;
-        let max_dim = config.max_image_dimension.clamp(512, 8192);
-        let max_pages = config.max_pages;
-        let pdfium_dll = self.pdfium_dll_override.clone();
-        let ingest_cancel = cancel.clone();
-        let pages = match tokio::task::spawn_blocking(move || {
-            ingest_document(
-                &source_buf,
-                dpi,
-                max_dim,
-                use_two_stage,
-                max_pages,
-                pdfium_dll.as_deref(),
-                &ingest_cancel,
-            )
-        })
-        .await
-        {
-            Ok(Ok(p)) => p,
-            Ok(Err(PipelineError::Cancelled)) => {
-                result.cancelled = true;
-                result.error = Some("Processing cancelled by user".to_string());
-                result.total_duration = start_time.elapsed().as_secs_f64();
-                result.resolve_status();
-                return result;
-            }
-            Ok(Err(err)) => {
-                result.error = Some(err.to_string());
-                result.total_duration = start_time.elapsed().as_secs_f64();
-                result.resolve_status();
-                return result;
-            }
-            Err(join_err) => {
-                result.error = Some(format!("Document ingestion task failed: {join_err}"));
-                result.total_duration = start_time.elapsed().as_secs_f64();
-                result.resolve_status();
-                return result;
-            }
-        };
+        let (mut page_rx, producer_handle) = spawn_document_stream(
+            source.to_path_buf(),
+            config.dpi,
+            config.max_image_dimension.clamp(512, 8192),
+            config.max_pages,
+            self.pdfium_dll_override.clone(),
+            cancel.clone(),
+        );
 
-        for mut page in pages {
+        while let Some(item) = page_rx.recv().await {
             if cancel.is_cancelled() {
                 result.cancelled = true;
-                result.error = Some(format!(
-                    "Processing cancelled by user after page {}",
-                    result.pages.len()
-                ));
+                result.error = Some(if result.pages.is_empty() {
+                    "Processing cancelled by user".to_string()
+                } else {
+                    format!(
+                        "Processing cancelled by user after page {}",
+                        result.pages.len()
+                    )
+                });
                 break;
             }
+
+            let mut page = match item {
+                Ok(p) => p,
+                Err(PipelineError::Cancelled) => {
+                    result.cancelled = true;
+                    result.error = Some(if result.pages.is_empty() {
+                        "Processing cancelled by user".to_string()
+                    } else {
+                        format!(
+                            "Processing cancelled by user after page {}",
+                            result.pages.len()
+                        )
+                    });
+                    break;
+                }
+                Err(err) => {
+                    result.error = Some(err.to_string());
+                    break;
+                }
+            };
 
             let mut page_res: Option<PageResult> = None;
             if !page.is_success() {
@@ -463,12 +454,9 @@ impl OcrEngine {
                     truncated: false,
                     tokens: None,
                 });
-            } else if let Some(ref b64) = page.image_b64 {
-                if let (Some(det), Some(rgb_raw)) =
-                    (detector.as_ref().map(Arc::clone), page.rgb_image.take())
-                {
-                    let rgb = Arc::new(rgb_raw);
-                    let rgb_ref: &image::RgbImage = &rgb;
+            } else if let Some(rgb_raw) = page.rgb_image.take() {
+                let rgb = Arc::new(rgb_raw);
+                if let Some(det) = detector.as_ref().map(Arc::clone) {
                     let t_lay = Instant::now();
                     let det_for_task = Arc::clone(&det);
                     let rgb_for_task = Arc::clone(&rgb);
@@ -489,7 +477,13 @@ impl OcrEngine {
                         Ok(all_boxes) => {
                             let layout_latency = t_lay.elapsed().as_secs_f64();
                             if all_boxes.is_empty() {
-                                if is_blank_page(rgb_ref, 2.0) {
+                                let rgb_for_blank = Arc::clone(&rgb);
+                                let is_blank = tokio::task::spawn_blocking(move || {
+                                    is_blank_page(&rgb_for_blank, 2.0)
+                                })
+                                .await
+                                .unwrap_or(false);
+                                if is_blank {
                                     page_res = Some(PageResult {
                                         page_num: page.page_num,
                                         markdown: String::new(),
@@ -556,11 +550,18 @@ impl OcrEngine {
 
                                         let remaining = page_deadline.duration_since(now).as_secs_f64();
                                         let reg_timeout = timeout_secs.min(remaining.max(1.0));
-                                        let reg_b64 = match crop_region(rgb_ref, rbox.bbox, 4)
-                                            .and_then(|c| rgb_to_jpeg_data_url(&c, DEFAULT_JPEG_QUALITY).map_err(|e| LayoutError::Unavailable(e.to_string())))
+                                        let rgb_for_crop = Arc::clone(&rgb);
+                                        let bbox = rbox.bbox;
+                                        let reg_b64 = match tokio::task::spawn_blocking(move || {
+                                            crop_region(&rgb_for_crop, bbox, 4).and_then(|c| {
+                                                rgb_to_jpeg_data_url(&c, DEFAULT_JPEG_QUALITY)
+                                                    .map_err(|e| LayoutError::Unavailable(e.to_string()))
+                                            })
+                                        })
+                                        .await
                                         {
-                                            Ok(s) => s,
-                                            Err(err) => {
+                                            Ok(Ok(s)) => s,
+                                            Ok(Err(err)) => {
                                                 region_results.push(RegionResult {
                                                     box_info: rbox.clone(),
                                                     markdown: format!(
@@ -572,6 +573,22 @@ impl OcrEngine {
                                                     status: RegionStatus::Failed,
                                                     truncated: false,
                                                     error: Some(err.to_string()),
+                                                });
+                                                continue;
+                                            }
+                                            Err(join_err) => {
+                                                let msg = format!("Region encode task failed: {join_err}");
+                                                region_results.push(RegionResult {
+                                                    box_info: rbox.clone(),
+                                                    markdown: format!(
+                                                        "> [Region {} ({}) failed: {msg}]",
+                                                        idx + 1,
+                                                        rbox.label
+                                                    ),
+                                                    latency: 0.0,
+                                                    status: RegionStatus::Failed,
+                                                    truncated: false,
+                                                    error: Some(msg),
                                                 });
                                                 continue;
                                             }
@@ -744,72 +761,16 @@ impl OcrEngine {
                     break;
                 }
 
-                // Single-stage fallback or full-page VLM path
+                // Single-stage fallback or full-page VLM path: encode JPEG lazily off the async thread
                 if page_res.is_none() {
-                    let prompt = config.prompt_mode.preset_prompt();
-                    let sampling = sampling_for_prompt(prompt);
-                    match self
-                        .vlm
-                        .complete(
-                            &endpoint,
-                            b64,
-                            prompt,
-                            max_tokens,
-                            timeout_secs,
-                            max_retries,
-                            &sampling,
-                            cancel,
-                        )
-                        .await
+                    let rgb_for_encode = Arc::clone(&rgb);
+                    let encoded_b64 = match tokio::task::spawn_blocking(move || {
+                        rgb_to_jpeg_data_url(&rgb_for_encode, DEFAULT_JPEG_QUALITY)
+                    })
+                    .await
                     {
-                        Ok(comp) => {
-                            let (clean_md, trunc) = postprocess_text(
-                                &comp.text,
-                                comp.truncated,
-                                config.prompt_mode == PromptMode::Table,
-                            );
-                            page_res = Some(PageResult {
-                                page_num: page.page_num,
-                                markdown: clean_md,
-                                latency: comp.latency_secs,
-                                status: if trunc {
-                                    JobStatus::Partial
-                                } else {
-                                    JobStatus::Success
-                                },
-                                error: None,
-                                truncated: trunc,
-                                tokens: comp.completion_tokens,
-                            });
-                        }
-                        Err(VlmError::Cancelled) => {
-                            result.cancelled = true;
-                            result.error = Some(format!(
-                                "Processing cancelled by user on page {}",
-                                page.page_num
-                            ));
-                            break;
-                        }
-                        Err(VlmError::ServerOffline(u)) => {
-                            result.aborted = true;
-                            result.error = Some(format!(
-                                "Inference backend offline on page {}: {u}",
-                                page.page_num
-                            ));
-                            let pr = PageResult {
-                                page_num: page.page_num,
-                                markdown: String::new(),
-                                latency: 0.0,
-                                status: JobStatus::Failed,
-                                error: result.error.clone(),
-                                truncated: false,
-                                tokens: None,
-                            };
-                            result.pages.push(pr);
-                            on_page(page.page_num, page.total_pages, result.pages.last().unwrap());
-                            break;
-                        }
-                        Err(err) => {
+                        Ok(Ok(s)) => Some(s),
+                        Ok(Err(err)) => {
                             page_res = Some(PageResult {
                                 page_num: page.page_num,
                                 markdown: String::new(),
@@ -819,6 +780,97 @@ impl OcrEngine {
                                 truncated: false,
                                 tokens: None,
                             });
+                            None
+                        }
+                        Err(join_err) => {
+                            page_res = Some(PageResult {
+                                page_num: page.page_num,
+                                markdown: String::new(),
+                                latency: 0.0,
+                                status: JobStatus::Failed,
+                                error: Some(format!("Full-page JPEG encode task failed: {join_err}")),
+                                truncated: false,
+                                tokens: None,
+                            });
+                            None
+                        }
+                    };
+
+                    if let Some(ref b64) = encoded_b64 {
+                        let prompt = config.prompt_mode.preset_prompt();
+                        let sampling = sampling_for_prompt(prompt);
+                        match self
+                            .vlm
+                            .complete(
+                                &endpoint,
+                                b64,
+                                prompt,
+                                max_tokens,
+                                timeout_secs,
+                                max_retries,
+                                &sampling,
+                                cancel,
+                            )
+                            .await
+                        {
+                            Ok(comp) => {
+                                let (clean_md, trunc) = postprocess_text(
+                                    &comp.text,
+                                    comp.truncated,
+                                    config.prompt_mode == PromptMode::Table,
+                                );
+                                page_res = Some(PageResult {
+                                    page_num: page.page_num,
+                                    markdown: clean_md,
+                                    latency: comp.latency_secs,
+                                    status: if trunc {
+                                        JobStatus::Partial
+                                    } else {
+                                        JobStatus::Success
+                                    },
+                                    error: None,
+                                    truncated: trunc,
+                                    tokens: comp.completion_tokens,
+                                });
+                            }
+                            Err(VlmError::Cancelled) => {
+                                result.cancelled = true;
+                                result.error = Some(format!(
+                                    "Processing cancelled by user on page {}",
+                                    page.page_num
+                                ));
+                                break;
+                            }
+                            Err(VlmError::ServerOffline(u)) => {
+                                result.aborted = true;
+                                result.error = Some(format!(
+                                    "Inference backend offline on page {}: {u}",
+                                    page.page_num
+                                ));
+                                let pr = PageResult {
+                                    page_num: page.page_num,
+                                    markdown: String::new(),
+                                    latency: 0.0,
+                                    status: JobStatus::Failed,
+                                    error: result.error.clone(),
+                                    truncated: false,
+                                    tokens: None,
+                                };
+                                result.pages.push(pr);
+                                on_page(page.page_num, page.total_pages, result.pages.last().unwrap());
+                                break;
+                            }
+                            Err(err) => {
+                                page_res = Some(PageResult {
+                                    page_num: page.page_num,
+                                    markdown: String::new(),
+                                    latency: 0.0,
+                                    status: JobStatus::Failed,
+                                    error: Some(err.to_string()),
+                                    truncated: false,
+                                    tokens: None,
+                                });
+                            }
                         }
                     }
                 }
@@ -832,6 +884,15 @@ impl OcrEngine {
                     result.pages.last().unwrap(),
                 );
             }
+        }
+
+        drop(page_rx);
+        if result.error.is_none()
+            && !result.cancelled
+            && !result.aborted
+            && let Err(join_err) = producer_handle.await
+        {
+            result.error = Some(format!("Document ingestion task failed: {join_err}"));
         }
 
         if result.pages.is_empty() && result.error.is_none() {

@@ -1,4 +1,7 @@
-use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image as FirImage};
+use fast_image_resize::{
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{Image as FirImage, ImageRef as FirImageRef},
+};
 use image::RgbImage;
 use ndarray::{Array2, Array4};
 use ort::session::Session;
@@ -229,7 +232,7 @@ pub fn preprocess_image(img: &RgbImage) -> Result<PreprocessedTensors, LayoutErr
         return Err(LayoutError::Unavailable("Zero-sized image".into()));
     }
 
-    let src = FirImage::from_vec_u8(orig_w, orig_h, img.as_raw().to_vec(), PixelType::U8x3)
+    let src = FirImageRef::new(orig_w, orig_h, img.as_raw(), PixelType::U8x3)
         .map_err(|e| LayoutError::Unavailable(format!("Resize input error: {e}")))?;
     let mut dst = FirImage::new(INPUT_SIZE, INPUT_SIZE, PixelType::U8x3);
     let mut resizer = Resizer::new();
@@ -447,33 +450,42 @@ impl LayoutDetector {
         }
     }
 
+    fn ensure_session_locked<'a>(
+        &self,
+        guard: &'a mut Option<Session>,
+    ) -> Result<&'a mut Session, LayoutError> {
+        if guard.is_none() {
+            let env = ensure_ort_environment(None)?;
+            if !self.model_path.is_file() {
+                return Err(LayoutError::CorruptModel(
+                    self.model_path.clone(),
+                    "Layout model file not found".to_string(),
+                ));
+            }
+            let intra = std::thread::available_parallelism()
+                .map(|n| n.get().min(4))
+                .unwrap_or(1);
+            let session = Session::builder(env)
+                .map_err(|e| LayoutError::Unavailable(e.to_string()))?
+                .with_intra_threads(intra)
+                .map_err(|e| LayoutError::Unavailable(e.to_string()))?
+                .with_inter_threads(1)
+                .map_err(|e| LayoutError::Unavailable(e.to_string()))?
+                .commit_from_file(&self.model_path)
+                .map_err(|e| LayoutError::CorruptModel(self.model_path.clone(), e.to_string()))?;
+            *guard = Some(session);
+        }
+        guard
+            .as_mut()
+            .ok_or_else(|| LayoutError::Unavailable("Session uninitialized".into()))
+    }
+
     pub fn ensure_session(&self) -> Result<(), LayoutError> {
         let mut guard = self
             .session
             .lock()
             .map_err(|_| LayoutError::Unavailable("Layout session lock poisoned".into()))?;
-        if guard.is_some() {
-            return Ok(());
-        }
-        let env = ensure_ort_environment(None)?;
-        if !self.model_path.is_file() {
-            return Err(LayoutError::CorruptModel(
-                self.model_path.clone(),
-                "Layout model file not found".to_string(),
-            ));
-        }
-        let intra = std::thread::available_parallelism()
-            .map(|n| n.get().min(4))
-            .unwrap_or(1);
-        let session = Session::builder(env)
-            .map_err(|e| LayoutError::Unavailable(e.to_string()))?
-            .with_intra_threads(intra)
-            .map_err(|e| LayoutError::Unavailable(e.to_string()))?
-            .with_inter_threads(1)
-            .map_err(|e| LayoutError::Unavailable(e.to_string()))?
-            .commit_from_file(&self.model_path)
-            .map_err(|e| LayoutError::CorruptModel(self.model_path.clone(), e.to_string()))?;
-        *guard = Some(session);
+        self.ensure_session_locked(&mut guard)?;
         Ok(())
     }
 }
@@ -528,46 +540,46 @@ impl LayoutBackend for LayoutDetector {
             return Ok(Vec::new());
         }
         let (image_tensor, im_shape, scale_factor) = preprocess_image(img)?;
-        self.ensure_session()?;
 
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| LayoutError::Unavailable("Layout session lock poisoned".into()))?;
-        let session = guard
-            .as_mut()
-            .ok_or_else(|| LayoutError::Unavailable("Session uninitialized".into()))?;
+        // Single lock acquisition; drop ORT outputs and mutex guard before CPU postprocessing.
+        let raw_rows = {
+            let mut guard = self
+                .session
+                .lock()
+                .map_err(|_| LayoutError::Unavailable("Layout session lock poisoned".into()))?;
+            let session = self.ensure_session_locked(&mut guard)?;
 
-        let im_shape_t = TensorRef::from_array_view(&im_shape)
-            .map_err(|e| LayoutError::Unavailable(e.to_string()))?;
-        let image_t = TensorRef::from_array_view(&image_tensor)
-            .map_err(|e| LayoutError::Unavailable(e.to_string()))?;
-        let scale_t = TensorRef::from_array_view(&scale_factor)
-            .map_err(|e| LayoutError::Unavailable(e.to_string()))?;
+            let im_shape_t = TensorRef::from_array_view(&im_shape)
+                .map_err(|e| LayoutError::Unavailable(e.to_string()))?;
+            let image_t = TensorRef::from_array_view(&image_tensor)
+                .map_err(|e| LayoutError::Unavailable(e.to_string()))?;
+            let scale_t = TensorRef::from_array_view(&scale_factor)
+                .map_err(|e| LayoutError::Unavailable(e.to_string()))?;
 
-        let outputs = session
-            .run(ort::inputs![
-                "im_shape" => im_shape_t,
-                "image" => image_t,
-                "scale_factor" => scale_t,
-            ])
-            .map_err(|e| LayoutError::Unavailable(format!("Layout inference failed: {e}")))?;
+            let outputs = session
+                .run(ort::inputs![
+                    "im_shape" => im_shape_t,
+                    "image" => image_t,
+                    "scale_factor" => scale_t,
+                ])
+                .map_err(|e| LayoutError::Unavailable(format!("Layout inference failed: {e}")))?;
 
-        let raw_arr = match outputs.get("fetch_name_0") {
-            Some(val) => Some(
-                val.try_extract_array::<f32>()
-                    .map_err(|e| LayoutError::Unavailable(e.to_string()))?,
-            ),
-            None => None,
+            let raw_arr = match outputs.get("fetch_name_0") {
+                Some(val) => Some(
+                    val.try_extract_array::<f32>()
+                        .map_err(|e| LayoutError::Unavailable(e.to_string()))?,
+                ),
+                None => None,
+            };
+
+            let n_valid_override = outputs
+                .get("fetch_name_1")
+                .and_then(|v| v.try_extract_array::<i32>().ok())
+                .and_then(|a| a.iter().next().copied())
+                .map(|first| first.max(0) as usize);
+
+            extract_raw_box_rows(raw_arr, n_valid_override, &self.model_path)?
         };
-
-        let n_valid_override = outputs
-            .get("fetch_name_1")
-            .and_then(|v| v.try_extract_array::<i32>().ok())
-            .and_then(|a| a.iter().next().copied())
-            .map(|first| first.max(0) as usize);
-
-        let raw_rows = extract_raw_box_rows(raw_arr, n_valid_override, &self.model_path)?;
 
         Ok(postprocess_raw_boxes(
             &raw_rows,
@@ -613,6 +625,20 @@ mod tests {
         assert!((image_t[[0, 0, 100, 100]] - 1.0).abs() < 1e-4);
         assert!((image_t[[0, 1, 100, 100]] - (128.0 / 255.0)).abs() < 1e-2);
         assert!(image_t[[0, 2, 100, 100]].abs() < 1e-4);
+
+        // Non-uniform split image verifies zero-copy ImageRef preserves spatial layout
+        let mut split = RgbImage::new(200, 100);
+        for y in 0..100 {
+            for x in 0..200 {
+                let px = if x < 100 { Rgb([255, 0, 0]) } else { Rgb([0, 0, 255]) };
+                split.put_pixel(x, y, px);
+            }
+        }
+        let (split_t, _, _) = preprocess_image(&split).unwrap();
+        assert!((split_t[[0, 0, 400, 100]] - 1.0).abs() < 1e-3);
+        assert!(split_t[[0, 2, 400, 100]].abs() < 1e-3);
+        assert!(split_t[[0, 0, 400, 700]].abs() < 1e-3);
+        assert!((split_t[[0, 2, 400, 700]] - 1.0).abs() < 1e-3);
     }
 
     #[test]

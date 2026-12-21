@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image as FirImage};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbImage};
 use pdfium_render::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-use crate::constants::{DEFAULT_JPEG_QUALITY, MAX_RASTER_PIXELS, resolve_bundled_dll};
+use crate::constants::{MAX_RASTER_PIXELS, resolve_bundled_dll};
 
 #[derive(Debug, Error)]
 pub enum PipelineError {
@@ -35,7 +35,6 @@ pub enum PipelineError {
 pub struct ExtractedPage {
     pub page_num: u32,
     pub total_pages: u32,
-    pub image_b64: Option<String>,
     pub width: u32,
     pub height: u32,
     pub error: Option<String>,
@@ -44,7 +43,7 @@ pub struct ExtractedPage {
 
 impl ExtractedPage {
     pub fn is_success(&self) -> bool {
-        self.error.is_none() && self.image_b64.is_some()
+        self.error.is_none() && self.rgb_image.is_some()
     }
 }
 
@@ -163,11 +162,42 @@ pub fn rgb_to_jpeg_data_url(img: &RgbImage, quality: u8) -> Result<String, Pipel
 }
 
 pub fn rgb_to_png_bytes(img: &RgbImage) -> Result<Vec<u8>, PipelineError> {
-    let mut buf = Cursor::new(Vec::new());
-    DynamicImage::ImageRgb8(img.clone())
-        .write_to(&mut buf, ImageFormat::Png)
+    let mut buf = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut buf)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb8,
+        )
         .map_err(|e| PipelineError::CorruptDocument(format!("PNG encode failed: {e}")))?;
-    Ok(buf.into_inner())
+    Ok(buf)
+}
+
+pub fn compute_clamped_render_size(
+    page_w_pts: f32,
+    page_h_pts: f32,
+    scale: f32,
+    max_dim: Option<u32>,
+) -> (u32, u32) {
+    let raw_w = (f64::from(page_w_pts) * f64::from(scale)).round().max(1.0);
+    let raw_h = (f64::from(page_h_pts) * f64::from(scale)).round().max(1.0);
+    if let Some(max_d) = max_dim
+        && max_d > 0
+    {
+        let longest = raw_w.max(raw_h);
+        if longest > f64::from(max_d) {
+            let factor = f64::from(max_d) / longest;
+            let w = ((raw_w * factor).round() as u32).clamp(1, max_d);
+            let h = ((raw_h * factor).round() as u32).clamp(1, max_d);
+            return (w, h);
+        }
+    }
+    (raw_w as u32, raw_h as u32)
+}
+
+pub fn preview_max_dimension_for_dpi(dpi: u16) -> u32 {
+    u32::from(dpi.clamp(72, 300)) * 11
 }
 
 fn check_pixel_budget(w: u32, h: u32, label: &str) -> Result<(), PipelineError> {
@@ -327,6 +357,37 @@ fn decode_image_frames(path: &Path) -> Result<Vec<RgbImage>, PipelineError> {
     Ok(vec![decoded.to_rgb8()])
 }
 
+fn inspect_image_page_count(path: &Path) -> Result<u32, PipelineError> {
+    let reader = ImageReader::open(path)
+        .map_err(|e| PipelineError::CorruptDocument(format!("Failed to open image: {e}")))?
+        .with_guessed_format()
+        .map_err(|e| PipelineError::CorruptDocument(format!("Failed to probe image format: {e}")))?;
+
+    let format = reader.format().ok_or_else(|| {
+        PipelineError::UnsupportedFormat(format!(
+            "Unsupported file format for '{}': neither a recognized image nor a PDF",
+            path.display()
+        ))
+    })?;
+
+    if format == ImageFormat::Tiff {
+        let mut file = File::open(path)
+            .map_err(|e| PipelineError::CorruptDocument(format!("Failed to open TIFF: {e}")))?;
+        reject_multipage_tiff(&mut file)?;
+        let decoder = image::codecs::tiff::TiffDecoder::new(BufReader::new(file))
+            .map_err(|e| PipelineError::CorruptDocument(format!("Corrupt TIFF header: {e}")))?;
+        let (w, h) = decoder.dimensions();
+        check_pixel_budget(w, h, "TIFF frame")?;
+        return Ok(1);
+    }
+
+    let (w, h) = reader.into_dimensions().map_err(|e| {
+        PipelineError::CorruptDocument(format!("Corrupt image dimensions: {e}"))
+    })?;
+    check_pixel_budget(w, h, "Image")?;
+    Ok(1)
+}
+
 pub fn get_page_count(path: &Path, pdfium_dll: Option<&Path>) -> Result<u32, PipelineError> {
     check_preflight(path)?;
     if is_pdf(path) {
@@ -345,21 +406,15 @@ pub fn get_page_count(path: &Path, pdfium_dll: Option<&Path>) -> Result<u32, Pip
             Err(err) => {
                 let mapped = map_pdf_load_error(err);
                 if matches!(mapped, PipelineError::CorruptDocument(_))
-                    && let Ok(frames) = decode_image_frames(path)
+                    && let Ok(count) = inspect_image_page_count(path)
                 {
-                    return Ok(frames.len() as u32);
+                    return Ok(count);
                 }
                 Err(mapped)
             }
         }
     } else {
-        let frames = decode_image_frames(path)?;
-        if frames.is_empty() {
-            return Err(PipelineError::EmptyDocument(
-                "Document contains 0 pages".to_string(),
-            ));
-        }
-        Ok(frames.len() as u32)
+        inspect_image_page_count(path)
     }
 }
 
@@ -367,13 +422,14 @@ fn render_pdf_page_rgb(
     doc: &PdfDocument<'_>,
     page_idx: u32,
     scale: f32,
+    max_dim: Option<u32>,
 ) -> Result<RgbImage, PipelineError> {
     let page_num = page_idx + 1;
     let page = doc.pages().get(page_idx as PdfPageIndex).map_err(|e| {
         PipelineError::CorruptDocument(format!("Failed to access page {page_num}: {e}"))
     })?;
-    let pw = (page.width().value * scale).round().max(1.0) as u32;
-    let ph = (page.height().value * scale).round().max(1.0) as u32;
+    let (pw, ph) =
+        compute_clamped_render_size(page.width().value, page.height().value, scale, max_dim);
     check_pixel_budget(pw, ph, &format!("Page {page_num}"))?;
 
     let cfg = PdfRenderConfig::new()
@@ -388,6 +444,15 @@ fn render_pdf_page_rgb(
     Ok(dyn_img.to_rgb8())
 }
 
+fn take_frame(mut frames: Vec<RgbImage>, page_idx: u32) -> Option<RgbImage> {
+    let idx = page_idx as usize;
+    if idx < frames.len() {
+        Some(frames.swap_remove(idx))
+    } else {
+        frames.into_iter().next()
+    }
+}
+
 pub fn rasterize_page_png(
     path: &Path,
     page_idx: u32,
@@ -396,6 +461,7 @@ pub fn rasterize_page_png(
 ) -> Result<Vec<u8>, PipelineError> {
     check_preflight(path)?;
     let scale = (f32::from(dpi) / 72.0).max(0.1);
+    let preview_max_dim = preview_max_dimension_for_dpi(dpi);
 
     if is_pdf(path) {
         let pdfium = bind_pdfium(pdfium_dll)?;
@@ -409,16 +475,17 @@ pub fn rasterize_page_png(
                     )));
                 }
                 let clamped = page_idx.min(total - 1);
-                let rgb = render_pdf_page_rgb(&doc, clamped, scale)?;
+                let rgb = render_pdf_page_rgb(&doc, clamped, scale, None)?;
                 return rgb_to_png_bytes(&rgb);
             }
             Err(err) => {
                 let mapped = map_pdf_load_error(err);
                 if matches!(mapped, PipelineError::CorruptDocument(_))
                     && let Ok(frames) = decode_image_frames(path)
-                    && let Some(frame) = frames.get(page_idx as usize).or_else(|| frames.first())
+                    && let Some(frame) = take_frame(frames, page_idx)
                 {
-                    return rgb_to_png_bytes(frame);
+                    let scaled = downscale_if_needed(frame, preview_max_dim)?;
+                    return rgb_to_png_bytes(&scaled);
                 }
                 return Err(mapped);
             }
@@ -426,22 +493,54 @@ pub fn rasterize_page_png(
     }
 
     let frames = decode_image_frames(path)?;
-    let frame = frames
-        .get(page_idx as usize)
-        .or_else(|| frames.first())
+    let frame = take_frame(frames, page_idx)
         .ok_or_else(|| PipelineError::EmptyDocument("Image contains 0 frames".into()))?;
-    rgb_to_png_bytes(frame)
+    let scaled = downscale_if_needed(frame, preview_max_dim)?;
+    rgb_to_png_bytes(&scaled)
 }
 
-pub fn ingest_document(
+pub fn spawn_document_stream(
+    path: PathBuf,
+    dpi: u16,
+    max_image_dimension: u32,
+    max_pages: Option<u32>,
+    pdfium_dll: Option<PathBuf>,
+    cancel: CancellationToken,
+) -> (
+    tokio::sync::mpsc::Receiver<Result<ExtractedPage, PipelineError>>,
+    tokio::task::JoinHandle<()>,
+) {
+    // Bounded capacity 1 keeps peak rasterized RAM to O(1) page while overlapping I/O and OCR.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let handle = tokio::task::spawn_blocking(move || {
+        let res = stream_document_pages(
+            &path,
+            dpi,
+            max_image_dimension,
+            max_pages,
+            pdfium_dll.as_deref(),
+            &cancel,
+            |page| tx.blocking_send(Ok(page)).is_ok(),
+        );
+        if let Err(err) = res {
+            let _ = tx.blocking_send(Err(err));
+        }
+    });
+    (rx, handle)
+}
+
+pub fn stream_document_pages<F>(
     path: &Path,
     dpi: u16,
     max_image_dimension: u32,
-    include_rgb: bool,
     max_pages: Option<u32>,
     pdfium_dll: Option<&Path>,
     cancel: &CancellationToken,
-) -> Result<Vec<ExtractedPage>, PipelineError> {
+    mut on_page: F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(ExtractedPage) -> bool,
+{
     if cancel.is_cancelled() {
         return Err(PipelineError::Cancelled);
     }
@@ -459,94 +558,104 @@ pub fn ingest_document(
                     ));
                 }
                 let limit = max_pages.map(|m| m.min(total)).unwrap_or(total);
-                let mut pages = Vec::with_capacity(limit as usize);
                 for idx in 0..limit {
                     if cancel.is_cancelled() {
                         return Err(PipelineError::Cancelled);
                     }
                     let page_num = idx + 1;
-                    let page_res = (|| -> Result<(RgbImage, String), String> {
-                        let rendered = render_pdf_page_rgb(&doc, idx, scale)
-                            .map_err(|e| e.to_string())?;
-                        let rgb = downscale_if_needed(rendered, max_image_dimension)
-                            .map_err(|e| e.to_string())?;
-                        let b64 = rgb_to_jpeg_data_url(&rgb, DEFAULT_JPEG_QUALITY)
-                            .map_err(|e| e.to_string())?;
-                        Ok((rgb, b64))
+                    let page_res = (|| -> Result<RgbImage, String> {
+                        let rendered = render_pdf_page_rgb(
+                            &doc,
+                            idx,
+                            scale,
+                            Some(max_image_dimension),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        downscale_if_needed(rendered, max_image_dimension)
+                            .map_err(|e| e.to_string())
                     })();
 
-                    match page_res {
-                        Ok((rgb, b64)) => pages.push(ExtractedPage {
+                    let extracted = match page_res {
+                        Ok(rgb) => ExtractedPage {
                             page_num,
                             total_pages: total,
-                            image_b64: Some(b64),
                             width: rgb.width(),
                             height: rgb.height(),
                             error: None,
-                            rgb_image: if include_rgb { Some(rgb) } else { None },
-                        }),
-                        Err(err_msg) => pages.push(ExtractedPage {
+                            rgb_image: Some(rgb),
+                        },
+                        Err(err_msg) => ExtractedPage {
                             page_num,
                             total_pages: total,
-                            image_b64: None,
                             width: 0,
                             height: 0,
                             error: Some(err_msg),
                             rgb_image: None,
-                        }),
+                        },
+                    };
+                    if !on_page(extracted) {
+                        return Ok(());
                     }
                 }
-                return Ok(pages);
+                return Ok(());
             }
             Err(err) => {
                 let mapped = map_pdf_load_error(err);
                 if !matches!(mapped, PipelineError::CorruptDocument(_)) {
                     return Err(mapped);
                 }
-                // Fallback for mislabeled image renamed to .pdf
-                return ingest_image_frames(path, max_image_dimension, include_rgb, max_pages, cancel)
-                    .map_err(|e| match e {
-                        PipelineError::Cancelled => PipelineError::Cancelled,
-                        _ => mapped,
-                    });
+                return stream_image_frames(
+                    path,
+                    max_image_dimension,
+                    max_pages,
+                    cancel,
+                    &mut on_page,
+                )
+                .map_err(|e| match e {
+                    PipelineError::Cancelled => PipelineError::Cancelled,
+                    _ => mapped,
+                });
             }
         }
     }
 
-    ingest_image_frames(path, max_image_dimension, include_rgb, max_pages, cancel)
+    stream_image_frames(path, max_image_dimension, max_pages, cancel, &mut on_page)
 }
 
-fn ingest_image_frames(
+fn stream_image_frames<F>(
     path: &Path,
     max_image_dimension: u32,
-    include_rgb: bool,
     max_pages: Option<u32>,
     cancel: &CancellationToken,
-) -> Result<Vec<ExtractedPage>, PipelineError> {
+    on_page: &mut F,
+) -> Result<(), PipelineError>
+where
+    F: FnMut(ExtractedPage) -> bool,
+{
     if cancel.is_cancelled() {
         return Err(PipelineError::Cancelled);
     }
     let frames = decode_image_frames(path)?;
     let total = frames.len() as u32;
     let limit = max_pages.map(|m| m.min(total)).unwrap_or(total);
-    let mut pages = Vec::with_capacity(limit as usize);
     for (idx, frame) in frames.into_iter().take(limit as usize).enumerate() {
         if cancel.is_cancelled() {
             return Err(PipelineError::Cancelled);
         }
         let scaled = downscale_if_needed(frame, max_image_dimension)?;
-        let b64 = rgb_to_jpeg_data_url(&scaled, DEFAULT_JPEG_QUALITY)?;
-        pages.push(ExtractedPage {
+        let extracted = ExtractedPage {
             page_num: (idx + 1) as u32,
             total_pages: total,
-            image_b64: Some(b64),
             width: scaled.width(),
             height: scaled.height(),
             error: None,
-            rgb_image: if include_rgb { Some(scaled) } else { None },
-        });
+            rgb_image: Some(scaled),
+        };
+        if !on_page(extracted) {
+            return Ok(());
+        }
     }
-    Ok(pages)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -611,16 +720,24 @@ mod tests {
         img.save(&png_path).unwrap();
 
         let cancel = CancellationToken::new();
-        let pages = ingest_document(&png_path, 100, 2048, true, None, None, &cancel).unwrap();
+        let mut pages = Vec::new();
+        stream_document_pages(&png_path, 100, 2048, None, None, &cancel, |p| {
+            pages.push(p);
+            true
+        })
+        .unwrap();
         assert_eq!(pages.len(), 1);
         assert!(pages[0].is_success());
         assert_eq!(pages[0].width, 64);
 
-        // Copy same PNG bytes to .pdf to verify mislabeled fallback
         let fake_pdf = dir.path().join("mislabeled.pdf");
         fs::copy(&png_path, &fake_pdf).unwrap();
-        let fallback_pages =
-            ingest_document(&fake_pdf, 100, 2048, false, None, None, &cancel).unwrap();
+        let mut fallback_pages = Vec::new();
+        stream_document_pages(&fake_pdf, 100, 2048, None, None, &cancel, |p| {
+            fallback_pages.push(p);
+            true
+        })
+        .unwrap();
         assert_eq!(fallback_pages.len(), 1);
         assert!(fallback_pages[0].is_success());
     }
@@ -705,5 +822,185 @@ mod tests {
             matches!(err, PipelineError::UnsupportedFormat(_)),
             "expected UnsupportedFormat for multi-page TIFF, got {err:?}"
         );
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_png_header_only(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut chunk = Vec::with_capacity(17);
+        chunk.extend_from_slice(b"IHDR");
+        chunk.extend_from_slice(&width.to_be_bytes());
+        chunk.extend_from_slice(&height.to_be_bytes());
+        chunk.push(8);
+        chunk.push(2);
+        chunk.push(0);
+        chunk.push(0);
+        chunk.push(0);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&chunk);
+        png.extend_from_slice(&crc32_ieee(&chunk).to_be_bytes());
+        // Include an IDAT header with invalid zlib bytes so header-only readers stop before pixel decode
+        let idat = [b'I', b'D', b'A', b'T', 0xFF, 0xFF, 0xFF, 0xFF];
+        png.extend_from_slice(&4u32.to_be_bytes());
+        png.extend_from_slice(&idat);
+        png.extend_from_slice(&crc32_ieee(&idat).to_be_bytes());
+        png
+    }
+
+    fn build_minimal_multipage_pdf(page_count: usize) -> Vec<u8> {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let mut offsets = Vec::new();
+
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+
+        let kids: Vec<String> = (0..page_count).map(|i| format!("{} 0 R", i + 3)).collect();
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {} >>\nendobj\n",
+                kids.join(" "),
+                page_count
+            )
+            .as_bytes(),
+        );
+
+        for i in 0..page_count {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(
+                format!(
+                    "{} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>\nendobj\n",
+                    i + 3
+                )
+                .as_bytes(),
+            );
+        }
+
+        let xref = pdf.len();
+        let size = offsets.len() + 1;
+        pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+                .as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn clamped_render_size_respects_max_dim_and_aspect_ratio() {
+        // Portrait US Letter (612x792 pt) at 300 DPI -> 2550x3300 -> clamped to 2048
+        let (w, h) = compute_clamped_render_size(612.0, 792.0, 300.0 / 72.0, Some(2048));
+        assert_eq!(h, 2048);
+        assert_eq!(w, 1583);
+
+        // Landscape clamped by width
+        let (lw, lh) = compute_clamped_render_size(800.0, 400.0, 4.0, Some(1000));
+        assert_eq!((lw, lh), (1000, 500));
+
+        // Within limit stays unclamped
+        assert_eq!(
+            compute_clamped_render_size(200.0, 100.0, 2.0, Some(2048)),
+            (400, 200)
+        );
+        // None max_dim leaves dimensions unclamped
+        assert_eq!(
+            compute_clamped_render_size(612.0, 792.0, 300.0 / 72.0, None),
+            (2550, 3300)
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_document_pages_yields_incrementally_and_honors_cancellation() {
+        let dir = tempdir().unwrap();
+        let pdf_path = dir.path().join("six_pages.pdf");
+        fs::write(&pdf_path, build_minimal_multipage_pdf(6)).unwrap();
+
+        let cancel = CancellationToken::new();
+        let (mut rx, handle) =
+            spawn_document_stream(pdf_path.clone(), 72, 1024, None, None, cancel.clone());
+
+        let first = rx.recv().await.expect("first page").expect("page 1 ok");
+        assert_eq!(first.page_num, 1);
+        assert_eq!(first.total_pages, 6);
+        assert!(first.is_success());
+
+        // Cancel mid-stream: with channel(1), at most 1 popped + 1 buffered + 1 in-flight can proceed
+        cancel.cancel();
+        let mut saw_page_6 = false;
+        while let Some(item) = rx.recv().await {
+            match item {
+                Ok(p) if p.page_num == 6 => saw_page_6 = true,
+                Ok(_) => {}
+                Err(PipelineError::Cancelled) => break,
+                Err(other) => panic!("unexpected stream error: {other:?}"),
+            }
+        }
+        drop(rx);
+        handle.await.expect("producer task should not panic");
+        assert!(!saw_page_6, "cancelled stream should abort before page 6");
+    }
+
+    #[test]
+    fn get_page_count_uses_header_only_and_rejects_oversized_png() {
+        let dir = tempdir().unwrap();
+
+        let small_valid = dir.path().join("small.png");
+        RgbImage::from_pixel(32, 16, Rgb([100, 150, 200]))
+            .save(&small_valid)
+            .unwrap();
+        assert_eq!(get_page_count(&small_valid, None).unwrap(), 1);
+
+        // Valid IHDR with no IDAT pixel data: header-only reader succeeds without full decode
+        let header_only = dir.path().join("header_only.png");
+        fs::write(&header_only, build_png_header_only(64, 32)).unwrap();
+        assert_eq!(
+            get_page_count(&header_only, None).expect("header-only PNG should report 1 page"),
+            1
+        );
+
+        // Oversized IHDR (10_000 x 10_000 = 100M px > MAX_RASTER_PIXELS) must fail with OversizedImage
+        let bomb = dir.path().join("bomb.png");
+        fs::write(&bomb, build_png_header_only(10_000, 10_000)).unwrap();
+        let err = get_page_count(&bomb, None).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::OversizedImage(_)),
+            "expected OversizedImage, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn rasterize_page_png_downscales_oversized_non_pdf_image_by_dpi() {
+        let dir = tempdir().unwrap();
+        let big_png = dir.path().join("big.png");
+        RgbImage::from_pixel(1600, 800, Rgb([180, 190, 200]))
+            .save(&big_png)
+            .unwrap();
+
+        let png_bytes = rasterize_page_png(&big_png, 0, 72, None).expect("rasterize at 72 dpi");
+        let decoded = image::load_from_memory(&png_bytes).expect("valid PNG bytes");
+        assert!(
+            decoded.width().max(decoded.height()) <= 792,
+            "expected longest edge <= 792 at 72 DPI, got {}x{}",
+            decoded.width(),
+            decoded.height()
+        );
+        assert_eq!(decoded.width(), 792);
+        assert_eq!(decoded.height(), 396);
     }
 }

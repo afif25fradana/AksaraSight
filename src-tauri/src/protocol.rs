@@ -1,10 +1,18 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tauri::Manager;
 use tauri::http::{Method, Request, Response, StatusCode, Uri, header};
+use tokio::sync::Semaphore;
 
 use crate::commands::AppState;
 use crate::ocr::pdf_pipeline::{PipelineError, rasterize_page_png};
 use crate::ocr::queue::DocumentRegistry;
+
+pub(crate) const PREVIEW_CONCURRENCY_LIMIT: usize = 4;
+static PREVIEW_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
+
+fn preview_semaphore() -> &'static Semaphore {
+    PREVIEW_SEMAPHORE.get_or_init(|| Semaphore::new(PREVIEW_CONCURRENCY_LIMIT))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewRoute {
@@ -118,6 +126,15 @@ pub async fn handle_preview_request(
 
     let page_idx = route.page_num - 1;
     let dpi = route.dpi;
+    let _permit = match preview_semaphore().acquire().await {
+        Ok(permit) => permit,
+        Err(_) => {
+            return text_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Preview renderer unavailable",
+            );
+        }
+    };
     let raster = tokio::task::spawn_blocking(move || rasterize_page_png(&path, page_idx, dpi, None))
         .await;
 
@@ -302,5 +319,15 @@ mod tests {
                 "URI should be rejected with 404: {bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn preview_semaphore_permit_bound_is_positive_and_bounded() {
+        assert!((2..=4).contains(&PREVIEW_CONCURRENCY_LIMIT));
+        let sem = preview_semaphore();
+        let permit = sem.acquire().await.expect("semaphore permit");
+        assert!(sem.available_permits() < PREVIEW_CONCURRENCY_LIMIT);
+        drop(permit);
+        assert!(sem.available_permits() <= PREVIEW_CONCURRENCY_LIMIT);
     }
 }

@@ -348,20 +348,27 @@ pub fn safe_extract_zip(zip_path: &Path, target_dir: &Path) -> Result<(), Downlo
 }
 
 #[cfg(windows)]
+static ERROR_MODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
 struct ErrorModeGuard {
     prev_mode: u32,
+    _lock: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(windows)]
 impl ErrorModeGuard {
     fn suppress_crash_dialogs() -> Self {
         use windows_sys::Win32::System::Diagnostics::Debug::{
-            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+            GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
         };
-        let prev_mode = unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
-        // Re-apply preserving existing flags
+        let lock = ERROR_MODE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_mode = unsafe { GetErrorMode() };
         unsafe { SetErrorMode(prev_mode | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
-        Self { prev_mode }
+        Self {
+            prev_mode,
+            _lock: lock,
+        }
     }
 }
 
@@ -387,9 +394,6 @@ pub(crate) fn validate_binary_with_args_and_timeout(
         .parent()
         .ok_or_else(|| DownloaderError::Validation("Missing parent directory".into()))?;
 
-    #[cfg(windows)]
-    let _guard = ErrorModeGuard::suppress_crash_dialogs();
-
     let mut cmd = Command::new(exe_path);
     cmd.args(args)
         .current_dir(parent)
@@ -402,8 +406,21 @@ pub(crate) fn validate_binary_with_args_and_timeout(
         cmd.creation_flags(0x0800_0000);
     }
 
-    let Ok(mut child) = cmd.spawn() else {
-        return Ok(false);
+    // CreateProcessW inherits the process error mode, so serialize and scope SetErrorMode strictly around spawn.
+    let spawn_res = {
+        #[cfg(windows)]
+        let _guard = ErrorModeGuard::suppress_crash_dialogs();
+        cmd.spawn()
+    };
+    let mut child = match spawn_res {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(
+                "Failed to spawn runtime binary '{}': {err}",
+                exe_path.display()
+            );
+            return Ok(false);
+        }
     };
 
     let deadline = std::time::Instant::now() + timeout;
@@ -494,15 +511,21 @@ pub fn verify_digest_contract(
 pub async fn fetch_release_assets_metadata(
     client: &reqwest::Client,
     api_url: Option<&str>,
+    cancel: &CancellationToken,
 ) -> Result<HashMap<String, ReleaseAssetInfo>, DownloaderError> {
     let url = api_url.unwrap_or(LLAMA_GITHUB_API_TAG_URL);
-    let resp = client
+    let req = client
         .get(url)
         .header(USER_AGENT, "AksaraSight-Local-Desktop")
-        .header(ACCEPT, "application/vnd.github.v3+json")
-        .send()
-        .await
-        .map_err(|e| DownloaderError::Network(e.to_string()))?;
+        .header(ACCEPT, "application/vnd.github.v3+json");
+
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => return Err(DownloaderError::Cancelled),
+        r = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, req.send()) => {
+            r.map_err(|_| DownloaderError::Network("GitHub release metadata request timed out".into()))?
+                .map_err(|e| DownloaderError::Network(e.to_string()))?
+        }
+    };
 
     let status = resp.status();
     if status.as_u16() == 404 {
@@ -521,10 +544,13 @@ pub async fn fetch_release_assets_metadata(
         )));
     }
 
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| DownloaderError::Network(e.to_string()))?;
+    let body: serde_json::Value = tokio::select! {
+        _ = cancel.cancelled() => return Err(DownloaderError::Cancelled),
+        r = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, resp.json::<serde_json::Value>()) => {
+            r.map_err(|_| DownloaderError::Network("GitHub release metadata body timed out".into()))?
+                .map_err(|e| DownloaderError::Network(e.to_string()))?
+        }
+    };
     let assets_arr = body
         .get("assets")
         .and_then(|v| v.as_array())
@@ -686,7 +712,9 @@ where
     let total_bytes = if expected_size > 0 {
         expected_size
     } else {
-        resp.content_length().unwrap_or(0) + existing_bytes
+        resp.content_length()
+            .unwrap_or(0)
+            .saturating_add(existing_bytes)
     };
 
     let std_file = if append_mode {
@@ -1019,8 +1047,23 @@ pub(crate) fn swap_staging_to_final(
     }
 
     if let Err(err) = fs::rename(staging_dir, final_dir) {
-        if had_existing && backup_dir.exists() {
-            let _ = fs::rename(&backup_dir, final_dir);
+        if had_existing && backup_dir.exists()
+            && let Err(rollback_err) = fs::rename(&backup_dir, final_dir)
+        {
+            tracing::error!(
+                "Failed to rollback runtime backup '{}' to '{}': {rollback_err}",
+                backup_dir.display(),
+                final_dir.display()
+            );
+            return Err(std::io::Error::new(
+                err.kind(),
+                format!(
+                    "Failed to swap staging runtime into '{}': {err}; rollback from '{}' also failed: {rollback_err}",
+                    final_dir.display(),
+                    backup_dir.display()
+                ),
+            )
+            .into());
         }
         return Err(err.into());
     }
@@ -1108,14 +1151,14 @@ where
     }
 
     let required_names = resolve_asset_names(backend, tag);
-    let assets = fetch_release_assets_metadata(client, api_url).await?;
+    let assets = fetch_release_assets_metadata(client, api_url, cancel).await?;
     let mut selected = Vec::with_capacity(required_names.len());
     let mut total_bytes = 0u64;
     for name in &required_names {
         let info = assets.get(name).ok_or_else(|| {
             DownloaderError::Network(format!("Required asset '{name}' missing from release {tag}"))
         })?;
-        total_bytes += info.size;
+        total_bytes = total_bytes.saturating_add(info.size);
         selected.push(info.clone());
     }
 
@@ -1125,7 +1168,10 @@ where
         backend.as_str(),
         uuid::Uuid::new_v4().simple()
     ));
-    check_available_disk_space(&downloads_dir, (total_bytes * 3).max(150 * 1024 * 1024))?;
+    check_available_disk_space(
+        &downloads_dir,
+        total_bytes.saturating_mul(3).max(150 * 1024 * 1024),
+    )?;
 
     let mut downloaded_archives = Vec::new();
     let mut done_base = 0u64;
@@ -1172,10 +1218,17 @@ where
     let final_for_task = final_dir.clone();
     let required_for_task = required_names.clone();
     let backend_str = backend.as_str().to_string();
+    let cancel_for_task = cancel.clone();
 
     let install_res = tokio::task::spawn_blocking(move || -> Result<PathBuf, DownloaderError> {
+        if cancel_for_task.is_cancelled() {
+            return Err(DownloaderError::Cancelled);
+        }
         fs::create_dir_all(&staging_for_task)?;
         for archive in &archives_for_task {
+            if cancel_for_task.is_cancelled() {
+                return Err(DownloaderError::Cancelled);
+            }
             safe_extract_zip(archive, &staging_for_task)?;
         }
         let staged_exe = staging_for_task.join("llama-server.exe");
@@ -1201,6 +1254,9 @@ where
                 .map_err(|e| DownloaderError::Validation(e.to_string()))?,
         )?;
 
+        if cancel_for_task.is_cancelled() {
+            return Err(DownloaderError::Cancelled);
+        }
         swap_staging_to_final(&staging_for_task, &final_for_task)?;
         Ok(final_for_task.join("llama-server.exe"))
     })
@@ -1732,5 +1788,57 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(matches!(err, DownloaderError::Validation(msg) if msg.contains("timed out")));
         assert!(elapsed < Duration::from_secs(3), "took too long: {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn ensure_runtime_aborts_stalled_metadata_fetch_on_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                let _ = accepted_tx.send(());
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let canceller = tokio::spawn(async move {
+            let _ = accepted_rx.await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.cancel();
+        });
+
+        let api_url = format!("http://{addr}/release");
+        let start = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            ensure_runtime_in_dir(
+                &client,
+                BackendKind::Cpu,
+                true,
+                dir.path(),
+                Some(&api_url),
+                |_| None,
+                |_| Ok(true),
+                &cancel,
+                |_| {},
+            ),
+        )
+        .await;
+
+        let elapsed = start.elapsed();
+        let _ = canceller.await;
+        srv.abort();
+
+        let inner = res.expect("metadata fetch did not abort within 1s on cancel");
+        assert!(
+            matches!(inner, Err(DownloaderError::Cancelled)),
+            "expected Cancelled, got {inner:?}"
+        );
+        assert!(elapsed < Duration::from_secs(1), "took too long: {elapsed:?}");
     }
 }

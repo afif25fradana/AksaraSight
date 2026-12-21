@@ -124,13 +124,37 @@ struct ManagedInner {
     message: String,
     endpoint: String,
     logs: Arc<Mutex<VecDeque<String>>>,
+    starting: bool,
     stopping: bool,
     generation: u64,
+}
+
+struct StartingGuard<'a> {
+    inner: &'a Mutex<ManagedInner>,
+    active: bool,
+}
+
+impl StartingGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut guard) = self.inner.lock()
+        {
+            guard.starting = false;
+        }
+    }
 }
 
 pub struct ServerManager {
     inner: Mutex<ManagedInner>,
     health_client: reqwest::Client,
+    #[cfg(test)]
+    before_install_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ServerManager {
@@ -147,10 +171,13 @@ impl ServerManager {
                 message: "Offline".to_string(),
                 endpoint: initial_endpoint,
                 logs: Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY))),
+                starting: false,
                 stopping: false,
                 generation: 0,
             }),
             health_client,
+            #[cfg(test)]
+            before_install_hook: Mutex::new(None),
         }
     }
 
@@ -183,7 +210,9 @@ impl ServerManager {
             .child
             .as_mut()
             .is_some_and(|c| c.try_wait().ok().flatten().is_none());
-        child_running || matches!(guard.status, ServerStatus::Starting | ServerStatus::Ready)
+        guard.starting
+            || child_running
+            || matches!(guard.status, ServerStatus::Starting | ServerStatus::Ready)
     }
 
     #[cfg(test)]
@@ -199,13 +228,17 @@ impl ServerManager {
         model_path: PathBuf,
         mmproj_path: PathBuf,
     ) -> Result<(), ServerError> {
-        {
+        let start_gen = {
             let mut guard = self.inner.lock().expect("server lock");
+            if guard.starting {
+                return Err(ServerError::AlreadyRunning);
+            }
             if let Some(child) = guard.child.as_mut()
                 && child.try_wait().ok().flatten().is_none()
             {
                 return Err(ServerError::AlreadyRunning);
             }
+            guard.starting = true;
             guard.child = None;
             guard.job = None;
             guard.generation = guard.generation.wrapping_add(1);
@@ -213,7 +246,12 @@ impl ServerManager {
             if let Ok(mut logs) = guard.logs.lock() {
                 logs.clear();
             }
-        }
+            guard.generation
+        };
+        let mut starting_guard = StartingGuard {
+            inner: &self.inner,
+            active: true,
+        };
 
         // Pre-flight exclusive TCP bind check on 127.0.0.1:<port>
         if TcpListener::bind(("127.0.0.1", settings.port)).is_err() {
@@ -267,25 +305,30 @@ impl ServerManager {
             cmd.creation_flags(0x0800_0000);
         }
 
+        #[cfg(windows)]
+        let job = {
+            let job = WinJobObject::create_kill_on_close()
+                .map_err(|e| ServerError::SpawnFailed(format!("Job object init failed: {e}")))?;
+            Some(job)
+        };
+        #[cfg(not(windows))]
+        let job: Option<WinJobObject> = None;
+
         let mut child = cmd
             .spawn()
             .map_err(|e| ServerError::SpawnFailed(e.to_string()))?;
 
         #[cfg(windows)]
-        let job = {
-            use std::os::windows::io::AsRawHandle;
-            let job = WinJobObject::create_kill_on_close()
-                .map_err(|e| ServerError::SpawnFailed(format!("Job object init failed: {e}")))?;
-            if let Err(e) = job.assign_raw_process(child.as_raw_handle()) {
+        if let Some(ref job) = job {
+            use std::os::windows::io::AsHandle;
+            if let Err(e) = job.assign_process(child.as_handle()) {
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(ServerError::SpawnFailed(format!(
                     "Failed to assign child to Win32 Job Object: {e}"
                 )));
             }
-            Some(job)
-        };
-        #[cfg(not(windows))]
-        let job: Option<WinJobObject> = None;
+        }
 
         let logs_ref = {
             let guard = self.inner.lock().expect("server lock");
@@ -312,12 +355,35 @@ impl ServerManager {
             spawn_log_reader(stderr, logs_ref, log_file);
         }
 
+        #[cfg(test)]
+        if let Some(hook) = self
+            .before_install_hook
+            .lock()
+            .expect("hook lock")
+            .take()
+        {
+            hook();
+        }
+
         let mut guard = self.inner.lock().expect("server lock");
+        if guard.stopping || guard.generation != start_gen {
+            guard.starting = false;
+            starting_guard.disarm();
+            drop(guard);
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            return Err(ServerError::SpawnFailed(
+                "Server start cancelled by stop".into(),
+            ));
+        }
         guard.child = Some(child);
         guard.job = job;
         guard.generation = guard.generation.wrapping_add(1);
         guard.status = ServerStatus::Starting;
         guard.message = "Starting llama-server...".to_string();
+        guard.starting = false;
+        starting_guard.disarm();
         Ok(())
     }
 
@@ -648,5 +714,111 @@ mod tests {
                 assert!(!mgr.is_active());
             }
         }
+    }
+
+    #[cfg(windows)]
+    fn write_dummy_server_script(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+        let script = dir.join("fake-server.cmd");
+        std::fs::write(&script, "@ping -n 15 127.0.0.1 >nul\r\n").unwrap();
+        let model = dir.join("model.gguf");
+        let mmproj = dir.join("mmproj.gguf");
+        std::fs::write(&model, b"m").unwrap();
+        std::fs::write(&mmproj, b"p").unwrap();
+        (script, model, mmproj)
+    }
+
+    #[cfg(windows)]
+    fn free_local_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_start_with_paths_rejects_second_caller_with_already_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, model, mmproj) = write_dummy_server_script(dir.path());
+        let port = free_local_port();
+        let settings = AppSettings {
+            port,
+            ..Default::default()
+        };
+
+        let mgr = Arc::new(ServerManager::new(settings.local_endpoint()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *mgr.before_install_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+
+        let mgr_t1 = Arc::clone(&mgr);
+        let settings_t1 = settings.clone();
+        let (exe1, model1, mmproj1) = (exe.clone(), model.clone(), mmproj.clone());
+        let t1 = std::thread::spawn(move || {
+            mgr_t1.start_with_paths(&settings_t1, exe1, model1, mmproj1)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first start should reach pre-install hook");
+
+        assert!(
+            mgr.is_active(),
+            "manager must report active while start_with_paths is in flight"
+        );
+        let second = mgr.start_with_paths(&settings, exe, model, mmproj);
+        let _ = release_tx.send(());
+        let first = t1.join().unwrap();
+        mgr.stop();
+
+        assert!(
+            matches!(second, Err(ServerError::AlreadyRunning)),
+            "expected AlreadyRunning for concurrent start, got {second:?}"
+        );
+        assert!(first.is_ok(), "first start should succeed: {first:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_during_in_flight_start_does_not_resurrect_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, model, mmproj) = write_dummy_server_script(dir.path());
+        let port = free_local_port();
+        let settings = AppSettings {
+            port,
+            ..Default::default()
+        };
+
+        let mgr = Arc::new(ServerManager::new(settings.local_endpoint()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *mgr.before_install_hook.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+
+        let mgr_t1 = Arc::clone(&mgr);
+        let settings_t1 = settings.clone();
+        let t1 = std::thread::spawn(move || {
+            mgr_t1.start_with_paths(&settings_t1, exe, model, mmproj)
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("start should reach pre-install hook");
+
+        mgr.stop();
+        let _ = release_tx.send(());
+        let start_res = t1.join().unwrap();
+
+        let snap = mgr.status_snapshot();
+        assert!(
+            start_res.is_err(),
+            "start invalidated by stop must fail instead of resurrecting child"
+        );
+        assert_eq!(snap.status, ServerStatus::Offline);
+        assert_eq!(snap.pid, None);
+        assert!(!mgr.is_active());
     }
 }

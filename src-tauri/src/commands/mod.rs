@@ -50,9 +50,8 @@ impl AppState {
         };
         let initial_endpoint = loaded.local_endpoint();
         let http_client = reqwest::Client::builder()
-            .no_proxy()
             .build()
-            .expect("reqwest no_proxy client");
+            .expect("reqwest http client");
 
         Self {
             settings: Arc::new(Mutex::new(loaded)),

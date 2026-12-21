@@ -123,11 +123,14 @@ pub fn resolve_bundled_dll(filename: &str) -> Option<PathBuf> {
             return Some(candidate);
         }
     }
-    let dev_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("resources")
-        .join(filename);
-    if dev_candidate.is_file() {
-        return Some(dev_candidate);
+    #[cfg(any(debug_assertions, test))]
+    {
+        let dev_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(filename);
+        if dev_candidate.is_file() {
+            return Some(dev_candidate);
+        }
     }
     None
 }

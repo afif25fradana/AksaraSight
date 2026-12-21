@@ -33,7 +33,7 @@ impl WinJobObject {
             return Err(std::io::Error::last_os_error());
         }
 
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
         let ok = unsafe {
@@ -56,14 +56,21 @@ impl WinJobObject {
     }
 
     #[cfg(windows)]
-    pub fn assign_raw_process(&self, process_handle: *mut c_void) -> Result<(), std::io::Error> {
-        if self.handle.is_null() || process_handle.is_null() {
+    pub fn assign_process(
+        &self,
+        handle: std::os::windows::io::BorrowedHandle<'_>,
+    ) -> Result<(), std::io::Error> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+
+        let raw = handle.as_raw_handle();
+        if self.handle.is_null() || raw.is_null() || raw == INVALID_HANDLE_VALUE {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "Null job or process handle",
+                "Invalid job or process handle",
             ));
         }
-        let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle as HANDLE) };
+        let ok = unsafe { AssignProcessToJobObject(self.handle, raw as HANDLE) };
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -86,7 +93,7 @@ impl Drop for WinJobObject {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::AsHandle;
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::time::Duration;
@@ -100,7 +107,7 @@ mod tests {
             .spawn()
             .expect("spawn dummy child");
 
-        job.assign_raw_process(child.as_raw_handle())
+        job.assign_process(child.as_handle())
             .expect("assign child to job");
         drop(job);
 
@@ -117,5 +124,19 @@ mod tests {
             let _ = child.kill();
         }
         assert!(exited, "child process was not terminated on WinJobObject drop");
+    }
+
+    #[test]
+    fn rejects_null_and_invalid_handle_value() {
+        use std::os::windows::io::BorrowedHandle;
+
+        let job = WinJobObject::create_kill_on_close().expect("create job");
+        let null_handle = unsafe { BorrowedHandle::borrow_raw(std::ptr::null_mut()) };
+        let null_err = job.assign_process(null_handle).unwrap_err();
+        assert_eq!(null_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let invalid_handle = unsafe { BorrowedHandle::borrow_raw(-1isize as *mut c_void) };
+        let invalid_err = job.assign_process(invalid_handle).unwrap_err();
+        assert_eq!(invalid_err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

@@ -3,11 +3,12 @@ use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbImage};
 use pdfium_render::prelude::*;
 use std::fs::{self, File};
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 use crate::constants::{DEFAULT_JPEG_QUALITY, MAX_RASTER_PIXELS, resolve_bundled_dll};
 
@@ -27,6 +28,8 @@ pub enum PipelineError {
     EmptyDocument(String),
     #[error("PDFium library unavailable: {0}")]
     PdfiumUnavailable(String),
+    #[error("Document ingestion cancelled by user")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -111,28 +114,36 @@ pub fn bind_pdfium(dll_override: Option<&Path>) -> Result<&'static Pdfium, Pipel
         .map_err(|e| PipelineError::PdfiumUnavailable(e.clone()))
 }
 
-pub fn downscale_if_needed(img: RgbImage, max_dim: u32) -> RgbImage {
-    let (w, h) = img.dimensions();
+fn downscale_rgb_buffer(
+    w: u32,
+    h: u32,
+    raw: Vec<u8>,
+    max_dim: u32,
+) -> Result<RgbImage, PipelineError> {
     let longest = w.max(h);
-    if longest <= max_dim || max_dim == 0 || w == 0 || h == 0 {
-        return img;
-    }
     let scale = f64::from(max_dim) / f64::from(longest);
     let new_w = ((f64::from(w) * scale) as u32).max(1);
     let new_h = ((f64::from(h) * scale) as u32).max(1);
 
-    let Ok(src) = FirImage::from_vec_u8(w, h, img.into_raw(), PixelType::U8x3) else {
-        return RgbImage::new(new_w, new_h);
-    };
+    let src = FirImage::from_vec_u8(w, h, raw, PixelType::U8x3)
+        .map_err(|e| PipelineError::CorruptDocument(format!("Image downscale input error: {e}")))?;
     let mut dst = FirImage::new(new_w, new_h, PixelType::U8x3);
     let mut resizer = Resizer::new();
     let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
-    if resizer.resize(&src, &mut dst, &opts).is_ok()
-        && let Some(out) = RgbImage::from_raw(new_w, new_h, dst.into_vec())
-    {
-        return out;
+    resizer
+        .resize(&src, &mut dst, &opts)
+        .map_err(|e| PipelineError::CorruptDocument(format!("Image downscale resize failed: {e}")))?;
+    RgbImage::from_raw(new_w, new_h, dst.into_vec())
+        .ok_or_else(|| PipelineError::CorruptDocument("Image downscale output buffer size mismatch".into()))
+}
+
+pub fn downscale_if_needed(img: RgbImage, max_dim: u32) -> Result<RgbImage, PipelineError> {
+    let (w, h) = img.dimensions();
+    let longest = w.max(h);
+    if longest <= max_dim || max_dim == 0 || w == 0 || h == 0 {
+        return Ok(img);
     }
-    RgbImage::new(new_w, new_h)
+    downscale_rgb_buffer(w, h, img.into_raw(), max_dim)
 }
 
 pub fn rgb_to_jpeg_data_url(img: &RgbImage, quality: u8) -> Result<String, PipelineError> {
@@ -188,6 +199,94 @@ fn map_pdf_load_error(err: PdfiumError) -> PipelineError {
     }
 }
 
+fn reject_multipage_tiff(file: &mut File) -> Result<(), PipelineError> {
+    let mut hdr = [0u8; 8];
+    if file.read_exact(&mut hdr).is_err() {
+        let _ = file.seek(SeekFrom::Start(0));
+        return Ok(());
+    }
+    let little_endian = match &hdr[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => {
+            let _ = file.seek(SeekFrom::Start(0));
+            return Ok(());
+        }
+    };
+    let read_u16 = |b: [u8; 2]| {
+        if little_endian {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let read_u32 = |b: [u8; 4]| {
+        if little_endian {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let read_u64 = |b: [u8; 8]| {
+        if little_endian {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        }
+    };
+
+    let version = read_u16([hdr[2], hdr[3]]);
+    let is_multipage = match version {
+        42 => {
+            let ifd0 = u64::from(read_u32([hdr[4], hdr[5], hdr[6], hdr[7]]));
+            let mut cnt_buf = [0u8; 2];
+            let mut next_buf = [0u8; 4];
+            if file.seek(SeekFrom::Start(ifd0)).is_ok()
+                && file.read_exact(&mut cnt_buf).is_ok()
+                && let Some(skip) = u64::from(read_u16(cnt_buf)).checked_mul(12)
+                && let Some(next_pos) = ifd0.checked_add(2).and_then(|p| p.checked_add(skip))
+                && file.seek(SeekFrom::Start(next_pos)).is_ok()
+                && file.read_exact(&mut next_buf).is_ok()
+            {
+                read_u32(next_buf) != 0
+            } else {
+                false
+            }
+        }
+        43 => {
+            let mut big_tail = [0u8; 8];
+            let offset_size = read_u16([hdr[4], hdr[5]]);
+            let reserved = read_u16([hdr[6], hdr[7]]);
+            let mut cnt_buf = [0u8; 8];
+            let mut next_buf = [0u8; 8];
+            if offset_size == 8
+                && reserved == 0
+                && file.read_exact(&mut big_tail).is_ok()
+                && let ifd0 = read_u64(big_tail)
+                && file.seek(SeekFrom::Start(ifd0)).is_ok()
+                && file.read_exact(&mut cnt_buf).is_ok()
+                && let Some(skip) = read_u64(cnt_buf).checked_mul(20)
+                && let Some(next_pos) = ifd0.checked_add(8).and_then(|p| p.checked_add(skip))
+                && file.seek(SeekFrom::Start(next_pos)).is_ok()
+                && file.read_exact(&mut next_buf).is_ok()
+            {
+                read_u64(next_buf) != 0
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+
+    let _ = file.seek(SeekFrom::Start(0));
+    if is_multipage {
+        return Err(PipelineError::UnsupportedFormat(
+            "Multi-page TIFF is not supported; convert to PDF".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn decode_image_frames(path: &Path) -> Result<Vec<RgbImage>, PipelineError> {
     let reader = ImageReader::open(path)
         .map_err(|e| PipelineError::CorruptDocument(format!("Failed to open image: {e}")))?
@@ -202,8 +301,9 @@ fn decode_image_frames(path: &Path) -> Result<Vec<RgbImage>, PipelineError> {
     })?;
 
     if format == ImageFormat::Tiff {
-        let file = File::open(path)
+        let mut file = File::open(path)
             .map_err(|e| PipelineError::CorruptDocument(format!("Failed to open TIFF: {e}")))?;
+        reject_multipage_tiff(&mut file)?;
         let decoder = image::codecs::tiff::TiffDecoder::new(BufReader::new(file))
             .map_err(|e| PipelineError::CorruptDocument(format!("Corrupt TIFF header: {e}")))?;
         let (w, h) = decoder.dimensions();
@@ -277,14 +377,14 @@ pub fn rasterize_page_png(
         let pdfium = bind_pdfium(pdfium_dll)?;
         match pdfium.load_pdf_from_file(path, None) {
             Ok(doc) => {
-                let total = doc.pages().len();
-                if total <= 0 {
+                let total = u32::try_from(doc.pages().len()).unwrap_or(0);
+                if total == 0 {
                     return Err(PipelineError::EmptyDocument(format!(
                         "PDF contains 0 pages: {}",
                         path.display()
                     )));
                 }
-                let clamped = (page_idx as i32).min(total - 1);
+                let clamped = page_idx.min(total - 1);
                 let page = doc.pages().get(clamped as PdfPageIndex).map_err(|e| {
                     PipelineError::CorruptDocument(format!("Failed to access page {clamped}: {e}"))
                 })?;
@@ -331,7 +431,11 @@ pub fn ingest_document(
     include_rgb: bool,
     max_pages: Option<u32>,
     pdfium_dll: Option<&Path>,
+    cancel: &CancellationToken,
 ) -> Result<Vec<ExtractedPage>, PipelineError> {
+    if cancel.is_cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
     check_preflight(path)?;
     let scale = (f32::from(dpi) / 72.0).max(0.1);
 
@@ -348,6 +452,9 @@ pub fn ingest_document(
                 let limit = max_pages.map(|m| m.min(total)).unwrap_or(total);
                 let mut pages = Vec::with_capacity(limit as usize);
                 for idx in 0..limit {
+                    if cancel.is_cancelled() {
+                        return Err(PipelineError::Cancelled);
+                    }
                     let page_num = idx + 1;
                     let page_res = (|| -> Result<(RgbImage, String), String> {
                         let page = doc
@@ -367,7 +474,8 @@ pub fn ingest_document(
                         let dyn_img = bitmap
                             .as_image()
                             .map_err(|e| format!("Failed to convert bitmap: {e}"))?;
-                        let rgb = downscale_if_needed(dyn_img.to_rgb8(), max_image_dimension);
+                        let rgb = downscale_if_needed(dyn_img.to_rgb8(), max_image_dimension)
+                            .map_err(|e| e.to_string())?;
                         let b64 = rgb_to_jpeg_data_url(&rgb, DEFAULT_JPEG_QUALITY)
                             .map_err(|e| e.to_string())?;
                         Ok((rgb, b64))
@@ -402,13 +510,16 @@ pub fn ingest_document(
                     return Err(mapped);
                 }
                 // Fallback for mislabeled image renamed to .pdf
-                return ingest_image_frames(path, max_image_dimension, include_rgb, max_pages)
-                    .map_err(|_| mapped);
+                return ingest_image_frames(path, max_image_dimension, include_rgb, max_pages, cancel)
+                    .map_err(|e| match e {
+                        PipelineError::Cancelled => PipelineError::Cancelled,
+                        _ => mapped,
+                    });
             }
         }
     }
 
-    ingest_image_frames(path, max_image_dimension, include_rgb, max_pages)
+    ingest_image_frames(path, max_image_dimension, include_rgb, max_pages, cancel)
 }
 
 fn ingest_image_frames(
@@ -416,13 +527,20 @@ fn ingest_image_frames(
     max_image_dimension: u32,
     include_rgb: bool,
     max_pages: Option<u32>,
+    cancel: &CancellationToken,
 ) -> Result<Vec<ExtractedPage>, PipelineError> {
+    if cancel.is_cancelled() {
+        return Err(PipelineError::Cancelled);
+    }
     let frames = decode_image_frames(path)?;
     let total = frames.len() as u32;
     let limit = max_pages.map(|m| m.min(total)).unwrap_or(total);
     let mut pages = Vec::with_capacity(limit as usize);
     for (idx, frame) in frames.into_iter().take(limit as usize).enumerate() {
-        let scaled = downscale_if_needed(frame, max_image_dimension);
+        if cancel.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
+        let scaled = downscale_if_needed(frame, max_image_dimension)?;
         let b64 = rgb_to_jpeg_data_url(&scaled, DEFAULT_JPEG_QUALITY)?;
         pages.push(ExtractedPage {
             page_num: (idx + 1) as u32,
@@ -503,7 +621,8 @@ mod tests {
         }
         img.save(&png_path).unwrap();
 
-        let pages = ingest_document(&png_path, 100, 2048, true, None, None).unwrap();
+        let cancel = CancellationToken::new();
+        let pages = ingest_document(&png_path, 100, 2048, true, None, None, &cancel).unwrap();
         assert_eq!(pages.len(), 1);
         assert!(pages[0].is_success());
         assert_eq!(pages[0].width, 64);
@@ -511,7 +630,8 @@ mod tests {
         // Copy same PNG bytes to .pdf to verify mislabeled fallback
         let fake_pdf = dir.path().join("mislabeled.pdf");
         fs::copy(&png_path, &fake_pdf).unwrap();
-        let fallback_pages = ingest_document(&fake_pdf, 100, 2048, false, None, None).unwrap();
+        let fallback_pages =
+            ingest_document(&fake_pdf, 100, 2048, false, None, None, &cancel).unwrap();
         assert_eq!(fallback_pages.len(), 1);
         assert!(fallback_pages[0].is_success());
     }
@@ -527,5 +647,74 @@ mod tests {
 
         let png = rasterize_page_png(&pdf_path, 0, 100, None).expect("pdfium rasterize");
         assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn downscale_returns_err_instead_of_black_image() {
+        let err = downscale_rgb_buffer(100, 100, vec![0u8; 3], 50);
+        assert!(
+            matches!(err, Err(PipelineError::CorruptDocument(_))),
+            "expected CorruptDocument error, got {err:?}"
+        );
+    }
+
+    fn build_minimal_tiff(pages: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"II");
+        buf.extend_from_slice(&42u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+
+        // Each page: 2x2 RGB (12 bytes pixel data) + 6 bytes BitsPerSample + IFD (2 + 8*12 + 4 = 102 bytes) = 120 bytes
+        for page_idx in 0..pages {
+            let ifd_start = buf.len();
+            let bps_offset = (ifd_start + 2 + 8 * 12 + 4) as u32;
+            let pixel_offset = bps_offset + 6;
+            let next_ifd = if page_idx + 1 < pages {
+                pixel_offset + 12
+            } else {
+                0u32
+            };
+
+            buf.extend_from_slice(&8u16.to_le_bytes());
+            let mut push_entry = |tag: u16, typ: u16, count: u32, val: u32| {
+                buf.extend_from_slice(&tag.to_le_bytes());
+                buf.extend_from_slice(&typ.to_le_bytes());
+                buf.extend_from_slice(&count.to_le_bytes());
+                buf.extend_from_slice(&val.to_le_bytes());
+            };
+            push_entry(256, 4, 1, 2); // ImageWidth = 2
+            push_entry(257, 4, 1, 2); // ImageLength = 2
+            push_entry(258, 3, 3, bps_offset); // BitsPerSample = [8, 8, 8]
+            push_entry(259, 3, 1, 1); // Compression = None
+            push_entry(262, 3, 1, 2); // PhotometricInterpretation = RGB
+            push_entry(273, 4, 1, pixel_offset); // StripOffsets
+            push_entry(277, 3, 1, 3); // SamplesPerPixel = 3
+            push_entry(279, 4, 1, 12); // StripByteCounts = 12
+            buf.extend_from_slice(&next_ifd.to_le_bytes());
+
+            buf.extend_from_slice(&8u16.to_le_bytes());
+            buf.extend_from_slice(&8u16.to_le_bytes());
+            buf.extend_from_slice(&8u16.to_le_bytes());
+            buf.extend_from_slice(&[200u8; 12]);
+        }
+        buf
+    }
+
+    #[test]
+    fn multipage_tiff_fails_loud_instead_of_truncating() {
+        let dir = tempdir().unwrap();
+        let single_path = dir.path().join("single.tiff");
+        fs::write(&single_path, build_minimal_tiff(1)).unwrap();
+        let single = decode_image_frames(&single_path).expect("single-page TIFF should decode");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].dimensions(), (2, 2));
+
+        let multi_path = dir.path().join("multi.tiff");
+        fs::write(&multi_path, build_minimal_tiff(2)).unwrap();
+        let err = decode_image_frames(&multi_path).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::UnsupportedFormat(_)),
+            "expected UnsupportedFormat for multi-page TIFF, got {err:?}"
+        );
     }
 }

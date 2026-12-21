@@ -10,7 +10,7 @@ use crate::ocr::layout::{
     LayoutBackend, LayoutDetector, LayoutError, MAX_REGIONS_PER_PAGE, RegionResult, RegionStatus,
     crop_region, is_blank_page, select_regions_for_mode, stitch_regions,
 };
-use crate::ocr::pdf_pipeline::{ingest_document, rgb_to_jpeg_data_url};
+use crate::ocr::pdf_pipeline::{PipelineError, ingest_document, rgb_to_jpeg_data_url};
 use crate::ocr::vlm_client::{SamplingOptions, VlmClient, VlmError};
 use crate::runtime::downloader::{DownloaderError, get_local_layout_model_path};
 use crate::settings::{AppSettings, PromptMode};
@@ -319,6 +319,13 @@ impl OcrEngine {
     {
         let start_time = Instant::now();
         let mut result = OcrResult::new(source.to_string_lossy().to_string());
+        if cancel.is_cancelled() {
+            result.cancelled = true;
+            result.error = Some("Processing cancelled by user".to_string());
+            result.total_duration = start_time.elapsed().as_secs_f64();
+            result.resolve_status();
+            return result;
+        }
         let endpoint = settings.local_endpoint();
         let timeout_secs = if settings.timeout_secs.is_finite() {
             settings.timeout_secs.clamp(1.0, 600.0)
@@ -382,18 +389,52 @@ impl OcrEngine {
             }
         }
 
+        if cancel.is_cancelled() {
+            result.cancelled = true;
+            result.error = Some("Processing cancelled by user".to_string());
+            result.total_duration = start_time.elapsed().as_secs_f64();
+            result.resolve_status();
+            return result;
+        }
+
         let use_two_stage = detector.is_some();
-        let pages = match ingest_document(
-            source,
-            config.dpi,
-            config.max_image_dimension.clamp(512, DEFAULT_MAX_IMAGE_DIMENSION.max(8192)),
-            use_two_stage,
-            config.max_pages,
-            self.pdfium_dll_override.as_deref(),
-        ) {
-            Ok(p) => p,
-            Err(err) => {
+        let source_buf = source.to_path_buf();
+        let dpi = config.dpi;
+        let max_dim = config
+            .max_image_dimension
+            .clamp(512, DEFAULT_MAX_IMAGE_DIMENSION.max(8192));
+        let max_pages = config.max_pages;
+        let pdfium_dll = self.pdfium_dll_override.clone();
+        let ingest_cancel = cancel.clone();
+        let pages = match tokio::task::spawn_blocking(move || {
+            ingest_document(
+                &source_buf,
+                dpi,
+                max_dim,
+                use_two_stage,
+                max_pages,
+                pdfium_dll.as_deref(),
+                &ingest_cancel,
+            )
+        })
+        .await
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(PipelineError::Cancelled)) => {
+                result.cancelled = true;
+                result.error = Some("Processing cancelled by user".to_string());
+                result.total_duration = start_time.elapsed().as_secs_f64();
+                result.resolve_status();
+                return result;
+            }
+            Ok(Err(err)) => {
                 result.error = Some(err.to_string());
+                result.total_duration = start_time.elapsed().as_secs_f64();
+                result.resolve_status();
+                return result;
+            }
+            Err(join_err) => {
+                result.error = Some(format!("Document ingestion task failed: {join_err}"));
                 result.total_duration = start_time.elapsed().as_secs_f64();
                 result.resolve_status();
                 return result;
@@ -433,15 +474,19 @@ impl OcrEngine {
                     let t_lay = Instant::now();
                     let det_for_task = Arc::clone(&det);
                     let rgb_for_task = Arc::clone(&rgb);
-                    let detect_res = tokio::task::spawn_blocking(move || {
+                    let detect_res = match tokio::task::spawn_blocking(move || {
                         det_for_task.detect(&rgb_for_task)
                     })
                     .await
-                    .unwrap_or_else(|e| {
-                        Err(LayoutError::Unavailable(format!(
-                            "Layout detection task failed: {e}"
-                        )))
-                    });
+                    {
+                        Ok(res) => res,
+                        Err(e) => {
+                            self.invalidate_layout_cache();
+                            Err(LayoutError::Unavailable(format!(
+                                "Layout detection task failed: {e}"
+                            )))
+                        }
+                    };
                     match detect_res {
                         Ok(all_boxes) => {
                             let layout_latency = t_lay.elapsed().as_secs_f64();
@@ -1198,5 +1243,31 @@ mod tests {
         };
         assert!(entry_with_mtime.matches(&path, 100, Some(now)));
         assert!(!entry_with_mtime.matches(&path, 100, None));
+    }
+
+    #[tokio::test]
+    async fn process_document_aborts_before_ingest_when_precancelled() {
+        let settings = AppSettings {
+            two_stage_layout: false,
+            ..Default::default()
+        };
+        let cfg = JobConfig::from_settings(&settings);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let engine = OcrEngine::new();
+        let res = engine
+            .process_document(
+                Path::new("nonexistent_precancelled_file.pdf"),
+                &settings,
+                &cfg,
+                &cancel,
+                |_, _, _| {},
+            )
+            .await;
+
+        assert!(res.cancelled, "expected cancelled=true, got {res:?}");
+        assert_eq!(res.status, JobStatus::Cancelled);
+        assert!(res.pages.is_empty());
     }
 }

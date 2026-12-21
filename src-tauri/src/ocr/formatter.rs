@@ -568,9 +568,12 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Erro
         fs::create_dir_all(parent)?;
     }
     let mut tmp_os = path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let tmp = std::path::PathBuf::from(tmp_os);
-    fs::write(&tmp, bytes)?;
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);

@@ -11,7 +11,6 @@ use crate::ocr::engine::{JobConfig, JobStatus, OcrResult};
 use crate::ocr::pdf_pipeline::{check_preflight, get_page_count};
 use crate::ocr::queue::{
     DocumentItemDto, EnqueueError, PageExtractionDto, QueueDocStatus, StoredDocument,
-    page_result_to_dto,
 };
 use crate::ocr::vlm_client::VlmError;
 use crate::runtime::server::ServerStatus;
@@ -236,6 +235,35 @@ pub(crate) fn parse_port_from_endpoint(endpoint: &str) -> Option<u16> {
     (port != 0).then_some(port)
 }
 
+pub(crate) fn handle_offline_server_for_doc(
+    registry: &crate::ocr::queue::DocumentRegistry,
+    doc_id: &str,
+    path: &Path,
+    doc_cancel: &CancellationToken,
+    app_shutdown: &CancellationToken,
+) -> Option<ExtractionFinishedEvent> {
+    if doc_cancel.is_cancelled() || app_shutdown.is_cancelled() {
+        let mut cancelled_res = OcrResult::new(path.to_string_lossy().to_string());
+        cancelled_res.cancelled = true;
+        cancelled_res.status = JobStatus::Cancelled;
+        cancelled_res.error = Some("Job cancelled".to_string());
+        let (status, error) = registry.finish_document(doc_id, cancelled_res)?;
+        return Some(ExtractionFinishedEvent {
+            doc_id: doc_id.to_string(),
+            status,
+            error,
+        });
+    }
+    let err_msg =
+        "Local llama-server is offline. Start the engine before extracting.".to_string();
+    let (status, error) = registry.fail_document(doc_id, err_msg)?;
+    Some(ExtractionFinishedEvent {
+        doc_id: doc_id.to_string(),
+        status,
+        error,
+    })
+}
+
 pub fn spawn_extraction_worker(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state = app.state::<AppState>();
@@ -258,19 +286,17 @@ pub fn spawn_extraction_worker(app: AppHandle) {
 
             let server_info = state.server.poll_status().await;
             if server_info.status != ServerStatus::Ready {
-                let err_msg =
-                    "Local llama-server is offline. Start the engine before extracting."
-                        .to_string();
-                let _ = state.registry.fail_document(&doc_id, err_msg.clone());
-                emit_queue(&app, &state);
-                let _ = app.emit(
-                    "extraction-finished",
-                    ExtractionFinishedEvent {
-                        doc_id,
-                        status: QueueDocStatus::Failed,
-                        error: Some(err_msg),
-                    },
+                let ev = handle_offline_server_for_doc(
+                    &state.registry,
+                    &doc_id,
+                    &path,
+                    &doc_cancel,
+                    &state.app_shutdown,
                 );
+                emit_queue(&app, &state);
+                if let Some(finished_ev) = ev {
+                    let _ = app.emit("extraction-finished", finished_ev);
+                }
                 continue;
             }
 
@@ -309,6 +335,26 @@ pub fn spawn_extraction_worker(app: AppHandle) {
                 let verified = state.verified_server_pid.lock().await;
                 verified.is_none() || *verified != session_pid
             };
+
+            if doc_cancel.is_cancelled() || state.app_shutdown.is_cancelled() {
+                let mut cancelled_res = OcrResult::new(path.to_string_lossy().to_string());
+                cancelled_res.cancelled = true;
+                cancelled_res.status = JobStatus::Cancelled;
+                cancelled_res.error = Some("Job cancelled".to_string());
+                let finished = state.registry.finish_document(&doc_id, cancelled_res);
+                emit_queue(&app, &state);
+                if let Some((final_status, final_error)) = finished {
+                    let _ = app.emit(
+                        "extraction-finished",
+                        ExtractionFinishedEvent {
+                            doc_id,
+                            status: final_status,
+                            error: final_error,
+                        },
+                    );
+                }
+                continue;
+            }
 
             let combined_cancel = CancellationToken::new();
             let shut = state.app_shutdown.clone();
@@ -388,18 +434,17 @@ pub fn spawn_extraction_worker(app: AppHandle) {
                     &job_cfg,
                     &combined_cancel,
                     |page_num, total_pages, page_res| {
-                        let dto = registry_ref
-                            .record_page(&doc_id_ref, page_res.clone())
-                            .unwrap_or_else(|| page_result_to_dto(page_res));
-                        let _ = app_ref.emit(
-                            "page-extracted",
-                            PageExtractedEvent {
-                                doc_id: doc_id_ref.clone(),
-                                page_num,
-                                total_pages,
-                                page: dto,
-                            },
-                        );
+                        if let Some(dto) = registry_ref.record_page(&doc_id_ref, page_res.clone()) {
+                            let _ = app_ref.emit(
+                                "page-extracted",
+                                PageExtractedEvent {
+                                    doc_id: doc_id_ref.clone(),
+                                    page_num,
+                                    total_pages,
+                                    page: dto,
+                                },
+                            );
+                        }
                     },
                 )
                 .await;
@@ -505,5 +550,50 @@ mod tests {
 
         downloads.lock().unwrap().finish(DownloadTarget::LayoutModel);
         assert!(guard_no_active_layout_download(&downloads).is_ok());
+    }
+
+    #[test]
+    fn offline_server_guard_skips_removed_doc_and_honors_cancel() {
+        use crate::ocr::queue::DocumentRegistry;
+
+        let registry = DocumentRegistry::new();
+        let make_doc = |id: &str| StoredDocument {
+            id: id.to_string(),
+            name: format!("{id}.png"),
+            path: PathBuf::from(format!("{id}.png")),
+            page_count: 1,
+            size_label: "1 KB".to_string(),
+            status: QueueDocStatus::NotExtracted,
+            status_note: None,
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: HashMap::new(),
+            last_result: None,
+            cancel_token: CancellationToken::new(),
+        };
+
+        registry.insert(make_doc("doc-removed"));
+        registry.insert(make_doc("doc-cancelled"));
+        registry.enqueue("doc-removed");
+        registry.enqueue("doc-cancelled");
+
+        let (id1, path1, _, _, cancel1) = registry.pop_next_pending().unwrap();
+        let (id2, path2, _, _, cancel2) = registry.pop_next_pending().unwrap();
+        let app_shutdown = CancellationToken::new();
+
+        assert!(registry.remove(&id1));
+        let ev_removed =
+            handle_offline_server_for_doc(&registry, &id1, &path1, &cancel1, &app_shutdown);
+        assert!(
+            ev_removed.is_none(),
+            "removed document must not emit ghost extraction-finished event"
+        );
+
+        cancel2.cancel();
+        let ev_cancelled =
+            handle_offline_server_for_doc(&registry, &id2, &path2, &cancel2, &app_shutdown)
+                .expect("cancelled doc still in registry should emit cancelled status");
+        assert_eq!(ev_cancelled.status, QueueDocStatus::NotExtracted);
+        assert_ne!(ev_cancelled.status, QueueDocStatus::Failed);
     }
 }

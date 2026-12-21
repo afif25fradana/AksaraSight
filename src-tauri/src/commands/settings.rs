@@ -96,6 +96,7 @@ where
 }
 
 pub(crate) async fn ensure_first_run_backend(state: &AppState) -> Result<BackendKind, String> {
+    let _write_guard = state.settings_write_lock.lock().await;
     resolve_first_run_backend_with(
         &state.settings,
         &state.settings_persisted,
@@ -138,6 +139,7 @@ pub async fn save_settings(
     state: State<'_, AppState>,
 ) -> Result<AppSettings, String> {
     settings.validate().map_err(|e| e.to_string())?;
+    let _write_guard = state.settings_write_lock.lock().await;
     let to_save = settings.clone();
     tokio::task::spawn_blocking(move || to_save.save_atomic(&settings_file_path()))
         .await

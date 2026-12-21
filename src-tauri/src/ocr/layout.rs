@@ -287,9 +287,14 @@ pub fn postprocess_raw_boxes(
     let mut candidates: Vec<Candidate<'static>> = Vec::new();
 
     for (idx, row) in raw_boxes.iter().enumerate() {
-        let cls_id = row[0].round() as isize;
         let score = row[1];
-        if cls_id < 0 || (cls_id as usize) >= LAYOUT_LABELS.len() || score <= score_threshold {
+        if !row[0..6].iter().all(|v| v.is_finite())
+            || score.partial_cmp(&score_threshold) != Some(std::cmp::Ordering::Greater)
+        {
+            continue;
+        }
+        let cls_id = row[0].round() as isize;
+        if cls_id < 0 || (cls_id as usize) >= LAYOUT_LABELS.len() {
             continue;
         }
         let x1 = (row[2].round() as i32).clamp(0, ow);
@@ -299,11 +304,12 @@ pub fn postprocess_raw_boxes(
         if (x2 - x1) < MIN_BOX_EDGE_PX || (y2 - y1) < MIN_BOX_EDGE_PX {
             continue;
         }
+        let order_val = if row[6].is_finite() { row[6] } else { idx as f32 };
         candidates.push(Candidate {
             label: LAYOUT_LABELS[cls_id as usize],
             score,
             bbox: [x1, y1, x2, y2],
-            order_val: row[6],
+            order_val,
             orig_idx: idx,
         });
     }
@@ -447,7 +453,10 @@ impl LayoutDetector {
     }
 
     pub fn ensure_session(&self) -> Result<(), LayoutError> {
-        let mut guard = self.session.lock().expect("layout session lock");
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| LayoutError::Unavailable("Layout session lock poisoned".into()))?;
         if guard.is_some() {
             return Ok(());
         }
@@ -474,6 +483,49 @@ impl LayoutDetector {
     }
 }
 
+fn extract_raw_box_rows(
+    raw_arr: Option<ndarray::ArrayViewD<'_, f32>>,
+    n_valid_override: Option<usize>,
+    model_path: &Path,
+) -> Result<Vec<[f32; 7]>, LayoutError> {
+    let raw_arr = raw_arr.ok_or_else(|| {
+        LayoutError::CorruptModel(
+            model_path.to_path_buf(),
+            "Layout model output missing 'fetch_name_0'".to_string(),
+        )
+    })?;
+    if raw_arr.ndim() != 2 {
+        return Err(LayoutError::CorruptModel(
+            model_path.to_path_buf(),
+            format!(
+                "Expected 2D layout output tensor, got {}D shape {:?}",
+                raw_arr.ndim(),
+                raw_arr.shape()
+            ),
+        ));
+    }
+    let n_valid = n_valid_override.unwrap_or_else(|| raw_arr.shape()[0]);
+    if n_valid == 0 || raw_arr.shape()[1] < 6 {
+        return Ok(Vec::new());
+    }
+    let cols = raw_arr.shape()[1];
+    let take_rows = n_valid.min(raw_arr.shape()[0]);
+    let mut raw_rows = Vec::with_capacity(take_rows);
+    for r in 0..take_rows {
+        let order = if cols > 6 { raw_arr[[r, 6]] } else { r as f32 };
+        raw_rows.push([
+            raw_arr[[r, 0]],
+            raw_arr[[r, 1]],
+            raw_arr[[r, 2]],
+            raw_arr[[r, 3]],
+            raw_arr[[r, 4]],
+            raw_arr[[r, 5]],
+            order,
+        ]);
+    }
+    Ok(raw_rows)
+}
+
 impl LayoutBackend for LayoutDetector {
     fn detect(&self, img: &RgbImage) -> Result<Vec<LayoutBox>, LayoutError> {
         let (orig_w, orig_h) = img.dimensions();
@@ -483,7 +535,10 @@ impl LayoutBackend for LayoutDetector {
         let (image_tensor, im_shape, scale_factor) = preprocess_image(img)?;
         self.ensure_session()?;
 
-        let mut guard = self.session.lock().expect("layout session lock");
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| LayoutError::Unavailable("Layout session lock poisoned".into()))?;
         let session = guard
             .as_mut()
             .ok_or_else(|| LayoutError::Unavailable("Session uninitialized".into()))?;
@@ -503,38 +558,21 @@ impl LayoutBackend for LayoutDetector {
             ])
             .map_err(|e| LayoutError::Unavailable(format!("Layout inference failed: {e}")))?;
 
-        let raw_arr = outputs["fetch_name_0"]
-            .try_extract_array::<f32>()
-            .map_err(|e| LayoutError::Unavailable(e.to_string()))?;
-
-        let n_valid = if let Some(cnt_val) = outputs.get("fetch_name_1")
-            && let Ok(cnt_arr) = cnt_val.try_extract_array::<i32>()
-            && let Some(&first) = cnt_arr.iter().next()
-        {
-            first.max(0) as usize
-        } else {
-            raw_arr.shape().first().copied().unwrap_or(0)
+        let raw_arr = match outputs.get("fetch_name_0") {
+            Some(val) => Some(
+                val.try_extract_array::<f32>()
+                    .map_err(|e| LayoutError::Unavailable(e.to_string()))?,
+            ),
+            None => None,
         };
 
-        if n_valid == 0 || raw_arr.ndim() < 2 || raw_arr.shape()[1] < 6 {
-            return Ok(Vec::new());
-        }
+        let n_valid_override = outputs
+            .get("fetch_name_1")
+            .and_then(|v| v.try_extract_array::<i32>().ok())
+            .and_then(|a| a.iter().next().copied())
+            .map(|first| first.max(0) as usize);
 
-        let cols = raw_arr.shape()[1];
-        let take_rows = n_valid.min(raw_arr.shape()[0]);
-        let mut raw_rows = Vec::with_capacity(take_rows);
-        for r in 0..take_rows {
-            let order = if cols > 6 { raw_arr[[r, 6]] } else { r as f32 };
-            raw_rows.push([
-                raw_arr[[r, 0]],
-                raw_arr[[r, 1]],
-                raw_arr[[r, 2]],
-                raw_arr[[r, 3]],
-                raw_arr[[r, 4]],
-                raw_arr[[r, 5]],
-                order,
-            ]);
-        }
+        let raw_rows = extract_raw_box_rows(raw_arr, n_valid_override, &self.model_path)?;
 
         Ok(postprocess_raw_boxes(
             &raw_rows,
@@ -686,5 +724,34 @@ mod tests {
     #[test]
     fn real_onnxruntime_dll_initializes_cleanly() {
         ensure_ort_environment(None).expect("staged onnxruntime.dll should initialize ort");
+    }
+
+    #[test]
+    fn postprocess_rejects_nan_scores_and_class_ids() {
+        let raw = [
+            [22.0, f32::NAN, 10.0, 10.0, 100.0, 100.0, 0.0],
+            [f32::NAN, 0.95, 10.0, 10.0, 100.0, 100.0, 1.0],
+            [22.0, 0.95, f32::NAN, 10.0, 100.0, 100.0, 2.0],
+            [22.0, f32::INFINITY, 10.0, 10.0, 100.0, 100.0, 3.0],
+        ];
+        let out = postprocess_raw_boxes(&raw, 1000, 1000, 0.3);
+        assert!(out.is_empty(), "non-finite rows must be dropped, got {out:?}");
+    }
+
+    #[test]
+    fn missing_or_3d_output_tensor_returns_err_without_panic() {
+        let missing = extract_raw_box_rows(None, None, Path::new("inference.onnx"));
+        assert!(
+            matches!(missing, Err(LayoutError::CorruptModel(_, _))),
+            "expected CorruptModel for missing tensor, got {missing:?}"
+        );
+
+        let arr_3d = ndarray::Array3::<f32>::zeros((1, 2, 7)).into_dyn();
+        let bad_ndim =
+            extract_raw_box_rows(Some(arr_3d.view()), None, Path::new("inference.onnx"));
+        assert!(
+            matches!(bad_ndim, Err(LayoutError::CorruptModel(_, _))),
+            "expected CorruptModel for 3D tensor, got {bad_ndim:?}"
+        );
     }
 }

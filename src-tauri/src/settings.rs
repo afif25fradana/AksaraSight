@@ -144,18 +144,8 @@ impl AppSettings {
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), SettingsError> {
         self.validate()?;
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, json.as_bytes())?;
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(err.into());
-        }
+        crate::ocr::formatter::write_bytes_atomic(path, json.as_bytes())?;
         Ok(())
     }
 }
@@ -257,5 +247,35 @@ mod tests {
 
         let reloaded = AppSettings::load_from_path(&path).expect("reload");
         assert_eq!(reloaded, updated);
+    }
+
+    #[test]
+    fn concurrent_save_atomic_never_corrupts_or_races_on_tmp() {
+        let dir = tempdir().expect("tempdir");
+        let path = std::sync::Arc::new(dir.path().join("settings.json"));
+        let mut handles = Vec::new();
+        for tid in 0..8u16 {
+            let p = std::sync::Arc::clone(&path);
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..25u16 {
+                    let s = AppSettings {
+                        port: 8000 + tid * 100 + iter,
+                        ..Default::default()
+                    };
+                    s.save_atomic(&p).expect("concurrent save_atomic failed");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread panicked");
+        }
+        let final_settings = AppSettings::load_from_path(&path).expect("load after concurrent writes");
+        assert!(final_settings.port >= 8000);
+        let leftover_tmps: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmps.is_empty(), "leftover tmp files: {leftover_tmps:?}");
     }
 }

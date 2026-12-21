@@ -123,7 +123,12 @@ fn truncate_snippet(s: &str, max_chars: usize) -> String {
 }
 
 fn jitter_sleep_duration(backoff_factor: f64, attempt: u32) -> Duration {
-    let max_sleep = backoff_factor * (2.0_f64.powi(attempt as i32));
+    let bf = if backoff_factor.is_finite() && backoff_factor > 0.0 {
+        backoff_factor
+    } else {
+        0.5
+    };
+    let max_sleep = (bf * 2.0_f64.powi(attempt.min(10) as i32)).min(60.0);
     // Lightweight deterministic-free jitter using subsecond nanos
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -187,7 +192,14 @@ impl VlmClient {
             dry_penalty_last_n: sampling.dry_penalty_last_n,
         };
 
-        for attempt in 0..=max_retries {
+        let effective_timeout_secs = if timeout_secs.is_finite() {
+            timeout_secs.clamp(0.1, 600.0)
+        } else {
+            60.0
+        };
+        let capped_retries = max_retries.min(10);
+
+        for attempt in 0..=capped_retries {
             if cancel.is_cancelled() {
                 return Err(VlmError::Cancelled);
             }
@@ -197,40 +209,53 @@ impl VlmClient {
                 .client
                 .post(&url)
                 .json(&payload)
-                .timeout(Duration::from_secs_f64(timeout_secs.max(0.1)));
+                .timeout(Duration::from_secs_f64(effective_timeout_secs));
 
             let resp = tokio::select! {
                 _ = cancel.cancelled() => return Err(VlmError::Cancelled),
                 res = req.send() => match res {
                     Ok(r) => r,
-                    Err(e) if e.is_timeout() => return Err(VlmError::Timeout(url, timeout_secs)),
+                    Err(e) if e.is_timeout() => {
+                        return Err(VlmError::Timeout(url, effective_timeout_secs));
+                    }
                     Err(e) if e.is_connect() => return Err(VlmError::ServerOffline(url)),
                     Err(e) => return Err(VlmError::Client(e.to_string())),
                 }
             };
-            let latency_secs = t0.elapsed().as_secs_f64();
             let status = resp.status();
 
             if status == StatusCode::OK {
                 let body_text = tokio::select! {
                     _ = cancel.cancelled() => return Err(VlmError::Cancelled),
-                    b = resp.text() => b.map_err(|e| VlmError::Client(e.to_string()))?,
+                    b = resp.text() => match b {
+                        Ok(t) => t,
+                        Err(e) if e.is_timeout() => {
+                            return Err(VlmError::Timeout(url, effective_timeout_secs));
+                        }
+                        Err(e) => return Err(VlmError::Client(e.to_string())),
+                    },
                 };
+                let latency_secs = t0.elapsed().as_secs_f64();
                 return Self::parse_response(&url, &body_text, latency_secs);
             }
 
             let code = status.as_u16();
-            let body_snippet = resp
-                .text()
-                .await
-                .map(|t| truncate_snippet(&t, 200))
-                .unwrap_or_default();
+            let body_snippet = tokio::select! {
+                _ = cancel.cancelled() => return Err(VlmError::Cancelled),
+                b = resp.text() => match b {
+                    Ok(t) => truncate_snippet(&t, 200),
+                    Err(e) if e.is_timeout() => {
+                        return Err(VlmError::Timeout(url, effective_timeout_secs));
+                    }
+                    Err(_) => String::new(),
+                },
+            };
 
             if (400..500).contains(&code) && !RETRYABLE_STATUS_CODES.contains(&code) {
                 return Err(VlmError::BadRequest(code, body_snippet));
             }
 
-            if RETRYABLE_STATUS_CODES.contains(&code) && attempt < max_retries {
+            if RETRYABLE_STATUS_CODES.contains(&code) && attempt < capped_retries {
                 let delay = jitter_sleep_duration(self.backoff_factor, attempt);
                 tokio::select! {
                     _ = cancel.cancelled() => return Err(VlmError::Cancelled),
@@ -504,5 +529,73 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VlmError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn non_200_error_body_read_aborts_on_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_open = tokio::sync::Notify::new();
+        let hold_arc = std::sync::Arc::new(hold_open);
+        let hold_srv = std::sync::Arc::clone(&hold_arc);
+
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let headers = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\n";
+            let _ = sock.write_all(headers.as_bytes()).await;
+            hold_srv.notified().await;
+        });
+
+        let client = VlmClient::new(0.01);
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.cancel();
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.complete(
+                &format!("http://{addr}"),
+                "data:image/jpeg;base64,abc",
+                "OCR:",
+                64,
+                10.0,
+                0,
+                &SamplingOptions::default(),
+                &cancel,
+            ),
+        )
+        .await;
+
+        hold_arc.notify_one();
+        let _ = srv.await;
+
+        let err = res
+            .expect("stalled non-200 body read must abort on cancel instead of hanging")
+            .unwrap_err();
+        assert!(matches!(err, VlmError::Cancelled));
+
+        let ok_body = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#;
+        let (ep, ok_srv) = serve_sequence(vec![(200, ok_body)]).await;
+        let active = CancellationToken::new();
+        let comp = client
+            .complete(
+                &ep,
+                "data:image/jpeg;base64,abc",
+                "OCR:",
+                64,
+                f64::INFINITY,
+                0,
+                &SamplingOptions::default(),
+                &active,
+            )
+            .await
+            .expect("non-finite timeout_secs must fallback safely instead of panicking");
+        assert_eq!(comp.text, "ok");
+        ok_srv.await.unwrap();
     }
 }

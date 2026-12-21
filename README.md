@@ -1,4 +1,4 @@
-# AksaraSight
+<h1><img src="src-tauri/icons/icon.png" alt="" width="36" align="absmiddle" /> AksaraSight</h1>
 
 AksaraSight is an offline-first Windows 11 x64 desktop app for document OCR. It extracts text, tables, and math formulas from PDFs and images into Markdown (`.md`) and Microsoft Word (`.docx`) using a local vision-language model (`PaddleOCR-VL-1.6-GGUF`) and optional ONNX layout detection (`PP-DocLayoutV3`).
 
@@ -40,14 +40,9 @@ On first launch, AksaraSight opens a setup screen listing the required local run
 | `PaddleOCR-VL-1.6-GGUF` (weights + `mmproj`) | `PaddlePaddle/PaddleOCR-VL-1.6-GGUF` | ~1.69 GiB | Yes |
 | `PP-DocLayoutV3` (`inference.onnx`) | `PaddlePaddle/PP-DocLayoutV3_onnx` | ~124.5 MiB | Optional (for two-stage layout) |
 
-<details>
-<summary>Preview: First-run setup (downloading and ready)</summary>
-
 | Downloading artifacts | Ready to launch |
 | :---: | :---: |
 | ![First-run setup downloading artifacts with live byte and speed progress](assets/setup-downloading.png) | ![First-run setup complete and ready to open the workspace](assets/setup-ready.png) |
-
-</details>
 
 ### Hardware acceleration
 
@@ -56,14 +51,9 @@ AksaraSight checks `nvidia-smi.exe` on startup:
 - **Automatic detection**: If an NVIDIA GPU with driver `>= 550.54` is found, AksaraSight defaults to the **CUDA** (`12.4`) runtime. Otherwise it falls back to **CPU**.
 - **Manual backend selection**: You can switch between **CUDA**, **Vulkan**, and **CPU** at any time in **Settings**. Vulkan is never auto-detected; select it manually if you want GPU acceleration on AMD, Intel, or non-CUDA setups.
 
-<details>
-<summary>Preview: Runtime settings and raw Markdown split view</summary>
-
 | Runtime & Model Settings | Raw Markdown Split View |
 | :---: | :---: |
 | ![Runtime settings showing hardware detection, backend selector, and local artifact controls](assets/settings-runtime.png) | ![Split workspace showing scanned source document alongside raw Markdown output](assets/workspace-split-raw.png) |
-
-</details>
 
 ## Supported formats & features
 

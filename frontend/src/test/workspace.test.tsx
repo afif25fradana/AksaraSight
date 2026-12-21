@@ -85,6 +85,7 @@ describe('Workspace Components', () => {
     );
 
     expect(container.querySelector('input[type="file"]')).toBeNull();
+    expect(screen.getByRole('heading', { level: 1, name: 'Document Intake' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Drop PDF or image files here/i }));
     expect(onOpen).toHaveBeenCalledTimes(1);
 
@@ -124,6 +125,7 @@ describe('Workspace Components', () => {
     );
     const img = screen.getByAltText('archive.pdf page 1') as HTMLImageElement;
     expect(img.src).toBe('http://aksara.localhost/preview/doc-123/1?dpi=100');
+    expect(img).toHaveAttribute('decoding', 'async');
     fireEvent.click(screen.getByRole('button', { name: 'Next' }));
     expect(onPageChange).toHaveBeenCalledWith(2);
 
@@ -146,6 +148,7 @@ describe('Workspace Components', () => {
     );
     expect(screen.getByRole('button', { name: 'Expand' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Zoom in' })).toBeNull();
+    expect(screen.getByAltText('archive.pdf page 1')).toHaveAttribute('decoding', 'async');
 
     // Expanded variant removes max-w-[560px] cap
     rerender(
@@ -586,7 +589,7 @@ describe('Workspace Components', () => {
     expect(onRemoveDoc).toHaveBeenCalledWith('doc-fail');
     expect(onSelectDoc).not.toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New document' }));
     expect(onNewDocument).toHaveBeenCalledTimes(1);
 
     // Keyboard shortcuts
@@ -637,7 +640,7 @@ describe('Workspace Components', () => {
       />
     );
     expect(screen.queryByText('Recents')).toBeNull();
-    expect(screen.getByRole('button', { name: 'New' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'New document' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Starting Engine' })).toBeDisabled();
 
     // READY stopping state + ERROR message tooltip

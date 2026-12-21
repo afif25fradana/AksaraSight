@@ -424,7 +424,7 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
         )}
       </div>
 
-      <div className="flex-1 min-h-0 overflow-y-auto bg-[#171717]">
+      <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] bg-[#171717]">
         <div
           className={
             sidePreview

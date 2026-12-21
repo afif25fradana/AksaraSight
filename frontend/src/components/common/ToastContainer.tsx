@@ -21,7 +21,7 @@ export const ToastContainer: React.FC = () => {
             key={item.id}
             role={isAssertive ? 'alert' : 'status'}
             aria-live={isAssertive ? 'assertive' : 'polite'}
-            className={`pointer-events-auto flex items-start gap-3 p-3.5 rounded-lg border shadow-xs text-[13px] leading-snug transition-all duration-200 animate-fade-in ${
+            className={`pointer-events-auto flex items-start gap-3 p-3.5 rounded-lg border shadow-xs text-[13px] leading-snug transition-colors duration-200 animate-fade-in ${
               item.type === 'error'
                 ? 'bg-[#1E1E1E] border-red-500/40 text-[#e58383]'
                 : item.type === 'warning'
@@ -48,7 +48,7 @@ export const ToastContainer: React.FC = () => {
             <button
               type="button"
               onClick={() => dismissToast(item.id)}
-              className="shrink-0 w-6 h-6 -mr-1 -mt-1 rounded flex items-center justify-center text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/5 transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+              className="shrink-0 w-7 h-7 -mr-1 -mt-1 rounded flex items-center justify-center text-[#A6A6A6] hover:text-[#F3F3F3] hover:bg-white/5 transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               aria-label="Dismiss notification"
             >
               <X className="w-3.5 h-3.5" aria-hidden="true" />

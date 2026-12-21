@@ -285,7 +285,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         </div>
 
         <div className="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[minmax(0,360px)_minmax(0,1fr)] overflow-hidden">
-          <div className="p-6 overflow-y-auto flex flex-col gap-5 bg-[#1E1E1E]">
+          <div className="p-6 overflow-y-auto overscroll-contain flex flex-col gap-5 bg-[#1E1E1E]">
             <div>
               <p className="text-[11px] font-semibold tracking-wider uppercase text-white/55 mb-2.5">
                 FORMAT
@@ -401,7 +401,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               </span>
             </div>
 
-            <div className="flex-1 min-h-[260px] overflow-y-auto pr-1">
+            <div className="flex-1 min-h-[260px] overflow-y-auto overscroll-contain [scrollbar-gutter:stable] pr-1">
               {!hasScopedContent ? (
                 <div className="h-full min-h-[240px] rounded-xl border border-white/[0.06] bg-[#171717] flex flex-col items-center justify-center text-center p-6">
                   <FileText className="w-7 h-7 text-white/30 mb-2" aria-hidden="true" />
@@ -423,7 +423,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       <div
                         key={page.pageNumber}
                         style={{ colorScheme: 'light' }}
-                        className="bg-white text-neutral-900 rounded-xl p-6 shadow-[0_6px_24px_rgba(0,0,0,0.4)]"
+                        className={`bg-white text-neutral-900 rounded-xl p-6 shadow-[0_6px_24px_rgba(0,0,0,0.4)]${
+                          idx >= 2
+                            ? ' [content-visibility:auto] [contain-intrinsic-size:auto_none_auto_640px]'
+                            : ''
+                        }`}
                       >
                         {idx === 0 && exportNotice && (
                           <p className="text-[12px] italic text-neutral-600 mb-3 pb-2 border-b border-neutral-200">

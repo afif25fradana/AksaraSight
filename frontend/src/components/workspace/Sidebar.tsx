@@ -225,7 +225,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           type="button"
           onClick={onNewDocument}
           title="New document"
-          aria-label="New"
+          aria-label="New document"
           className={`h-8 rounded-xl hover:bg-white/[0.06] text-white/80 hover:text-[#F3F3F3] text-[13px] font-medium flex items-center gap-2 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 ${
             isCollapsed ? 'w-9 justify-center' : 'w-full px-2.5 justify-start'
           }`}
@@ -245,7 +245,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 type="button"
                 onClick={onClearFinished}
-                className="text-[11px] font-medium text-white/55 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-white/[0.06] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60"
+                className="min-h-7 text-[11px] font-medium text-white/55 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-white/[0.06] cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60"
                 title={`Clear ${finishedCount} finished ${finishedCount === 1 ? 'item' : 'items'}`}
               >
                 Clear
@@ -259,7 +259,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           ) : (
             <ul
-              className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5"
+              className="flex-1 overflow-y-auto overscroll-contain px-2 pb-2 space-y-0.5"
               aria-label="Recent documents"
             >
               {documents.map((doc) => {
@@ -326,7 +326,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               type="button"
                               onClick={() => onCancelWait(doc.id)}
                               aria-label={`Cancel wait for ${doc.name}`}
-                              className="min-h-6 text-[11px] font-medium text-white/55 hover:text-red-400 px-1.5 py-0.5 rounded-md hover:bg-red-500/10 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                              className="min-h-7 text-[11px] font-medium text-white/55 hover:text-red-400 px-1.5 py-0.5 rounded-md hover:bg-red-500/10 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
                             >
                               Cancel wait
                             </button>
@@ -338,7 +338,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 type="button"
                                 onClick={() => onRetryDoc(doc.id)}
                                 aria-label={`Retry ${doc.name}`}
-                                className="min-h-6 text-[11px] font-medium text-red-300 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-red-500/15 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                                className="min-h-7 text-[11px] font-medium text-red-300 hover:text-[#F3F3F3] px-1.5 py-0.5 rounded-md hover:bg-red-500/15 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
                               >
                                 Retry
                               </button>
@@ -346,7 +346,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                                 type="button"
                                 onClick={() => onRemoveDoc(doc.id)}
                                 aria-label={`Remove ${doc.name}`}
-                                className="min-h-6 text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer transition-colors text-red-300/80 hover:text-red-300 hover:bg-red-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
+                                className="min-h-7 text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer transition-colors text-red-300/80 hover:text-red-300 hover:bg-red-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400"
                               >
                                 Remove
                               </button>
@@ -369,7 +369,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                               type="button"
                               onClick={() => onRemoveDoc(doc.id)}
                               aria-label={`Remove ${doc.name}`}
-                              className="pointer-events-auto min-h-6 text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer text-white/60 hover:text-red-400 hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 transition-colors"
+                              className="pointer-events-auto min-h-7 text-[11px] font-medium px-1.5 py-0.5 rounded-md cursor-pointer text-white/60 hover:text-red-400 hover:bg-red-500/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-400 transition-colors"
                             >
                               Remove
                             </button>
@@ -439,7 +439,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             aria-label={engineButtonAriaLabel}
             title={engineButtonTitle}
             className={`rounded-md flex items-center justify-center gap-1 text-[11px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 shrink-0 ${
-              isCollapsed ? 'w-9 h-8' : 'h-6 px-2'
+              isCollapsed ? 'w-9 h-8' : 'h-7 px-2'
             } ${
               engineButtonDisabled
                 ? 'text-white/30 cursor-not-allowed'

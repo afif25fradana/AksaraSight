@@ -127,6 +127,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
                 ref={imgRef}
                 src={effectivePreviewUrl}
                 alt={`${document.name} page ${currentPage}`}
+                decoding="async"
                 className={`max-w-full max-h-[300px] h-auto object-contain rounded-lg transition-opacity duration-200 ease-tactile ${
                   imageLoaded ? 'opacity-100' : 'opacity-0'
                 }`}
@@ -211,7 +212,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
             <button
               disabled={currentPage <= 1}
               onClick={() => onPageChange(Math.max(1, currentPage - 1))}
-              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/60 active:scale-[0.96] transition-all duration-100 ease-tactile flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/60 active:scale-[0.96] transition-[color,background-color,border-color,transform] duration-100 ease-tactile flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               type="button"
               aria-label="Previous"
             >
@@ -226,7 +227,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
             <button
               disabled={currentPage >= totalPages}
               onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
-              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/60 active:scale-[0.96] transition-all duration-100 ease-tactile flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/60 active:scale-[0.96] transition-[color,background-color,border-color,transform] duration-100 ease-tactile flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               type="button"
               aria-label="Next"
             >
@@ -240,7 +241,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               <button
                 disabled={zoomLevel <= 50}
                 onClick={() => setZoomLevel((prev) => Math.max(prev - 25, 50))}
-                className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-[color,background-color,border-color,transform] duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
                 title="Zoom out"
                 aria-label="Zoom out"
                 type="button"
@@ -256,7 +257,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               <button
                 disabled={zoomLevel >= 200}
                 onClick={() => setZoomLevel((prev) => Math.min(prev + 25, 200))}
-                className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                className="w-7 h-7 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-[color,background-color,border-color,transform] duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
                 title="Zoom in"
                 aria-label="Zoom in"
                 type="button"
@@ -269,7 +270,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
 
             <button
               onClick={() => setZoomLevel(100)}
-              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] active:scale-90 transition-all duration-100 ease-out flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+              className="h-7 px-2.5 rounded-md hover:bg-white/[0.06] text-white/60 hover:text-[#F3F3F3] active:scale-90 transition-[color,background-color,border-color,transform] duration-100 ease-out flex items-center gap-1 text-[12.5px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               title="Fit"
               aria-label="Fit"
               type="button"
@@ -283,7 +284,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
 
       <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden bg-[#121212]">
         <div
-          className={`flex-1 p-4 bg-[#121212] overflow-auto min-h-0 ${isExpanded ? 'pb-20' : ''}`}
+          className={`flex-1 p-4 bg-[#121212] overflow-auto overscroll-contain min-h-0 ${isExpanded ? 'pb-20' : ''}`}
         >
           <div
             style={{ width: `${zoomLevel}%` }}
@@ -308,6 +309,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
                   ref={imgRef}
                   src={effectivePreviewUrl}
                   alt={`${document.name} page ${currentPage}`}
+                  decoding="async"
                   className={`max-w-full h-auto object-contain rounded-lg transition-opacity duration-200 ease-tactile ${
                     imageLoaded ? 'opacity-100' : 'opacity-0'
                   }`}
@@ -345,7 +347,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               <button
                 disabled={currentPage <= 1}
                 onClick={() => onPageChange(Math.max(1, currentPage - 1))}
-                className="w-7 h-7 rounded-full hover:bg-white/[0.08] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/65 active:scale-[0.94] transition-all duration-100 ease-tactile flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                className="w-7 h-7 rounded-full hover:bg-white/[0.08] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/65 active:scale-[0.94] transition-[color,background-color,border-color,transform] duration-100 ease-tactile flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
                 type="button"
                 aria-label="Previous"
                 title="Previous page"
@@ -363,7 +365,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               <button
                 disabled={currentPage >= totalPages}
                 onClick={() => onPageChange(Math.min(totalPages, currentPage + 1))}
-                className="w-7 h-7 rounded-full hover:bg-white/[0.08] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/65 active:scale-[0.94] transition-all duration-100 ease-tactile flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                className="w-7 h-7 rounded-full hover:bg-white/[0.08] hover:text-[#F3F3F3] disabled:opacity-30 disabled:hover:bg-transparent text-white/65 active:scale-[0.94] transition-[color,background-color,border-color,transform] duration-100 ease-tactile flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
                 type="button"
                 aria-label="Next"
                 title="Next page"
@@ -376,7 +378,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               <button
                 disabled={zoomLevel <= 50}
                 onClick={() => setZoomLevel((prev) => Math.max(prev - 25, 50))}
-                className="w-7 h-7 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                className="w-7 h-7 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-[color,background-color,border-color,transform] duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
                 title="Zoom out"
                 aria-label="Zoom out"
                 type="button"
@@ -394,7 +396,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
               <button
                 disabled={zoomLevel >= 200}
                 onClick={() => setZoomLevel((prev) => Math.min(prev + 25, 200))}
-                className="w-7 h-7 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-all duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                className="w-7 h-7 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] disabled:opacity-30 disabled:cursor-not-allowed disabled:hover:bg-transparent active:scale-90 transition-[color,background-color,border-color,transform] duration-100 ease-out flex items-center justify-center cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
                 title="Zoom in"
                 aria-label="Zoom in"
                 type="button"
@@ -406,7 +408,7 @@ export const DocumentPreviewPanel: React.FC<DocumentPreviewPanelProps> = ({
 
               <button
                 onClick={() => setZoomLevel(100)}
-                className="h-7 px-2.5 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] active:scale-95 transition-all duration-100 ease-out flex items-center gap-1 text-[12px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none whitespace-nowrap"
+                className="h-7 px-2.5 rounded-full hover:bg-white/[0.08] text-white/65 hover:text-[#F3F3F3] active:scale-95 transition-[color,background-color,border-color,transform] duration-100 ease-out flex items-center gap-1 text-[12px] font-medium cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none whitespace-nowrap"
                 title="Fit"
                 aria-label="Fit"
                 type="button"

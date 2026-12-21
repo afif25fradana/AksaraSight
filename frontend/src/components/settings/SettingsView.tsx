@@ -364,7 +364,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 type="button"
                 onClick={onClearSaveError}
-                className="min-h-6 px-2 text-xs font-semibold underline cursor-pointer rounded shrink-0 focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+                className="min-h-7 px-2 text-xs font-semibold underline cursor-pointer rounded shrink-0 focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
               >
                 Dismiss
               </button>
@@ -410,7 +410,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto overscroll-contain px-6 sm:px-8 py-6">
+      <div className="flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable] px-6 sm:px-8 py-6">
         <div className="w-full max-w-[960px] mx-auto space-y-6">
           <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#121212] rounded-xl border border-white/[0.06]">
             <div className="flex flex-wrap items-center gap-2 min-w-0">

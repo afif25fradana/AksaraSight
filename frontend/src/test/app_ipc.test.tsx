@@ -657,7 +657,7 @@ describe('App Tauri IPC Integration', () => {
     expect(screen.queryByRole('dialog', { name: /Document preview: invoice\.pdf/i })).toBeNull();
 
     // Click + New to enter Intake View and emit queue-updated with existing docs
-    fireEvent.click(screen.getByRole('button', { name: 'New' }));
+    fireEvent.click(within(nav).getByRole('button', { name: 'New document' }));
     expect(screen.getByRole('button', { name: /Drop PDF or image files here/i })).toBeInTheDocument();
 
     await act(async () => {

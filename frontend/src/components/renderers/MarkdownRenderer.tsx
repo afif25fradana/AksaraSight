@@ -15,7 +15,7 @@ const LATEX_ENV_OR_CMD_RE =
 
 const TABLE_TAG_RE = /<\/?table(?:\s|>|$)/gi;
 
-export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
+export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(({
   content,
   taskMode = 'text',
   className = '',
@@ -362,4 +362,4 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   }, [content, taskMode, variant, isPaper]);
 
   return <div className={`select-text ${className}`}>{renderedElements}</div>;
-};
+});

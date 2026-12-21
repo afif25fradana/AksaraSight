@@ -47,6 +47,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
       aria-label="Document intake"
       className="flex-1 min-w-0 min-h-0 bg-[#171717] flex flex-col items-center justify-center p-6 overflow-y-auto"
     >
+      <h1 className="sr-only">Document Intake</h1>
       <div className="w-full max-w-[520px] flex flex-col items-center gap-5">
         <button
           type="button"
@@ -58,7 +59,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
           }`}
         >
           <span
-            className={`w-12 h-12 rounded-full border flex items-center justify-center mb-4 transition-all duration-150 ease-tactile ${
+            className={`w-12 h-12 rounded-full border flex items-center justify-center mb-4 transition-[color,background-color,border-color,transform] duration-150 ease-tactile ${
               isDragOver
                 ? 'bg-[#2563EB]/15 border-[#3B82F6]/40 text-[#3B82F6] scale-[1.04]'
                 : 'bg-[#1E1E1E] border-white/[0.06] text-white/70 group-hover:border-white/[0.16] group-hover:text-[#F3F3F3] group-hover:scale-[1.04]'
@@ -115,7 +116,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
               <button
                 type="button"
                 onClick={onOpenSetup}
-                className="text-[#E5E5E5] hover:text-white underline underline-offset-2 font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 rounded-sm"
+                className="min-h-7 px-1.5 text-[#E5E5E5] hover:text-white underline underline-offset-2 font-medium inline-flex items-center gap-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 rounded-sm"
               >
                 <span>Open Model Setup</span>
               </button>
@@ -128,7 +129,7 @@ export const IntakeView: React.FC<IntakeViewProps> = ({
                 type="button"
                 onClick={onStartEngine}
                 disabled={isTransitioning}
-                className="text-[#E5E5E5] hover:text-white underline underline-offset-2 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 rounded-sm"
+                className="min-h-7 px-1.5 text-[#E5E5E5] hover:text-white underline underline-offset-2 font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 rounded-sm"
               >
                 {isTransitioning && (
                   <RefreshCw className="w-3 h-3 animate-spin" aria-hidden="true" />

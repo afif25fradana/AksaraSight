@@ -369,7 +369,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
           <button
             type="button"
             onClick={() => handleCopy('csv')}
-            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+            className="h-7 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
             title="Copy table as CSV"
           >
             {copyStatus === 'csv' ? (
@@ -388,7 +388,7 @@ export const TableRenderer: React.FC<TableRendererProps> = ({
           <button
             type="button"
             onClick={() => handleCopy('tsv')}
-            className="h-6 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+            className="h-7 px-2 rounded-md hover:bg-white/5 text-[#A6A6A6] hover:text-[#F3F3F3] flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
             title="Copy table as TSV (Excel/Sheets)"
           >
             {copyStatus === 'tsv' ? (

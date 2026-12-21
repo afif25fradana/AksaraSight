@@ -41,7 +41,7 @@ Run the desktop app in development mode:
 cargo tauri dev
 ```
 
-Build the Windows NSIS installer (`src-tauri/target/release/bundle/nsis/AksaraSight_2.0.0_x64-setup.exe`):
+Build the Windows NSIS installer (`src-tauri/target/release/bundle/nsis/AksaraSight_2.1.0_x64-setup.exe`):
 
 ```powershell
 cargo tauri build --bundles nsis
@@ -51,7 +51,7 @@ cargo tauri build --bundles nsis
 
 - `frontend/`: React 19, TypeScript, Tailwind CSS v4, Vite, and KaTeX UI communicating over Tauri IPC.
 - `src-tauri/src/runtime/`: Resumable SHA-256 downloader, `llama-server.exe` lifecycle manager, and Win32 Job Object wrapper.
-- `src-tauri/src/ocr/`: PDF/image pipeline (`pdfium-render`), `PP-DocLayoutV3` ONNX layout detector (`ort` dynamic loading), loopback VLM client, OTSL-to-HTML table formatter, sequential queue, and write-only OOXML `.docx` generator.
+- `src-tauri/src/ocr/`: PDF/image pipeline (`pdfium-render`), `PP-DocLayoutV3` ONNX layout detector (`ort` dynamic loading), loopback VLM client, OTSL-to-HTML table formatter, sequential queue, LaTeX-to-OMML converter (`omml.rs`), and write-only OOXML `.docx` generator.
 - `src-tauri/src/protocol.rs`: Asynchronous `aksara://` custom protocol streaming page previews directly from the in-memory document registry without base64 IPC overhead.
 - `scripts/stage_native_dlls.ps1`: Downloads and verifies ONNX Runtime `v1.32.0` and non-V8 PDFium `chromium/8206` into `src-tauri/resources/`.
 

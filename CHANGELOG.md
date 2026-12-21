@@ -4,6 +4,22 @@ All notable changes to AksaraSight are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-22
+
+### Added
+
+- Native Microsoft Word OMML equation export in `.docx` output using a pure-Rust LaTeX-to-OMML converter (`Cambria Math` font settings in `word/settings.xml`), supporting display equations (`<m:oMathPara>`), inline equations (`<m:oMath>`), and inline math inside HTML table cells.
+- Pre-normalization for `\(...\)` and `\[...\]` math delimiters before Markdown parsing, with currency-range guards so plain amounts (`$5-$10`, `$5.50-$10.00`, `$1,000-$2,000`, `$5–$10`) remain plain text.
+- Safety bounds (`8,192` bytes and `32` nesting levels) in the OMML converter with lossless raw-LaTeX fallback when an expression exceeds limits or uses unsupported commands.
+- Semantic Markdown heading mapping for `PP-DocLayoutV3` `doc_title` and `paragraph_title` layout regions, plus `#` prefix spacing normalization during region stitching.
+- Reusable `SegmentedControl` UI component for Settings PDF DPI and prompt mode selectors, as well as workspace view toggles.
+
+### Changed
+
+- Stepped `.docx` heading typography to 18 pt, 14 pt, and 12 pt (`Heading 1`–`Heading 3`) with graduated paragraph spacing.
+- Updated the workspace dark palette and elevation tokens, moved source preview controls into a floating preview dock, and improved scrollbars, accessible labels, interactive hit targets, and scroll behavior across workspace and settings views.
+- Removed redundant intermediate string and buffer allocations in `.docx` HTML table export, OTSL-to-HTML table formatting, and `llama-server.exe` status logging.
+
 ## [2.0.0] - 2026-12-21
 
 Complete desktop rewrite for Windows 11 x64 in Rust and Tauri v2, replacing the legacy Python + FastAPI v1.x stack (archived at [afif25fradana/AksaraSight-py](https://github.com/afif25fradana/AksaraSight-py)).

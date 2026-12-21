@@ -1,10 +1,10 @@
-AksaraSight v2.0.0 — Third-Party Software and Model Notices
+AksaraSight v2.1.0 — Third-Party Software and Model Notices
 ==============================================================
 
 AksaraSight is licensed under the MIT License (see LICENSE).
 This document lists third-party native libraries, on-demand inference runtimes,
 AI models, system prerequisites, Rust crates, and frontend packages used by
-AksaraSight v2.0.0.
+AksaraSight v2.1.0.
 
 
 1. BUNDLED NATIVE LIBRARIES (Windows x64)

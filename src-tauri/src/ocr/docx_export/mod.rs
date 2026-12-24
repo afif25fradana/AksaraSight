@@ -1,0 +1,389 @@
+mod markdown;
+mod math_preprocess;
+mod table;
+#[cfg(test)]
+mod tests;
+mod xml_writer;
+
+use std::io::{Cursor, Write};
+
+use quick_xml::Writer;
+use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event as XmlEvent};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+use crate::ocr::engine::JobStatus;
+
+use markdown::MdDocxRenderer;
+use xml_writer::{InlinePiece, ParaSpec, RunStyle, write_para};
+
+pub const MAX_WORD_TABLE_COLUMNS: usize = 63;
+pub const MAX_HTML_TABLE_ROWS: usize = 1000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportPage {
+    pub page_num: u32,
+    pub markdown: String,
+    pub status: JobStatus,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum DocxExportError {
+    #[error("ZIP archive error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+    #[error("XML serialization error: {0}")]
+    Xml(#[from] std::io::Error),
+}
+
+pub fn generate_docx_bytes(
+    pages: &[ExportPage],
+    notice: Option<&str>,
+    doc_error: Option<&str>,
+) -> Result<Vec<u8>, DocxExportError> {
+    generate_docx_bytes_with_options(pages, notice, doc_error, true)
+}
+
+pub fn generate_docx_bytes_with_options(
+    pages: &[ExportPage],
+    notice: Option<&str>,
+    doc_error: Option<&str>,
+    include_page_breaks: bool,
+) -> Result<Vec<u8>, DocxExportError> {
+    generate_docx_bytes_with_limits(
+        pages,
+        notice,
+        doc_error,
+        MAX_HTML_TABLE_ROWS,
+        include_page_breaks,
+    )
+}
+
+fn generate_docx_bytes_with_limits(
+    pages: &[ExportPage],
+    notice: Option<&str>,
+    doc_error: Option<&str>,
+    max_html_table_rows: usize,
+    include_page_breaks: bool,
+) -> Result<Vec<u8>, DocxExportError> {
+    let document_xml = build_document_xml(
+        pages,
+        notice,
+        doc_error,
+        max_html_table_rows,
+        include_page_breaks,
+    )?;
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        for (name, content) in [
+            ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+            ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
+            ("word/_rels/document.xml.rels", DOCUMENT_RELS_XML.as_bytes()),
+            ("word/styles.xml", STYLES_XML.as_bytes()),
+            ("word/numbering.xml", NUMBERING_XML.as_bytes()),
+            ("word/settings.xml", SETTINGS_XML.as_bytes()),
+            ("word/document.xml", document_xml.as_slice()),
+        ] {
+            zip.start_file(name, opts)?;
+            zip.write_all(content)?;
+        }
+        zip.finish()?;
+    }
+    Ok(buf.into_inner())
+}
+
+fn build_document_xml(
+    pages: &[ExportPage],
+    notice: Option<&str>,
+    doc_error: Option<&str>,
+    max_html_table_rows: usize,
+    include_page_breaks: bool,
+) -> Result<Vec<u8>, std::io::Error> {
+    let mut w = Writer::new(Vec::new());
+    w.write_event(XmlEvent::Decl(BytesDecl::new(
+        "1.0",
+        Some("UTF-8"),
+        Some("yes"),
+    )))?;
+
+    let mut doc_el = BytesStart::new("w:document");
+    doc_el.push_attribute((
+        "xmlns:w",
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    ));
+    doc_el.push_attribute((
+        "xmlns:r",
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    ));
+    doc_el.push_attribute((
+        "xmlns:m",
+        "http://schemas.openxmlformats.org/officeDocument/2006/math",
+    ));
+    w.write_event(XmlEvent::Start(doc_el))?;
+    w.write_event(XmlEvent::Start(BytesStart::new("w:body")))?;
+    let body_start_len = w.get_ref().len();
+
+    let valid_pages: Vec<&ExportPage> = pages
+        .iter()
+        .filter(|p| {
+            matches!(p.status, JobStatus::Success | JobStatus::Partial)
+                && !p.markdown.trim().is_empty()
+        })
+        .collect();
+
+    if valid_pages.is_empty() {
+        if let Some(msg) = notice {
+            write_para(
+                &mut w,
+                &ParaSpec {
+                    spacing: Some((240, 0)),
+                    ..Default::default()
+                },
+                &[InlinePiece::Text {
+                    text: format!("[Notice: {msg}]"),
+                    style: RunStyle::default(),
+                }],
+            )?;
+        } else if let Some(err) = doc_error {
+            write_para(
+                &mut w,
+                &ParaSpec {
+                    spacing: Some((240, 0)),
+                    ..Default::default()
+                },
+                &[InlinePiece::Text {
+                    text: format!("Error: {err}"),
+                    style: RunStyle::default(),
+                }],
+            )?;
+        }
+    } else {
+        if let Some(msg) = notice {
+            write_para(
+                &mut w,
+                &ParaSpec {
+                    spacing: Some((0, 240)),
+                    ..Default::default()
+                },
+                &[InlinePiece::Text {
+                    text: format!("[Notice: {msg}]"),
+                    style: RunStyle {
+                        italic: true,
+                        font_size: Some(19),
+                        ..Default::default()
+                    },
+                }],
+            )?;
+        }
+
+        let total = valid_pages.len();
+        for (page_idx, page) in valid_pages.iter().enumerate() {
+            let mut renderer = MdDocxRenderer::new(max_html_table_rows);
+            renderer.render_markdown(&mut w, &page.markdown)?;
+            if include_page_breaks && page_idx + 1 < total {
+                write_para(&mut w, &ParaSpec::default(), &[InlinePiece::PageBreak])?;
+            }
+        }
+    }
+
+    let wrote_body_block = w.get_ref().len() > body_start_len;
+    if !wrote_body_block {
+        write_para(&mut w, &ParaSpec::default(), &[])?;
+    }
+
+    w.write_event(XmlEvent::Start(BytesStart::new("w:sectPr")))?;
+    let mut pg_sz = BytesStart::new("w:pgSz");
+    pg_sz.push_attribute(("w:w", "12240"));
+    pg_sz.push_attribute(("w:h", "15840"));
+    w.write_event(XmlEvent::Empty(pg_sz))?;
+
+    let mut pg_mar = BytesStart::new("w:pgMar");
+    pg_mar.push_attribute(("w:top", "1440"));
+    pg_mar.push_attribute(("w:right", "1440"));
+    pg_mar.push_attribute(("w:bottom", "1440"));
+    pg_mar.push_attribute(("w:left", "1440"));
+    pg_mar.push_attribute(("w:header", "720"));
+    pg_mar.push_attribute(("w:footer", "720"));
+    pg_mar.push_attribute(("w:gutter", "0"));
+    w.write_event(XmlEvent::Empty(pg_mar))?;
+    w.write_event(XmlEvent::End(BytesEnd::new("w:sectPr")))?;
+
+    w.write_event(XmlEvent::End(BytesEnd::new("w:body")))?;
+    w.write_event(XmlEvent::End(BytesEnd::new("w:document")))?;
+    Ok(w.into_inner())
+}
+
+const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+</Types>"#;
+
+const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"#;
+
+const DOCUMENT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+</Relationships>"#;
+
+const SETTINGS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math">
+  <m:mathPr>
+    <m:mathFont m:val="Cambria Math"/>
+    <m:brkBin m:val="before"/>
+    <m:brkBinSub m:val="--"/>
+    <m:smallFrac m:val="0"/>
+    <m:dispDef/>
+    <m:lMargin m:val="0"/>
+    <m:rMargin m:val="0"/>
+    <m:defJc m:val="centerGroup"/>
+    <m:wrapIndent m:val="1440"/>
+    <m:intLim m:val="subSup"/>
+    <m:naryLim m:val="undOvr"/>
+  </m:mathPr>
+</w:settings>"#;
+
+const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults>
+    <w:rPrDefault>
+      <w:rPr>
+        <w:rFonts w:ascii="Calibri" w:eastAsia="Calibri" w:hAnsi="Calibri" w:cs="Calibri"/>
+        <w:sz w:val="22"/>
+        <w:szCs w:val="22"/>
+      </w:rPr>
+    </w:rPrDefault>
+    <w:pPrDefault/>
+  </w:docDefaults>
+  <w:style w:type="paragraph" w:default="1" w:styleId="Normal">
+    <w:name w:val="Normal"/>
+    <w:qFormat/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading1">
+    <w:name w:val="heading 1"/>
+    <w:basedOn w:val="Normal"/>
+    <w:next w:val="Normal"/>
+    <w:qFormat/>
+    <w:pPr>
+      <w:keepNext/>
+      <w:outlineLvl w:val="0"/>
+    </w:pPr>
+    <w:rPr>
+      <w:b/>
+      <w:bCs/>
+      <w:sz w:val="36"/>
+      <w:szCs w:val="36"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading2">
+    <w:name w:val="heading 2"/>
+    <w:basedOn w:val="Normal"/>
+    <w:next w:val="Normal"/>
+    <w:qFormat/>
+    <w:pPr>
+      <w:keepNext/>
+      <w:outlineLvl w:val="1"/>
+    </w:pPr>
+    <w:rPr>
+      <w:b/>
+      <w:bCs/>
+      <w:sz w:val="28"/>
+      <w:szCs w:val="28"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="Heading3">
+    <w:name w:val="heading 3"/>
+    <w:basedOn w:val="Normal"/>
+    <w:next w:val="Normal"/>
+    <w:qFormat/>
+    <w:pPr>
+      <w:keepNext/>
+      <w:outlineLvl w:val="2"/>
+    </w:pPr>
+    <w:rPr>
+      <w:b/>
+      <w:bCs/>
+      <w:sz w:val="24"/>
+      <w:szCs w:val="24"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="ListBullet">
+    <w:name w:val="List Bullet"/>
+    <w:basedOn w:val="Normal"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="ListNumber">
+    <w:name w:val="List Number"/>
+    <w:basedOn w:val="Normal"/>
+  </w:style>
+  <w:style w:type="table" w:default="1" w:styleId="TableNormal">
+    <w:name w:val="Normal Table"/>
+    <w:tblPr>
+      <w:tblCellMar>
+        <w:top w:w="0" w:type="dxa"/>
+        <w:left w:w="108" w:type="dxa"/>
+        <w:bottom w:w="0" w:type="dxa"/>
+        <w:right w:w="108" w:type="dxa"/>
+      </w:tblCellMar>
+    </w:tblPr>
+  </w:style>
+  <w:style w:type="table" w:styleId="TableGrid">
+    <w:name w:val="Table Grid"/>
+    <w:basedOn w:val="TableNormal"/>
+    <w:tblPr>
+      <w:tblBorders>
+        <w:top w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+        <w:left w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+        <w:bottom w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+        <w:right w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+        <w:insideH w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+        <w:insideV w:val="single" w:sz="4" w:space="0" w:color="auto"/>
+      </w:tblBorders>
+    </w:tblPr>
+  </w:style>
+</w:styles>"#;
+
+const NUMBERING_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:abstractNum w:abstractNumId="0">
+    <w:multiLevelType w:val="hybridMultilevel"/>
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="&#x2022;"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="360" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="o"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="&#x25AA;"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="1080" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="3"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="&#x2022;"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="4"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="o"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="1800" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="5"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="&#x25AA;"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="2160" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="6"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="&#x2022;"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="2520" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="7"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="o"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="2880" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="8"><w:start w:val="1"/><w:numFmt w:val="bullet"/><w:lvlText w:val="&#x25AA;"/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="3240" w:hanging="360"/></w:pPr></w:lvl>
+  </w:abstractNum>
+  <w:abstractNum w:abstractNumId="1">
+    <w:multiLevelType w:val="hybridMultilevel"/>
+    <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="360" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%2."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%3."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="1080" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="3"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%4."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="1440" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="4"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%5."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="1800" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="5"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%6."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="2160" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="6"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%7."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="2520" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="7"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%8."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="2880" w:hanging="360"/></w:pPr></w:lvl>
+    <w:lvl w:ilvl="8"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%9."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="3240" w:hanging="360"/></w:pPr></w:lvl>
+  </w:abstractNum>
+  <w:num w:numId="1">
+    <w:abstractNumId w:val="0"/>
+  </w:num>
+  <w:num w:numId="2">
+    <w:abstractNumId w:val="1"/>
+  </w:num>
+</w:numbering>"#;

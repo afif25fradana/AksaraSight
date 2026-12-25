@@ -41,6 +41,7 @@ export interface DownloadSnapshot {
   runtime_installed: Record<string, boolean>;
   active_backend: BackendKind;
   vlm_installed: boolean;
+  vlm_corrupt: string | null;
   layout_installed: boolean;
   layout_corrupt: string | null;
   active_downloads: Record<string, DownloadProgressEvent>;

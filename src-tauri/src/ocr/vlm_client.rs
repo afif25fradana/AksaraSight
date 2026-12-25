@@ -4,8 +4,11 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::constants::VLM_MODEL_ALIAS;
+
 pub const RETRYABLE_STATUS_CODES: &[u16] = &[429, 500, 502, 503, 504];
-const TINY_1X1_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+// 28x28 PNG satisfies PaddleOCR-VL's minimum patch_size(14) * merge_size(2) visual grid.
+const PROBE_28X28_PNG_DATA_URL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAAcCAAAAABXZoBIAAAAFElEQVR42mP4jwcwjEqOSo5KwiQB0FYNHj6RzScAAAAASUVORK5CYII=";
 
 #[derive(Debug, Error)]
 pub enum VlmError {
@@ -169,7 +172,7 @@ impl VlmClient {
     ) -> Result<VlmCompletion, VlmError> {
         let url = resolve_chat_endpoint(endpoint);
         let payload = ChatPayload {
-            model: "paddleocr-vl",
+            model: VLM_MODEL_ALIAS,
             messages: [ChatMessage {
                 role: "user",
                 content: [
@@ -246,7 +249,12 @@ impl VlmClient {
                     Err(e) if e.is_timeout() => {
                         return Err(VlmError::Timeout(url, effective_timeout_secs));
                     }
-                    Err(_) => String::new(),
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to read HTTP {code} error response body from '{url}': {err}"
+                        );
+                        String::new()
+                    }
                 },
             };
 
@@ -350,11 +358,11 @@ impl VlmClient {
         match self
             .complete(
                 endpoint,
-                TINY_1X1_PNG_DATA_URL,
+                PROBE_28X28_PNG_DATA_URL,
                 "OCR:",
                 16,
-                15.0,
-                0,
+                30.0,
+                2,
                 &SamplingOptions::default(),
                 cancel,
             )
@@ -629,5 +637,37 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, VlmError::ServerError(500, ref msg) if msg == "err3"));
         assert_eq!(srv.await.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn multimodal_probe_png_meets_28x28_minimum_patch_dimensions() {
+        use base64::Engine as _;
+        let b64 = PROBE_28X28_PNG_DATA_URL
+            .strip_prefix("data:image/png;base64,")
+            .expect("png data url prefix");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64");
+        let img = image::load_from_memory(&bytes).expect("valid png");
+        assert!(
+            img.width() >= 28 && img.height() >= 28,
+            "probe PNG must be at least 28x28, got {}x{}",
+            img.width(),
+            img.height()
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_multimodal_support_retries_503_during_warmup() {
+        let ok_body = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#;
+        let (ep, srv) = serve_sequence(vec![(503, "loading"), (200, ok_body)]).await;
+        let client = VlmClient::new(0.005);
+        let cancel = CancellationToken::new();
+
+        client
+            .verify_multimodal_support(&ep, &cancel)
+            .await
+            .expect("probe should retry 503 warmup");
+        assert_eq!(srv.await.unwrap().len(), 2);
     }
 }

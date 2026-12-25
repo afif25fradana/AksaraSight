@@ -3,28 +3,37 @@ use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
-use crate::constants::logs_dir;
+use crate::constants::{VLM_DISPLAY_NAME, VLM_MODEL_ALIAS, logs_dir};
 use crate::runtime::downloader::{get_installed_runtime_path, get_local_vlm_model_paths};
 use crate::runtime::job_object::WinJobObject;
 use crate::settings::AppSettings;
 
 const LOG_RING_CAPACITY: usize = 200;
 const LOG_LINE_MAX_CHARS: usize = 1024;
+const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("Recovered poisoned mutex in ServerManager");
+        poisoned.into_inner()
+    })
+}
 
 #[derive(Debug, Error)]
 pub enum ServerError {
     #[error("Managed llama-server runtime is not installed for backend '{0}'")]
     RuntimeMissing(String),
-    #[error("Model weights (PaddleOCR-VL-1.6-GGUF) are not downloaded")]
+    #[error("Model weights ({VLM_DISPLAY_NAME}) are not downloaded")]
     ModelMissing,
     #[error(
-        "Model weights (PaddleOCR-VL-1.6-GGUF) appear corrupt or incomplete: {0}. Run Verify / Repair in Settings."
+        "Model weights ({VLM_DISPLAY_NAME}) appear corrupt or incomplete: {0}. Run Verify / Repair in Settings."
     )]
     ModelCorrupt(String),
     #[error("A managed llama-server process is already running")]
@@ -66,10 +75,84 @@ pub fn diagnose_failure(recent_logs: &[String]) -> &'static str {
     if joined.contains("failed to initialize cuda") || joined.contains("cuda driver version") {
         return "CUDA/GPU acceleration initialization failed";
     }
-    if joined.contains("out of memory") || joined.contains("cuda out of memory") {
+    if joined.contains("out of memory")
+        || joined.contains("cuda out of memory")
+        || joined.contains("cudamalloc")
+        || joined.contains("ggml_backend_cuda")
+        || joined.contains("vk::outofdevicememory")
+        || (joined.contains("vulkan") && joined.contains("failed to allocate"))
+    {
         return "Insufficient VRAM/system memory to load model";
     }
+    if joined.contains("mmproj")
+        || joined.contains("failed to load clip")
+        || joined.contains("clip_model_load")
+    {
+        return "Failed to load multimodal projector (--mmproj)";
+    }
+    if joined.contains("unknown model architecture") || joined.contains("unknown architecture") {
+        return "Unsupported model architecture for this llama.cpp build";
+    }
     "Process terminated unexpectedly (check server logs)"
+}
+
+pub(crate) fn build_server_command_args(
+    model_path: &Path,
+    mmproj_path: &Path,
+    port: u16,
+) -> Vec<String> {
+    vec![
+        "-m".to_string(),
+        model_path.to_string_lossy().into_owned(),
+        "--mmproj".to_string(),
+        mmproj_path.to_string_lossy().into_owned(),
+        "--alias".to_string(),
+        VLM_MODEL_ALIAS.to_string(),
+        "--host".to_string(),
+        "127.0.0.1".to_string(),
+        "--port".to_string(),
+        port.to_string(),
+        "-ngl".to_string(),
+        "99".to_string(),
+        "-c".to_string(),
+        "16384".to_string(),
+        "--parallel".to_string(),
+        "1".to_string(),
+    ]
+}
+
+pub(crate) fn configure_server_command(
+    exe_path: &Path,
+    model_path: &Path,
+    mmproj_path: &Path,
+    port: u16,
+    runtime_dir: &Path,
+) -> Command {
+    let mut cmd = Command::new(exe_path);
+    cmd.args(build_server_command_args(model_path, mmproj_path, port))
+        .current_dir(runtime_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    for proxy_var in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env_remove(proxy_var);
+    }
+    cmd.env("NO_PROXY", "*");
+    cmd.env("no_proxy", "*");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::constants::CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 pub async fn probe_server_health(
@@ -122,6 +205,7 @@ pub async fn probe_server_health(
 struct ManagedInner {
     child: Option<Child>,
     job: Option<WinJobObject>,
+    log_readers: Vec<JoinHandle<()>>,
     status: ServerStatus,
     message: String,
     endpoint: String,
@@ -129,6 +213,8 @@ struct ManagedInner {
     starting: bool,
     stopping: bool,
     generation: u64,
+    startup_deadline: Option<Instant>,
+    startup_timeout: Duration,
 }
 
 struct StartingGuard<'a> {
@@ -144,9 +230,8 @@ impl StartingGuard<'_> {
 
 impl Drop for StartingGuard<'_> {
     fn drop(&mut self) {
-        if self.active
-            && let Ok(mut guard) = self.inner.lock()
-        {
+        if self.active {
+            let mut guard = lock_or_recover(self.inner);
             guard.starting = false;
         }
     }
@@ -169,6 +254,7 @@ impl ServerManager {
             inner: Mutex::new(ManagedInner {
                 child: None,
                 job: None,
+                log_readers: Vec::new(),
                 status: ServerStatus::Offline,
                 message: "Offline".to_string(),
                 endpoint: initial_endpoint,
@@ -176,6 +262,8 @@ impl ServerManager {
                 starting: false,
                 stopping: false,
                 generation: 0,
+                startup_deadline: None,
+                startup_timeout: DEFAULT_STARTUP_TIMEOUT,
             }),
             health_client,
             #[cfg(test)]
@@ -184,19 +272,16 @@ impl ServerManager {
     }
 
     pub fn status_snapshot(&self) -> ServerStatusInfo {
-        let mut guard = self.inner.lock().expect("server lock");
-        let pid = guard.child.as_mut().and_then(|c| {
-            if c.try_wait().ok().flatten().is_none() {
-                Some(c.id())
-            } else {
+        let mut guard = lock_or_recover(&self.inner);
+        let pid = guard.child.as_mut().and_then(|c| match c.try_wait() {
+            Ok(None) => Some(c.id()),
+            Ok(Some(_)) => None,
+            Err(err) => {
+                tracing::warn!("Failed to poll llama-server child process status: {err}");
                 None
             }
         });
-        let recent_logs = guard
-            .logs
-            .lock()
-            .map(|q| q.iter().cloned().collect())
-            .unwrap_or_default();
+        let recent_logs = lock_or_recover(&guard.logs).iter().cloned().collect();
         ServerStatusInfo {
             status: guard.status,
             message: guard.message.clone(),
@@ -207,11 +292,15 @@ impl ServerManager {
     }
 
     pub fn is_active(&self) -> bool {
-        let mut guard = self.inner.lock().expect("server lock");
-        let child_running = guard
-            .child
-            .as_mut()
-            .is_some_and(|c| c.try_wait().ok().flatten().is_none());
+        let mut guard = lock_or_recover(&self.inner);
+        let child_running = guard.child.as_mut().is_some_and(|c| match c.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(err) => {
+                tracing::warn!("Failed to check llama-server child process status: {err}");
+                false
+            }
+        });
         guard.starting
             || child_running
             || matches!(guard.status, ServerStatus::Starting | ServerStatus::Ready)
@@ -219,7 +308,7 @@ impl ServerManager {
 
     #[cfg(test)]
     pub(crate) fn set_status_for_test(&self, status: ServerStatus) {
-        let mut guard = self.inner.lock().expect("server lock");
+        let mut guard = lock_or_recover(&self.inner);
         guard.status = status;
     }
 
@@ -231,23 +320,27 @@ impl ServerManager {
         mmproj_path: PathBuf,
     ) -> Result<(), ServerError> {
         let start_gen = {
-            let mut guard = self.inner.lock().expect("server lock");
+            let mut guard = lock_or_recover(&self.inner);
             if guard.starting {
                 return Err(ServerError::AlreadyRunning);
             }
-            if let Some(child) = guard.child.as_mut()
-                && child.try_wait().ok().flatten().is_none()
-            {
-                return Err(ServerError::AlreadyRunning);
+            if let Some(child) = guard.child.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => return Err(ServerError::AlreadyRunning),
+                    Ok(Some(_)) => {}
+                    Err(err) => {
+                        tracing::warn!("Failed to poll previous llama-server child: {err}");
+                    }
+                }
             }
             guard.starting = true;
             guard.child = None;
             guard.job = None;
+            guard.log_readers.clear();
+            guard.startup_deadline = None;
             guard.generation = guard.generation.wrapping_add(1);
             guard.endpoint = settings.local_endpoint();
-            if let Ok(mut logs) = guard.logs.lock() {
-                logs.clear();
-            }
+            lock_or_recover(&guard.logs).clear();
             guard.generation
         };
         let mut starting_guard = StartingGuard {
@@ -257,7 +350,7 @@ impl ServerManager {
 
         // Pre-flight exclusive TCP bind check on 127.0.0.1:<port>
         if TcpListener::bind(("127.0.0.1", settings.port)).is_err() {
-            let mut guard = self.inner.lock().expect("server lock");
+            let mut guard = lock_or_recover(&self.inner);
             guard.status = ServerStatus::Error;
             guard.message = format!("Port {} is already in use on 127.0.0.1", settings.port);
             return Err(ServerError::PortInUse(settings.port));
@@ -267,45 +360,13 @@ impl ServerManager {
             .parent()
             .ok_or_else(|| ServerError::SpawnFailed("Invalid runtime binary path".into()))?;
 
-        let mut cmd = Command::new(&exe_path);
-        cmd.args([
-            "-m",
-            &model_path.to_string_lossy(),
-            "--mmproj",
-            &mmproj_path.to_string_lossy(),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            &settings.port.to_string(),
-            "-ngl",
-            "99",
-            "-c",
-            "8192",
-            "--parallel",
-            "1",
-        ])
-        .current_dir(runtime_dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-        for proxy_var in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-        ] {
-            cmd.env_remove(proxy_var);
-        }
-        cmd.env("NO_PROXY", "*");
-        cmd.env("no_proxy", "*");
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(crate::constants::CREATE_NO_WINDOW);
-        }
+        let mut cmd = configure_server_command(
+            &exe_path,
+            &model_path,
+            &mmproj_path,
+            settings.port,
+            runtime_dir,
+        );
 
         #[cfg(windows)]
         let job = {
@@ -333,7 +394,7 @@ impl ServerManager {
         }
 
         let logs_ref = {
-            let guard = self.inner.lock().expect("server lock");
+            let guard = lock_or_recover(&self.inner);
             Arc::clone(&guard.logs)
         };
 
@@ -363,19 +424,24 @@ impl ServerManager {
         };
         let log_file = Arc::new(Mutex::new(opened_log));
 
+        let mut log_readers = Vec::new();
         if let Some(stdout) = child.stdout.take() {
-            spawn_log_reader(stdout, Arc::clone(&logs_ref), Arc::clone(&log_file));
+            log_readers.push(spawn_log_reader(
+                stdout,
+                Arc::clone(&logs_ref),
+                Arc::clone(&log_file),
+            ));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_log_reader(stderr, logs_ref, log_file);
+            log_readers.push(spawn_log_reader(stderr, logs_ref, log_file));
         }
 
         #[cfg(test)]
-        if let Some(hook) = self.before_install_hook.lock().expect("hook lock").take() {
+        if let Some(hook) = lock_or_recover(&self.before_install_hook).take() {
             hook();
         }
 
-        let mut guard = self.inner.lock().expect("server lock");
+        let mut guard = lock_or_recover(&self.inner);
         if guard.stopping || guard.generation != start_gen {
             guard.starting = false;
             starting_guard.disarm();
@@ -383,15 +449,21 @@ impl ServerManager {
             let _ = child.kill();
             let _ = child.wait();
             drop(job);
+            for h in log_readers {
+                let _ = h.join();
+            }
             return Err(ServerError::SpawnFailed(
                 "Server start cancelled by stop".into(),
             ));
         }
+        let timeout = guard.startup_timeout;
         guard.child = Some(child);
         guard.job = job;
+        guard.log_readers = log_readers;
         guard.generation = guard.generation.wrapping_add(1);
         guard.status = ServerStatus::Starting;
         guard.message = "Starting llama-server...".to_string();
+        guard.startup_deadline = Some(Instant::now() + timeout);
         guard.starting = false;
         starting_guard.disarm();
         Ok(())
@@ -408,122 +480,245 @@ impl ServerManager {
     }
 
     pub async fn poll_status(&self) -> ServerStatusInfo {
-        let (endpoint, observed_gen) = {
-            let mut guard = self.inner.lock().expect("server lock");
+        enum EarlyOutcome {
+            Return(ServerStatusInfo),
+            Exited {
+                code: i32,
+                readers: Vec<JoinHandle<()>>,
+                observed_gen: u64,
+            },
+            StartupTimedOut {
+                child: Option<Child>,
+                job: Option<WinJobObject>,
+                readers: Vec<JoinHandle<()>>,
+                observed_gen: u64,
+            },
+            Probe {
+                endpoint: String,
+                observed_gen: u64,
+            },
+        }
+
+        let outcome = {
+            let mut guard = lock_or_recover(&self.inner);
             if guard.stopping {
-                return ServerStatusInfo {
+                EarlyOutcome::Return(ServerStatusInfo {
                     status: guard.status,
                     message: guard.message.clone(),
                     endpoint: guard.endpoint.clone(),
                     pid: None,
-                    recent_logs: guard
-                        .logs
-                        .lock()
-                        .map(|q| q.iter().cloned().collect())
-                        .unwrap_or_default(),
-                };
-            }
-            let mut exited = None;
-            if let Some(child) = guard.child.as_mut()
-                && let Ok(Some(status)) = child.try_wait()
-            {
-                exited = Some(status.code().unwrap_or(-1));
-                guard.child = None;
-                guard.job = None;
-            }
-            if let Some(code) = exited {
-                let logs = guard
-                    .logs
-                    .lock()
-                    .map(|q| q.iter().cloned().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                if code != 0 {
-                    guard.status = ServerStatus::Error;
-                    guard.message = format!(
-                        "Process exited with code {code}: {}",
-                        diagnose_failure(&logs)
-                    );
-                } else {
-                    guard.status = ServerStatus::Offline;
-                    guard.message = "Server process exited cleanly".to_string();
+                    recent_logs: lock_or_recover(&guard.logs).iter().cloned().collect(),
+                })
+            } else {
+                let mut exited = None;
+                if let Some(child) = guard.child.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            exited = Some(status.code().unwrap_or(-1));
+                            guard.child = None;
+                            guard.job = None;
+                            guard.startup_deadline = None;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!("Failed to poll llama-server child process: {err}");
+                        }
+                    }
                 }
-                return ServerStatusInfo {
-                    status: guard.status,
-                    message: guard.message.clone(),
-                    endpoint: guard.endpoint.clone(),
-                    pid: None,
-                    recent_logs: logs,
-                };
+                if let Some(code) = exited {
+                    let readers = std::mem::take(&mut guard.log_readers);
+                    guard.generation = guard.generation.wrapping_add(1);
+                    let observed_gen = guard.generation;
+                    EarlyOutcome::Exited {
+                        code,
+                        readers,
+                        observed_gen,
+                    }
+                } else if guard.status == ServerStatus::Starting
+                    && guard.child.is_some()
+                    && guard.startup_deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    let child = guard.child.take();
+                    let job = guard.job.take();
+                    let readers = std::mem::take(&mut guard.log_readers);
+                    guard.startup_deadline = None;
+                    guard.generation = guard.generation.wrapping_add(1);
+                    let observed_gen = guard.generation;
+                    EarlyOutcome::StartupTimedOut {
+                        child,
+                        job,
+                        readers,
+                        observed_gen,
+                    }
+                } else {
+                    EarlyOutcome::Probe {
+                        endpoint: guard.endpoint.clone(),
+                        observed_gen: guard.generation,
+                    }
+                }
             }
-            (guard.endpoint.clone(), guard.generation)
         };
 
-        let (probe_status, probe_msg) = probe_server_health(&self.health_client, &endpoint).await;
-        let mut guard = self.inner.lock().expect("server lock");
-        if guard.stopping || guard.generation != observed_gen {
-            return ServerStatusInfo {
-                status: guard.status,
-                message: guard.message.clone(),
-                endpoint: guard.endpoint.clone(),
-                pid: guard.child.as_ref().map(Child::id),
-                recent_logs: guard
-                    .logs
-                    .lock()
-                    .map(|q| q.iter().cloned().collect())
-                    .unwrap_or_default(),
-            };
-        }
-        let has_child = guard.child.is_some();
-        match probe_status {
-            ServerStatus::Ready => {
-                if has_child {
-                    guard.status = ServerStatus::Ready;
-                    guard.message = probe_msg;
+        match outcome {
+            EarlyOutcome::Return(info) => info,
+            EarlyOutcome::Exited {
+                code,
+                readers,
+                observed_gen,
+            } => {
+                // Flush stdout/stderr readers before reading logs for crash diagnosis.
+                for h in readers {
+                    let _ = h.join();
+                }
+                let mut guard = lock_or_recover(&self.inner);
+                let logs: Vec<String> = lock_or_recover(&guard.logs).iter().cloned().collect();
+                if !guard.stopping && guard.generation == observed_gen {
+                    if code != 0 {
+                        guard.status = ServerStatus::Error;
+                        guard.message = format!(
+                            "Process exited with code {code}: {}",
+                            diagnose_failure(&logs)
+                        );
+                    } else {
+                        guard.status = ServerStatus::Offline;
+                        guard.message = "Server process exited cleanly".to_string();
+                    }
+                }
+                ServerStatusInfo {
+                    status: guard.status,
+                    message: guard.message.clone(),
+                    endpoint: guard.endpoint.clone(),
+                    pid: guard.child.as_ref().map(Child::id),
+                    recent_logs: logs,
                 }
             }
-            ServerStatus::Starting => {
-                if has_child {
-                    guard.status = ServerStatus::Starting;
-                    guard.message = probe_msg;
+            EarlyOutcome::StartupTimedOut {
+                mut child,
+                job,
+                readers,
+                observed_gen,
+            } => {
+                if let Some(ref mut c) = child {
+                    let _ = c.kill();
+                    let _ = c.wait();
                 }
-            }
-            ServerStatus::Offline => {
-                if has_child {
-                    guard.status = ServerStatus::Starting;
-                    guard.message = "Starting server process...".to_string();
-                } else if guard.status != ServerStatus::Error {
-                    guard.status = ServerStatus::Offline;
-                    guard.message = "Server is stopped".to_string();
+                drop(job);
+                for h in readers {
+                    let _ = h.join();
                 }
-            }
-            ServerStatus::Error => {
-                if has_child {
+                let mut guard = lock_or_recover(&self.inner);
+                let logs: Vec<String> = lock_or_recover(&guard.logs).iter().cloned().collect();
+                if !guard.stopping && guard.generation == observed_gen {
                     guard.status = ServerStatus::Error;
-                    guard.message = probe_msg;
+                    guard.message =
+                        "Server startup timed out (exceeded startup deadline)".to_string();
+                }
+                ServerStatusInfo {
+                    status: guard.status,
+                    message: guard.message.clone(),
+                    endpoint: guard.endpoint.clone(),
+                    pid: guard.child.as_ref().map(Child::id),
+                    recent_logs: logs,
                 }
             }
-        }
-        ServerStatusInfo {
-            status: guard.status,
-            message: guard.message.clone(),
-            endpoint: guard.endpoint.clone(),
-            pid: guard.child.as_ref().map(Child::id),
-            recent_logs: guard
-                .logs
-                .lock()
-                .map(|q| q.iter().cloned().collect())
-                .unwrap_or_default(),
+            EarlyOutcome::Probe {
+                endpoint,
+                observed_gen,
+            } => {
+                let (probe_status, probe_msg) =
+                    probe_server_health(&self.health_client, &endpoint).await;
+                let mut guard = lock_or_recover(&self.inner);
+                if guard.stopping || guard.generation != observed_gen {
+                    return ServerStatusInfo {
+                        status: guard.status,
+                        message: guard.message.clone(),
+                        endpoint: guard.endpoint.clone(),
+                        pid: guard.child.as_ref().map(Child::id),
+                        recent_logs: lock_or_recover(&guard.logs).iter().cloned().collect(),
+                    };
+                }
+                let has_child = guard.child.is_some();
+                match probe_status {
+                    ServerStatus::Ready => {
+                        if has_child {
+                            guard.status = ServerStatus::Ready;
+                            guard.message = probe_msg;
+                            guard.startup_deadline = None;
+                        }
+                    }
+                    ServerStatus::Starting => {
+                        if has_child {
+                            guard.status = ServerStatus::Starting;
+                            guard.message = probe_msg;
+                        }
+                    }
+                    ServerStatus::Offline => {
+                        if has_child {
+                            // Never revert an already-Ready server to Starting on transient probe timeout.
+                            if guard.status != ServerStatus::Ready {
+                                guard.status = ServerStatus::Starting;
+                                guard.message = "Starting server process...".to_string();
+                            }
+                        } else if guard.status != ServerStatus::Error {
+                            guard.status = ServerStatus::Offline;
+                            guard.message = "Server is stopped".to_string();
+                        }
+                    }
+                    ServerStatus::Error => {
+                        if has_child {
+                            let mut child = guard.child.take();
+                            let job = guard.job.take();
+                            let readers = std::mem::take(&mut guard.log_readers);
+                            guard.generation = guard.generation.wrapping_add(1);
+                            guard.status = ServerStatus::Error;
+                            guard.message = probe_msg;
+                            guard.startup_deadline = None;
+                            drop(guard);
+
+                            if let Some(ref mut c) = child {
+                                let _ = c.kill();
+                                let _ = c.wait();
+                            }
+                            drop(job);
+                            for h in readers {
+                                let _ = h.join();
+                            }
+
+                            let guard = lock_or_recover(&self.inner);
+                            return ServerStatusInfo {
+                                status: guard.status,
+                                message: guard.message.clone(),
+                                endpoint: guard.endpoint.clone(),
+                                pid: guard.child.as_ref().map(Child::id),
+                                recent_logs: lock_or_recover(&guard.logs).iter().cloned().collect(),
+                            };
+                        }
+                    }
+                }
+                ServerStatusInfo {
+                    status: guard.status,
+                    message: guard.message.clone(),
+                    endpoint: guard.endpoint.clone(),
+                    pid: guard.child.as_ref().map(Child::id),
+                    recent_logs: lock_or_recover(&guard.logs).iter().cloned().collect(),
+                }
+            }
         }
     }
 
     pub fn stop(&self) {
-        let (mut child_opt, job_opt) = {
-            let mut guard = self.inner.lock().expect("server lock");
+        let (mut child_opt, job_opt, readers) = {
+            let mut guard = lock_or_recover(&self.inner);
             guard.stopping = true;
             guard.generation = guard.generation.wrapping_add(1);
+            guard.startup_deadline = None;
             guard.status = ServerStatus::Offline;
             guard.message = "Stopping server...".to_string();
-            (guard.child.take(), guard.job.take())
+            (
+                guard.child.take(),
+                guard.job.take(),
+                std::mem::take(&mut guard.log_readers),
+            )
         };
 
         if let Some(ref mut child) = child_opt {
@@ -531,8 +726,11 @@ impl ServerManager {
             let _ = child.wait();
         }
         drop(job_opt);
+        for h in readers {
+            let _ = h.join();
+        }
 
-        let mut guard = self.inner.lock().expect("server lock");
+        let mut guard = lock_or_recover(&self.inner);
         guard.stopping = false;
         guard.status = ServerStatus::Offline;
         guard.message = "Server stopped".to_string();
@@ -549,31 +747,49 @@ fn spawn_log_reader<R: std::io::Read + Send + 'static>(
     reader: R,
     ring: Arc<Mutex<VecDeque<String>>>,
     file: Arc<Mutex<Option<std::fs::File>>>,
-) {
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
-        let buf = BufReader::new(reader);
-        for line in buf.lines().map_while(Result::ok) {
-            let cleaned = if line.chars().count() > LOG_LINE_MAX_CHARS {
-                let prefix: String = line.chars().take(LOG_LINE_MAX_CHARS).collect();
-                format!("{prefix} ... [truncated]")
-            } else {
-                line
-            };
-            if let Ok(mut f_guard) = file.lock()
-                && let Some(ref mut f) = *f_guard
-                && let Err(err) = writeln!(f, "{cleaned}")
-            {
-                tracing::warn!("Failed to write to llama-server.log: {err}");
-                *f_guard = None;
-            }
-            if let Ok(mut q) = ring.lock() {
-                if q.len() >= LOG_RING_CAPACITY {
-                    q.pop_front();
+        let mut buf = BufReader::new(reader);
+        let mut raw_line = Vec::new();
+        loop {
+            raw_line.clear();
+            match buf.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    while matches!(raw_line.last(), Some(b'\n' | b'\r')) {
+                        raw_line.pop();
+                    }
+                    let line = String::from_utf8_lossy(&raw_line).into_owned();
+                    let cleaned = if line.chars().count() > LOG_LINE_MAX_CHARS {
+                        let prefix: String = line.chars().take(LOG_LINE_MAX_CHARS).collect();
+                        format!("{prefix} ... [truncated]")
+                    } else {
+                        line
+                    };
+                    {
+                        let mut f_guard = lock_or_recover(&file);
+                        if let Some(ref mut f) = *f_guard
+                            && let Err(err) = writeln!(f, "{cleaned}")
+                        {
+                            tracing::warn!("Failed to write to llama-server.log: {err}");
+                            *f_guard = None;
+                        }
+                    }
+                    {
+                        let mut q = lock_or_recover(&ring);
+                        if q.len() >= LOG_RING_CAPACITY {
+                            q.pop_front();
+                        }
+                        q.push_back(cleaned);
+                    }
                 }
-                q.push_back(cleaned);
+                Err(err) => {
+                    tracing::warn!("Failed to read llama-server output stream: {err}");
+                    break;
+                }
             }
         }
-    });
+    })
 }
 
 pub(crate) fn resolve_vlm_models_for_start(
@@ -595,6 +811,18 @@ mod tests {
         assert!(diagnose_failure(&["bind failed: 10048".into()]).contains("Port already in use"));
         assert!(diagnose_failure(&["Failed to initialize CUDA".into()]).contains("CUDA"));
         assert!(diagnose_failure(&["CUDA out of memory".into()]).contains("VRAM"));
+        assert!(diagnose_failure(&["cudaMalloc failed".into()]).contains("VRAM"));
+        assert!(diagnose_failure(&["vk::OutOfDeviceMemoryError".into()]).contains("VRAM"));
+        assert!(diagnose_failure(&["failed to load mmproj file".into()]).contains("mmproj"));
+        assert!(
+            diagnose_failure(&["unknown model architecture: paddleocr".into()])
+                .contains("architecture")
+        );
+        assert!(
+            ServerError::ModelMissing
+                .to_string()
+                .contains("PaddleOCR-VL-1.8-GGUF")
+        );
     }
 
     #[tokio::test]
@@ -948,5 +1176,218 @@ mod tests {
             "unexpected message: {}",
             info.message
         );
+    }
+
+    #[test]
+    fn build_server_command_args_and_proxy_stripping_match_contract() {
+        let model = Path::new(r"C:\models\PaddleOCR-VL-1.8-GGUF.gguf");
+        let mmproj = Path::new(r"C:\models\PaddleOCR-VL-1.8-GGUF-mmproj.gguf");
+        let args = build_server_command_args(model, mmproj, 8123);
+
+        let flag_val = |flag: &str| {
+            args.windows(2)
+                .find(|w| w[0] == flag)
+                .map(|w| w[1].as_str())
+        };
+        assert_eq!(flag_val("-c"), Some("16384"));
+        assert_eq!(flag_val("--alias"), Some(VLM_MODEL_ALIAS));
+        assert_eq!(flag_val("--port"), Some("8123"));
+        assert_eq!(flag_val("--host"), Some("127.0.0.1"));
+        assert_eq!(flag_val("-ngl"), Some("99"));
+        assert_eq!(flag_val("--parallel"), Some("1"));
+
+        let cmd = configure_server_command(
+            Path::new(r"C:\rt\llama-server.exe"),
+            model,
+            mmproj,
+            8123,
+            Path::new(r"C:\rt"),
+        );
+        let envs: Vec<(String, Option<String>)> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for stripped in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case(stripped) && v.is_none()),
+                "expected {stripped} to be stripped from child env"
+            );
+        }
+        assert!(
+            envs.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("NO_PROXY") && v.as_deref() == Some("*"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn poll_status_transitions_hung_starting_to_error_on_deadline_and_kills_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, model, mmproj) = write_dummy_server_script(dir.path());
+        let port = free_local_port();
+        let settings = AppSettings {
+            port,
+            ..Default::default()
+        };
+        let mgr = ServerManager::new(settings.local_endpoint());
+        {
+            let mut guard = lock_or_recover(&mgr.inner);
+            guard.startup_timeout = Duration::from_millis(50);
+        }
+
+        mgr.start_with_paths(&settings, exe, model, mmproj).unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let info = mgr.poll_status().await;
+        assert_eq!(info.status, ServerStatus::Error);
+        assert_eq!(info.pid, None);
+        assert!(info.message.contains("startup deadline"));
+        assert!(!mgr.is_active());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn poll_status_never_reverts_ready_to_starting_on_probe_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, model, mmproj) = write_dummy_server_script(dir.path());
+        let port = free_local_port();
+        let settings = AppSettings {
+            port,
+            ..Default::default()
+        };
+        let mgr = ServerManager::new(settings.local_endpoint());
+        mgr.start_with_paths(&settings, exe, model, mmproj).unwrap();
+        {
+            let mut guard = lock_or_recover(&mgr.inner);
+            guard.status = ServerStatus::Ready;
+            guard.startup_deadline = None;
+        }
+
+        // Port has no listener so probe_server_health returns Offline; Ready must be preserved.
+        let info = mgr.poll_status().await;
+        mgr.stop();
+        assert_eq!(info.status, ServerStatus::Ready);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn poll_status_terminates_child_on_health_probe_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (exe, model, mmproj) = write_dummy_server_script(dir.path());
+        let port = free_local_port();
+        let settings = AppSettings {
+            port,
+            ..Default::default()
+        };
+        let mgr = ServerManager::new(settings.local_endpoint());
+        mgr.start_with_paths(&settings, exe, model, mmproj).unwrap();
+        assert!(mgr.is_active());
+
+        let listener = TcpListener::bind(("127.0.0.1", port)).await.expect("bind");
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let info = mgr.poll_status().await;
+        srv.await.unwrap();
+
+        assert_eq!(info.status, ServerStatus::Error);
+        assert_eq!(info.pid, None);
+        assert!(
+            !mgr.is_active(),
+            "child must be terminated and reaped on probe Error"
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_exited_log_join_preserves_offline_status() {
+        use std::os::windows::process::CommandExt;
+
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "/b", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(crate::constants::CREATE_NO_WINDOW);
+        let mut child = cmd.spawn().unwrap();
+        // Wait for stdout EOF so the child has exited before poll_status inspects it.
+        if let Some(mut stdout) = child.stdout.take() {
+            let mut sink = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut stdout, &mut sink);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "child did not exit");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(child.try_wait().unwrap().is_some());
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = std::thread::spawn(move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let mgr = Arc::new(ServerManager::new("http://127.0.0.1:8080/v1".into()));
+        {
+            let mut guard = lock_or_recover(&mgr.inner);
+            guard.child = Some(child);
+            guard.log_readers.push(blocker);
+            guard.status = ServerStatus::Starting;
+        }
+
+        let poll_task = tokio::spawn({
+            let mgr = Arc::clone(&mgr);
+            async move { mgr.poll_status().await }
+        });
+
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while lock_or_recover(&mgr.inner).child.is_some() {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "poll_status did not enter EarlyOutcome::Exited"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        mgr.stop();
+        let _ = release_tx.send(());
+
+        let poll_res = poll_task.await.unwrap();
+        assert_eq!(poll_res.status, ServerStatus::Offline);
+        assert_eq!(mgr.status_snapshot().status, ServerStatus::Offline);
+    }
+
+    #[test]
+    fn spawn_log_reader_survives_invalid_utf8_bytes() {
+        let input: Vec<u8> = b"before\n\xff\xfe invalid\r\nafter\n".to_vec();
+        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY)));
+        let file = Arc::new(Mutex::new(None));
+
+        let handle = spawn_log_reader(std::io::Cursor::new(input), Arc::clone(&ring), file);
+        handle.join().unwrap();
+
+        let lines: Vec<String> = ring.lock().unwrap().iter().cloned().collect();
+        assert_eq!(lines.len(), 3, "expected all 3 lines, got {lines:?}");
+        assert_eq!(lines[0], "before");
+        assert!(lines[1].contains('\u{FFFD}') && lines[1].contains("invalid"));
+        assert_eq!(lines[2], "after");
     }
 }

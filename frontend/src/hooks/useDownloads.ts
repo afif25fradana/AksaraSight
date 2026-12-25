@@ -239,7 +239,7 @@ export function useDownloads() {
   }, []);
 
   const refreshStatus = useCallback(
-    async (isInitial = false) => {
+    async (isInitial = false, notifyOnError = false) => {
       const seq = ++refreshSeqRef.current;
       const startEpoch = liveEventEpochRef.current;
       try {
@@ -259,8 +259,13 @@ export function useDownloads() {
         }
       } catch (err) {
         console.warn('Failed to fetch download status:', err);
-        if (isInitial && mountedRef.current) {
-          toast.warning('Could not check installed models. You can manage downloads in Settings.');
+        if (mountedRef.current) {
+          if (isInitial) {
+            toast.warning('Could not check installed models. You can manage downloads in Settings.');
+          } else if (notifyOnError) {
+            const msg = err instanceof Error ? err.message : String(err);
+            toast.error(`Failed to check download status: ${msg}`);
+          }
         }
       } finally {
         if (isInitial && mountedRef.current) {

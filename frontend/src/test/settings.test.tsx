@@ -31,6 +31,7 @@ function renderSettings(overrides: Partial<SettingsViewProps> = {}) {
       runtime_installed: { cuda: false, vulkan: false, cpu: false },
       active_backend: 'cuda',
       vlm_installed: false,
+      vlm_corrupt: null,
       layout_installed: false,
       layout_corrupt: null,
       active_downloads: {},
@@ -78,9 +79,9 @@ describe('SettingsView', () => {
 
     // Control 2: Managed Runtime & Model Weights
     expect(
-      screen.getByRole('heading', { name: 'Managed llama-server Runtime (b11361)' })
+      screen.getByRole('heading', { name: 'Managed llama-server Runtime (b13368)' })
     ).toBeInTheDocument();
-    expect(screen.getByText('PaddleOCR-VL-1.6-GGUF')).toBeInTheDocument();
+    expect(screen.getByText('PaddleOCR-VL-1.8-GGUF')).toBeInTheDocument();
     expect(screen.getByText('PP-DocLayoutV3 ONNX')).toBeInTheDocument();
 
     // Control 3: Rasterization DPI presets
@@ -208,6 +209,7 @@ describe('SettingsView', () => {
         runtime_installed: { cuda: true, vulkan: false, cpu: false },
         active_backend: 'cuda',
         vlm_installed: false,
+        vlm_corrupt: null,
         layout_installed: false,
         layout_corrupt: null,
         active_downloads: {},
@@ -255,7 +257,7 @@ describe('SettingsView', () => {
         vlm_model: {
           target: 'vlm_model',
           stage: 'Downloading PaddleOCR-VL',
-          current_file: 'PaddleOCR-VL-1.6-Q4_K_M.gguf',
+          current_file: 'PaddleOCR-VL-1.8-GGUF.gguf',
           bytes_downloaded: 524288,
           total_bytes: 1048576,
           percent: 50,
@@ -264,8 +266,8 @@ describe('SettingsView', () => {
         },
         runtime: {
           target: 'runtime',
-          stage: 'Verifying llama-server-b11361-cuda.zip (SHA-256)...',
-          current_file: 'llama-server-b11361-cuda.zip',
+          stage: 'Verifying llama-server-b13368-cuda.zip (SHA-256)...',
+          current_file: 'llama-server-b13368-cuda.zip',
           bytes_downloaded: 0,
           total_bytes: 0,
           percent: 100,
@@ -291,7 +293,7 @@ describe('SettingsView', () => {
     });
     expect(runtimeProgress).toHaveAttribute('aria-valuenow', '100');
     expect(
-      screen.getByText('Verifying llama-server-b11361-cuda.zip (SHA-256)...')
+      screen.getByText('Verifying llama-server-b13368-cuda.zip (SHA-256)...')
     ).toBeInTheDocument();
 
     const cancelButtons = screen.getAllByRole('button', { name: 'Cancel Download' });
@@ -309,7 +311,7 @@ describe('SettingsView', () => {
     const vlmDownloading = {
       target: 'vlm_model' as const,
       stage: 'Downloading PaddleOCR-VL',
-      current_file: 'PaddleOCR-VL-1.6-Q4_K_M.gguf',
+      current_file: 'PaddleOCR-VL-1.8-GGUF.gguf',
       bytes_downloaded: 524288,
       total_bytes: 1048576,
       percent: 50,
@@ -318,8 +320,8 @@ describe('SettingsView', () => {
     };
     const runtimeVerifying = {
       target: 'runtime' as const,
-      stage: 'Verifying llama-server-b11361-cuda.zip (SHA-256)...',
-      current_file: 'llama-server-b11361-cuda.zip',
+      stage: 'Verifying llama-server-b13368-cuda.zip (SHA-256)...',
+      current_file: 'llama-server-b13368-cuda.zip',
       bytes_downloaded: 0,
       total_bytes: 0,
       percent: 100,
@@ -392,6 +394,7 @@ describe('SettingsView', () => {
         runtime_installed: { cuda: true, vulkan: false, cpu: false },
         active_backend: 'cuda',
         vlm_installed: false,
+        vlm_corrupt: null,
         layout_installed: false,
         layout_corrupt: null,
         active_downloads: {},
@@ -400,7 +403,7 @@ describe('SettingsView', () => {
         vlm_model: {
           target: 'vlm_model',
           stage: 'Downloading PaddleOCR-VL',
-          current_file: 'PaddleOCR-VL-1.6-Q4_K_M.gguf',
+          current_file: 'PaddleOCR-VL-1.8-GGUF.gguf',
           bytes_downloaded: 524288,
           total_bytes: 1048576,
           percent: 50,
@@ -437,6 +440,7 @@ describe('SettingsView', () => {
         runtime_installed: { cuda: true, vulkan: false, cpu: false },
         active_backend: 'cuda',
         vlm_installed: false,
+        vlm_corrupt: null,
         layout_installed: false,
         layout_corrupt: null,
         active_downloads: {},
@@ -511,7 +515,7 @@ describe('SettingsView', () => {
 
     // Artifact cards use h3 under h2 section headings (no h2 -> h4 skip)
     const runtimeHeading = screen.getByRole('heading', {
-      name: 'Managed llama-server Runtime (b11361)',
+      name: 'Managed llama-server Runtime (b13368)',
     });
     expect(runtimeHeading.tagName).toBe('H3');
 
@@ -745,5 +749,45 @@ describe('SettingsView', () => {
         value: originalResizeObserver,
       });
     }
+  });
+
+  it('surfaces vlm_corrupt recovery alert and Repair VLM Model button in ManagedArtifactsSection', () => {
+    const onDownloadVlm = vi.fn();
+    renderSettings({
+      downloadSnapshot: {
+        runtime_installed: { cuda: true, vulkan: false, cpu: false },
+        active_backend: 'cuda',
+        vlm_installed: false,
+        vlm_corrupt: 'SHA-256 mismatch for PaddleOCR-VL-1.8-GGUF.gguf',
+        layout_installed: false,
+        layout_corrupt: null,
+        active_downloads: {},
+      },
+      onDownloadVlm,
+    });
+
+    expect(screen.getByText('Corrupt (Repair Required)')).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'SHA-256 mismatch for PaddleOCR-VL-1.8-GGUF.gguf'
+    );
+    const repairBtn = screen.getByRole('button', { name: 'Repair VLM Model' });
+    fireEvent.click(repairBtn);
+    expect(onDownloadVlm).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders Status Unavailable and Retry button when downloadSnapshot is null', () => {
+    const onRetryDownloads = vi.fn();
+    renderSettings({
+      downloadSnapshot: null,
+      onRetryDownloads,
+    });
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/could not check installed model status/i);
+    expect(screen.getAllByText('Status Unavailable')).toHaveLength(3);
+    expect(screen.queryByText('Not Installed')).toBeNull();
+
+    fireEvent.click(within(alert).getByRole('button', { name: /retry/i }));
+    expect(onRetryDownloads).toHaveBeenCalledTimes(1);
   });
 });

@@ -26,6 +26,7 @@ interface ArtifactDownloadCardProps {
   statusBadge: React.ReactNode;
   metadata?: React.ReactNode;
   corruptNotice?: string | null;
+  corruptHint?: string;
   error?: string;
   progress?: DownloadProgressEvent;
   speedBps?: number;
@@ -43,6 +44,7 @@ const ArtifactDownloadCard: React.FC<ArtifactDownloadCardProps> = ({
   statusBadge,
   metadata,
   corruptNotice,
+  corruptHint = 'Re-download to repair the local model weights.',
   error,
   progress,
   speedBps,
@@ -88,9 +90,7 @@ const ArtifactDownloadCard: React.FC<ArtifactDownloadCardProps> = ({
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#fcd34d]" aria-hidden="true" />
           <div className="min-w-0">
             <span className="font-semibold block">Corrupt model detected: {corruptNotice}</span>
-            <span className="text-[#E5E5E5]/85">
-              Re-download to repair the local ONNX layout model.
-            </span>
+            <span className="text-[#E5E5E5]/85">{corruptHint}</span>
           </div>
         </div>
       )}
@@ -172,6 +172,7 @@ export interface ManagedArtifactsSectionProps {
   onDownloadVlm: () => void;
   onDownloadLayout: () => void;
   onCancelDownload: (target: DownloadTarget) => void;
+  onRetryStatus?: () => void;
 }
 
 export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = ({
@@ -186,13 +187,23 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
   onDownloadVlm,
   onDownloadLayout,
   onCancelDownload,
+  onRetryStatus,
 }) => {
+  const isStatusUnavailable = downloadSnapshot === null;
   const runtimeInstalled = Boolean(downloadSnapshot?.runtime_installed?.[selectedBackend]);
+  const vlmCorrupt = downloadSnapshot?.vlm_corrupt ?? null;
   const vlmInstalled = Boolean(downloadSnapshot?.vlm_installed);
   const layoutInstalled = Boolean(downloadSnapshot?.layout_installed);
   const layoutCorrupt = downloadSnapshot?.layout_corrupt ?? null;
 
   const expectedRuntimePath = `%LOCALAPPDATA%\\AksaraSight\\runtimes\\llama-cpp\\${PINNED_ARTIFACTS.runtime.version}-${selectedBackend}\\llama-server.exe`;
+
+  const statusUnavailableBadge = (
+    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-white/[0.06] text-[#A6A6A6] border border-white/[0.08]">
+      <AlertTriangle className="w-3.5 h-3.5 text-[#A6A6A6]" aria-hidden="true" />
+      Status Unavailable
+    </span>
+  );
 
   return (
     <section className="space-y-2.5" aria-label="Managed Runtime and Model Downloads">
@@ -205,13 +216,36 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
         </p>
       </div>
 
+      {isStatusUnavailable && (
+        <div
+          role="alert"
+          className="p-3 bg-amber-400/10 border border-amber-500/25 text-[#fcd34d] rounded-xl text-xs flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>Could not check installed model status.</span>
+          </div>
+          {onRetryStatus && (
+            <button
+              type="button"
+              onClick={onRetryStatus}
+              className="h-7 px-2.5 rounded-lg bg-[#1E1E1E] hover:bg-white/[0.08] text-[#F3F3F3] text-xs font-medium shrink-0 cursor-pointer transition-colors focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:outline-none"
+            >
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="bg-[#121212] rounded-xl border border-white/[0.06] divide-y divide-white/[0.06]">
         <ArtifactDownloadCard
           icon={<Cpu className="w-4 h-4 text-[#93C5FD] shrink-0" aria-hidden="true" />}
           title={PINNED_ARTIFACTS.runtime.managedTitle}
           description={`Pinned llama.cpp inference binary for ${selectedBackend.toUpperCase()} execution`}
           statusBadge={
-            runtimeInstalled ? (
+            isStatusUnavailable ? (
+              statusUnavailableBadge
+            ) : runtimeInstalled ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#78c697]/15 text-[#78c697] border border-[#78c697]/25">
                 <CheckCircle2 className="w-3.5 h-3.5 text-[#78c697]" aria-hidden="true" />
                 Installed (Verified)
@@ -293,7 +327,14 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
           title={PINNED_ARTIFACTS.vlm.title}
           description="Offline vision-language model weights required for local OCR inference"
           statusBadge={
-            vlmInstalled ? (
+            isStatusUnavailable ? (
+              statusUnavailableBadge
+            ) : vlmCorrupt ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-red-500/15 text-[#e58383] border border-red-500/25">
+                <AlertTriangle className="w-3.5 h-3.5 text-[#e58383]" aria-hidden="true" />
+                Corrupt (Repair Required)
+              </span>
+            ) : vlmInstalled ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-[#78c697]/15 text-[#78c697] border border-[#78c697]/25">
                 <CheckCircle2 className="w-3.5 h-3.5 text-[#78c697]" aria-hidden="true" />
                 Installed (Verified)
@@ -330,6 +371,8 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
               </div>
             </div>
           }
+          corruptNotice={vlmCorrupt}
+          corruptHint="Re-download to repair the local GGUF vision-language model."
           error={errorByTarget.vlm_model}
           progress={progressByTarget.vlm_model}
           speedBps={speedByTarget.vlm_model}
@@ -337,7 +380,11 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
           target="vlm_model"
           onCancel={onCancelDownload}
           footerStatus={
-            vlmInstalled ? (
+            vlmCorrupt ? (
+              <span className="text-[#fcd34d] font-medium">
+                Existing VLM weights failed validation and must be repaired.
+              </span>
+            ) : vlmInstalled ? (
               <span className="inline-flex items-center gap-1.5 text-[#78c697] font-medium">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                 <span>Model verified and ready for offline OCR inference.</span>
@@ -352,12 +399,12 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
               onClick={onDownloadVlm}
               disabled={Boolean(startingByTarget.vlm_model)}
               className={`inline-flex items-center gap-1.5 h-8 px-3.5 rounded-lg text-xs active:scale-[0.98] transition-colors duration-150 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[#121212] focus-visible:outline-none ${
-                vlmInstalled
-                  ? 'font-medium text-[#E5E5E5] hover:bg-white/[0.06]'
-                  : 'font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
+                vlmCorrupt || !vlmInstalled
+                  ? 'font-semibold bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
+                  : 'font-medium text-[#E5E5E5] hover:bg-white/[0.06]'
               }`}
             >
-              {vlmInstalled ? (
+              {vlmInstalled && !vlmCorrupt ? (
                 <>
                   <CheckCircle2 className="w-3.5 h-3.5 text-white/60" aria-hidden="true" />
                   <span>Verify / Repair</span>
@@ -365,7 +412,7 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
               ) : (
                 <>
                   <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Download Pinned Model</span>
+                  <span>{vlmCorrupt ? 'Repair VLM Model' : 'Download Pinned Model'}</span>
                 </>
               )}
             </button>
@@ -377,7 +424,9 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
           title={PINNED_ARTIFACTS.layout.title}
           description="Optional ONNX layout detector for multi-column, table, and formula region routing"
           statusBadge={
-            layoutCorrupt ? (
+            isStatusUnavailable ? (
+              statusUnavailableBadge
+            ) : layoutCorrupt ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-red-500/15 text-[#e58383] border border-red-500/25">
                 <AlertTriangle className="w-3.5 h-3.5 text-[#e58383]" aria-hidden="true" />
                 Corrupt (Repair Required)
@@ -420,10 +469,11 @@ export const ManagedArtifactsSection: React.FC<ManagedArtifactsSectionProps> = (
             </div>
           }
           corruptNotice={layoutCorrupt}
+          corruptHint="Re-download to repair the local ONNX layout model."
           error={errorByTarget.layout_model}
           progress={progressByTarget.layout_model}
           speedBps={speedByTarget.layout_model}
-          progressAriaLabel="PP-DocLayoutV3 ONNX download progress"
+          progressAriaLabel={`${PINNED_ARTIFACTS.layout.title} download progress`}
           target="layout_model"
           onCancel={onCancelDownload}
           footerStatus={

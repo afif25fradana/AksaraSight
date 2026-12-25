@@ -125,15 +125,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const status = serverStatus?.status ?? 'OFFLINE';
   const cfg = STATUS_CONFIG[status] ?? STATUS_CONFIG.OFFLINE;
   const isServerRunning = status === 'READY';
-  const isStarting = status === 'STARTING' || (!isServerRunning && isTransitioning);
-  const isStopping = isServerRunning && isTransitioning;
+  const isStoppable = isServerRunning || status === 'STARTING';
+  const isStarting = !isStoppable && isTransitioning;
+  const isStopping = isStoppable && isTransitioning;
   const engineButtonDisabled = isStarting || isStopping || isExtracting;
 
   let engineButtonText = 'Start';
   let engineButtonAriaLabel = 'Start Engine';
   let engineButtonTitle = 'Start local llama-server backend';
 
-  if (isServerRunning) {
+  if (isStoppable) {
     if (isExtracting) {
       engineButtonText = 'Stop';
       engineButtonAriaLabel = 'Stop Engine (Disabled - Extraction in progress)';
@@ -443,14 +444,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
             } ${
               engineButtonDisabled
                 ? 'text-white/30 cursor-not-allowed'
-                : isServerRunning
+                : isStoppable
                   ? 'text-white/60 hover:text-red-300 hover:bg-white/[0.06] cursor-pointer'
                   : 'text-[#E5E5E5] hover:text-white hover:underline hover:bg-white/[0.06] cursor-pointer'
             }`}
           >
             {isStarting || isStopping ? (
               <RefreshCw className="w-3 h-3 animate-spin shrink-0" aria-hidden="true" />
-            ) : isServerRunning ? (
+            ) : isStoppable ? (
               <Square className="w-2.5 h-2.5 fill-current shrink-0" aria-hidden="true" />
             ) : (
               <Play className="w-2.5 h-2.5 fill-current shrink-0" aria-hidden="true" />

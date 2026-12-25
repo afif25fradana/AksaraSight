@@ -82,6 +82,7 @@ function makeSnapshot(overrides: Partial<DownloadSnapshot> = {}): DownloadSnapsh
     runtime_installed: { cuda: false, vulkan: false, cpu: false },
     active_backend: 'cuda',
     vlm_installed: false,
+    vlm_corrupt: null,
     layout_installed: false,
     layout_corrupt: null,
     active_downloads: {},

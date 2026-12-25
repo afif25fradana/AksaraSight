@@ -610,7 +610,42 @@ describe('Workspace Components', () => {
     expect(onToggleCollapse).toHaveBeenCalledTimes(1);
     document.body.removeChild(input);
 
-    // STARTING state
+    // STARTING state: Stop button is enabled when not transitioning, disabled when stopping
+    rerender(
+      <Sidebar
+        activeTab="workspace"
+        isCollapsed={true}
+        documents={docs}
+        selectedDocId={null}
+        serverStatus={{
+          status: 'STARTING',
+          message: 'Starting...',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: null,
+          recent_logs: [],
+        }}
+        backend="cuda"
+        isExtracting={false}
+        isTransitioning={false}
+        onSelectTab={onSelectTab}
+        onToggleCollapse={onToggleCollapse}
+        onNewDocument={onNewDocument}
+        onSelectDoc={onSelectDoc}
+        onClearFinished={onClearFinished}
+        onRetryDoc={onRetryDoc}
+        onRemoveDoc={onRemoveDoc}
+        onCancelWait={onCancelWait}
+        onToggleServer={onToggleServer}
+        onOpenLogsFolder={onOpenLogsFolder}
+      />
+    );
+    expect(screen.queryByText('Recents')).toBeNull();
+    expect(screen.getByRole('button', { name: 'New document' })).toBeInTheDocument();
+    const stopStartingBtn = screen.getByRole('button', { name: 'Stop Engine' });
+    expect(stopStartingBtn).toBeEnabled();
+    fireEvent.click(stopStartingBtn);
+    expect(onToggleServer).toHaveBeenCalledTimes(1);
+
     rerender(
       <Sidebar
         activeTab="workspace"
@@ -639,9 +674,7 @@ describe('Workspace Components', () => {
         onOpenLogsFolder={onOpenLogsFolder}
       />
     );
-    expect(screen.queryByText('Recents')).toBeNull();
-    expect(screen.getByRole('button', { name: 'New document' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Starting Engine' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Stopping Engine' })).toBeDisabled();
 
     // READY stopping state + ERROR message tooltip
     rerender(
@@ -1272,6 +1305,7 @@ describe('Workspace Components', () => {
             runtime_installed: { cuda: true, vulkan: false, cpu: false },
             active_backend: 'cuda',
             vlm_installed: true,
+            vlm_corrupt: null,
             layout_installed: true,
             layout_corrupt: null,
             active_downloads: {},

@@ -58,6 +58,7 @@ impl AppState {
         };
         let initial_endpoint = loaded.local_endpoint();
         let http_client = reqwest::Client::builder()
+            .https_only(true)
             .build()
             .expect("reqwest http client");
 

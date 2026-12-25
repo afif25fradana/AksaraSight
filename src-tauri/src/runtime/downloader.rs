@@ -1,5 +1,5 @@
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT, RANGE, USER_AGENT};
+use reqwest::header::{ACCEPT, CONTENT_RANGE, RANGE, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -13,11 +13,12 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::constants::{
-    LAYOUT_MODEL_FILENAME, LAYOUT_MODEL_SHA256, LAYOUT_MODEL_SIZE_BYTES, LLAMA_GITHUB_API_TAG_URL,
+    LAYOUT_DISPLAY_NAME, LAYOUT_MODEL_FILENAME, LAYOUT_MODEL_SHA256, LAYOUT_MODEL_SIZE_BYTES,
     PINNED_LAYOUT_REPO, PINNED_LAYOUT_REVISION, PINNED_LLAMA_BUILD, PINNED_RUNTIME_HASHES,
-    PINNED_VLM_REPO, PINNED_VLM_REVISION, REQUIRED_EXTRA_DISK_BYTES, VLM_MMPROJ_FILENAME,
-    VLM_MMPROJ_SHA256, VLM_MMPROJ_SIZE_BYTES, VLM_MODEL_FILENAME, VLM_MODEL_SHA256,
-    VLM_MODEL_SIZE_BYTES, huggingface_resolve_url, layout_models_dir, runtimes_base_dir,
+    PINNED_RUNTIME_SIZES, PINNED_VLM_REPO, PINNED_VLM_REVISION, REQUIRED_EXTRA_DISK_BYTES,
+    RUNTIME_MIN_DISK_BYTES, VLM_DISPLAY_NAME, VLM_MMPROJ_FILENAME, VLM_MMPROJ_SHA256,
+    VLM_MMPROJ_SIZE_BYTES, VLM_MODEL_FILENAME, VLM_MODEL_SHA256, VLM_MODEL_SIZE_BYTES,
+    huggingface_resolve_url, layout_models_dir, llama_github_api_tag_url, runtimes_base_dir,
     vlm_models_dir,
 };
 use crate::settings::BackendKind;
@@ -109,6 +110,13 @@ pub fn pinned_runtime_hash(asset_name: &str) -> Option<&'static str> {
         .map(|(_, hash)| *hash)
 }
 
+pub fn pinned_runtime_size(asset_name: &str) -> Option<u64> {
+    PINNED_RUNTIME_SIZES
+        .iter()
+        .find(|(name, _)| *name == asset_name)
+        .map(|(_, size)| *size)
+}
+
 fn compute_sha256_inner(
     path: &Path,
     cancel: Option<&CancellationToken>,
@@ -151,8 +159,8 @@ pub async fn compute_sha256_cancellable(
         })?
 }
 
-pub fn is_runtime_installed(tag: &str, backend: BackendKind) -> bool {
-    let dir = runtime_dir(tag, backend);
+pub fn is_runtime_installed_in(base_dir: &Path, tag: &str, backend: BackendKind) -> bool {
+    let dir = base_dir.join(format!("{}-{}", tag.trim(), backend.as_str()));
     let manifest_path = dir.join("manifest.json");
     let exe_path = dir.join("llama-server.exe");
     if !dir.is_dir() || !manifest_path.is_file() || !exe_path.is_file() {
@@ -165,6 +173,10 @@ pub fn is_runtime_installed(tag: &str, backend: BackendKind) -> bool {
         return false;
     };
     manifest.tag == tag.trim() && manifest.backend == backend.as_str()
+}
+
+pub fn is_runtime_installed(tag: &str, backend: BackendKind) -> bool {
+    is_runtime_installed_in(&runtimes_base_dir(), tag, backend)
 }
 
 pub fn get_installed_runtime_path(tag: &str, backend: BackendKind) -> Option<PathBuf> {
@@ -200,11 +212,13 @@ pub fn get_local_vlm_model_paths(
     ];
 
     let mut any_missing = false;
+    let mut any_present = false;
     for (path, filename, expected_size, expected_sha) in specs {
         if !path.exists() {
             any_missing = true;
             continue;
         }
+        any_present = true;
         if !path.is_file() {
             return Err(DownloaderError::Integrity {
                 file: filename.to_string(),
@@ -230,6 +244,13 @@ pub fn get_local_vlm_model_paths(
     }
 
     if any_missing {
+        if any_present {
+            return Err(DownloaderError::Integrity {
+                file: VLM_DISPLAY_NAME.to_string(),
+                reason: "Incomplete VLM model files (one or more required files missing)"
+                    .to_string(),
+            });
+        }
         return Ok(None);
     }
     Ok(Some((model_path, mmproj_path)))
@@ -298,7 +319,13 @@ pub fn check_available_disk_space(dir: &Path, required_bytes: u64) -> Result<(),
                 std::ptr::null_mut(),
             )
         };
-        if ok != 0 && free_bytes < required_bytes {
+        if ok == 0 {
+            tracing::warn!(
+                "GetDiskFreeSpaceExW failed for '{}': {}",
+                dir.display(),
+                std::io::Error::last_os_error()
+            );
+        } else if free_bytes < required_bytes {
             return Err(DownloaderError::InsufficientDiskSpace {
                 available: free_bytes,
                 required: required_bytes,
@@ -485,37 +512,38 @@ pub fn verify_digest_contract(
     api_digest: Option<&str>,
     pinned_hex: Option<&str>,
 ) -> Result<(), DownloaderError> {
-    let api_clean = api_digest.map(|d| {
-        d.split(':')
-            .next_back()
-            .unwrap_or(d)
-            .trim()
-            .to_ascii_lowercase()
-    });
-    let pinned_clean = pinned_hex.map(|h| h.trim().to_ascii_lowercase());
-
-    if let (Some(api_h), Some(pin_h)) = (&api_clean, &pinned_clean)
-        && api_h != pin_h
-    {
-        return Err(DownloaderError::Integrity {
-            file: asset_name.to_string(),
-            reason: format!(
-                "Digest mismatch between API digest ({api_h}) and pinned hash ({pin_h})"
-            ),
-        });
-    }
-
-    let expected = pinned_clean
-        .or(api_clean)
+    let pin_h = pinned_hex
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
         .ok_or_else(|| DownloaderError::Integrity {
             file: asset_name.to_string(),
-            reason: "No authoritative SHA-256 digest available (fail-closed)".to_string(),
+            reason: "No pinned SHA-256 digest available (fail-closed)".to_string(),
         })?;
 
-    if !computed_hex.eq_ignore_ascii_case(&expected) {
+    if let Some(raw_api) = api_digest {
+        let api_h = raw_api
+            .trim()
+            .strip_prefix("sha256:")
+            .ok_or_else(|| DownloaderError::Integrity {
+                file: asset_name.to_string(),
+                reason: format!("API digest missing required 'sha256:' prefix: {raw_api}"),
+            })?
+            .trim()
+            .to_ascii_lowercase();
+        if api_h != pin_h {
+            return Err(DownloaderError::Integrity {
+                file: asset_name.to_string(),
+                reason: format!(
+                    "Digest mismatch between API digest ({api_h}) and pinned hash ({pin_h})"
+                ),
+            });
+        }
+    }
+
+    if !computed_hex.eq_ignore_ascii_case(&pin_h) {
         return Err(DownloaderError::Integrity {
             file: asset_name.to_string(),
-            reason: format!("SHA-256 mismatch: expected {expected}, got {computed_hex}"),
+            reason: format!("SHA-256 mismatch: expected {pin_h}, got {computed_hex}"),
         });
     }
     Ok(())
@@ -526,7 +554,8 @@ pub async fn fetch_release_assets_metadata(
     api_url: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<HashMap<String, ReleaseAssetInfo>, DownloaderError> {
-    let url = api_url.unwrap_or(LLAMA_GITHUB_API_TAG_URL);
+    let default_url = llama_github_api_tag_url();
+    let url = api_url.unwrap_or(default_url.as_str());
     let req = client
         .get(url)
         .header(USER_AGENT, "AksaraSight-Local-Desktop")
@@ -627,6 +656,29 @@ where
     .await
 }
 
+fn parse_content_range_start(header_val: &str) -> Option<u64> {
+    let range_spec = header_val.trim().strip_prefix("bytes ")?;
+    let (bounds, _total) = range_spec.split_once('/')?;
+    let (start_str, _end_str) = bounds.split_once('-')?;
+    start_str.trim().parse::<u64>().ok()
+}
+
+fn valid_part_bytes(dest_file: &Path, filename: &str, expected_size: u64) -> u64 {
+    let part_file = dest_file.with_file_name(format!("{filename}.part"));
+    if !part_file.is_file() {
+        return 0;
+    }
+    let Ok(meta) = fs::metadata(&part_file) else {
+        return 0;
+    };
+    let len = meta.len();
+    if expected_size == 0 || len < expected_size {
+        len
+    } else {
+        0
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_file_resumable_with_stall_timeout<F>(
     client: &reqwest::Client,
@@ -714,6 +766,20 @@ where
 
     let status = resp.status();
     let append_mode = if status.as_u16() == 206 {
+        let range_hdr = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok());
+        let Some(range_start) = range_hdr.and_then(parse_content_range_start) else {
+            return Err(DownloaderError::Network(format!(
+                "HTTP 206 missing or invalid Content-Range header for {filename}"
+            )));
+        };
+        if existing_bytes == 0 || range_start != existing_bytes {
+            return Err(DownloaderError::Network(format!(
+                "HTTP 206 Content-Range start ({range_start}) does not match requested offset ({existing_bytes}) for {filename}"
+            )));
+        }
         true
     } else if status.is_success() {
         existing_bytes = 0;
@@ -768,8 +834,19 @@ where
                 };
                 match chunk {
                     Some(Ok(bytes)) => {
+                        let next_downloaded = downloaded.saturating_add(bytes.len() as u64);
+                        if expected_size > 0 && next_downloaded > expected_size {
+                            drop(async_file);
+                            let _ = fs::remove_file(&part_file);
+                            return Err(DownloaderError::Integrity {
+                                file: filename.to_string(),
+                                reason: format!(
+                                    "Download exceeded expected size ({expected_size} bytes)"
+                                ),
+                            });
+                        }
                         async_file.write_all(&bytes).await?;
-                        downloaded += bytes.len() as u64;
+                        downloaded = next_downloaded;
                         on_progress(DownloadPhase::Downloading, downloaded, total_bytes);
                     }
                     Some(Err(e)) => {
@@ -783,6 +860,12 @@ where
     async_file.flush().await?;
     drop(async_file);
 
+    if expected_size > 0 && downloaded < expected_size {
+        return Err(DownloaderError::Network(format!(
+            "Download ended early for {filename}: received {downloaded} of {expected_size} bytes"
+        )));
+    }
+
     on_progress(DownloadPhase::Verifying, downloaded, total_bytes);
     let computed = compute_sha256_cancellable(part_file.to_path_buf(), cancel.clone()).await?;
     if let Err(err) = verify_digest_contract(filename, &computed, api_digest, expected_sha256) {
@@ -790,9 +873,7 @@ where
         return Err(err);
     }
 
-    if dest_file.exists() {
-        let _ = fs::remove_file(dest_file);
-    }
+    // Rust std::fs::rename on Windows uses MoveFileExW(MOVEFILE_REPLACE_EXISTING) atomically.
     fs::rename(&part_file, dest_file)?;
     Ok(dest_file.to_path_buf())
 }
@@ -810,7 +891,7 @@ where
         huggingface_resolve_url(PINNED_VLM_REPO, PINNED_VLM_REVISION, VLM_MODEL_FILENAME);
     let mmproj_url =
         huggingface_resolve_url(PINNED_VLM_REPO, PINNED_VLM_REVISION, VLM_MMPROJ_FILENAME);
-    download_vlm_models_with_spec(
+    let result = download_vlm_models_with_spec(
         client,
         dest_dir,
         [
@@ -832,7 +913,11 @@ where
         cancel,
         on_progress,
     )
-    .await
+    .await?;
+    if let Some(models_parent) = dest_dir.parent() {
+        cleanup_legacy_allowlist(models_parent, LEGACY_VLM_ENTRIES, None);
+    }
+    Ok(result)
 }
 
 pub async fn download_layout_model<F>(
@@ -905,10 +990,10 @@ where
                 already_verified = true;
             } else {
                 fs::remove_file(&dest)?;
-                remaining_bytes += size;
+                remaining_bytes += size.saturating_sub(valid_part_bytes(&dest, name, size));
             }
         } else {
-            remaining_bytes += size;
+            remaining_bytes += size.saturating_sub(valid_part_bytes(&dest, name, size));
         }
         statuses.push((name, size, sha, url, dest, already_verified));
     }
@@ -1013,7 +1098,9 @@ where
         fs::remove_file(&dest)?;
     }
 
-    disk_check(dest_dir, expected_size + extra_disk_bytes)?;
+    let needed_bytes =
+        expected_size.saturating_sub(valid_part_bytes(&dest, filename, expected_size));
+    disk_check(dest_dir, needed_bytes + extra_disk_bytes)?;
     download_file_resumable(
         client,
         url,
@@ -1030,7 +1117,7 @@ where
                 0.0
             };
             let stage = match phase {
-                DownloadPhase::Downloading => "Downloading PP-DocLayoutV3 ONNX".to_string(),
+                DownloadPhase::Downloading => format!("Downloading {LAYOUT_DISPLAY_NAME}"),
                 DownloadPhase::Verifying => format!("Verifying {filename} (SHA-256)..."),
             };
             on_progress(DownloadProgress {
@@ -1046,14 +1133,90 @@ where
     .await
 }
 
-fn remove_path_if_exists(path: &Path) -> Result<(), std::io::Error> {
-    if !path.exists() {
-        return Ok(());
+const LEGACY_VLM_ENTRIES: &[&str] = &["paddleocr-vl-1.6", "paddleocr-vl-1.6.backup"];
+const LEGACY_RUNTIME_ENTRIES: &[&str] = &[
+    "b11361-cuda",
+    "b11361-cuda.backup",
+    "b11361-vulkan",
+    "b11361-vulkan.backup",
+    "b11361-cpu",
+    "b11361-cpu.backup",
+];
+const LEGACY_RUNTIME_STAGING_PREFIX: &str = "staging_b11361_";
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
     }
-    if path.is_dir() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<(), std::io::Error> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if is_reparse_or_symlink(&meta) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "Refusing to remove symlink or reparse point '{}'",
+                path.display()
+            ),
+        ));
+    }
+    if meta.is_dir() {
         fs::remove_dir_all(path)
     } else {
         fs::remove_file(path)
+    }
+}
+
+pub(crate) fn cleanup_legacy_allowlist(
+    base_dir: &Path,
+    entries: &[&str],
+    staging_prefix: Option<&str>,
+) {
+    if !base_dir.is_absolute() {
+        tracing::warn!(
+            "Refusing legacy cleanup for non-absolute base directory '{}'",
+            base_dir.display()
+        );
+        return;
+    }
+    for entry in entries {
+        let target = base_dir.join(entry);
+        if let Err(err) = remove_path_if_exists(&target) {
+            tracing::warn!(
+                "Best-effort legacy cleanup skipped '{}': {err}",
+                target.display()
+            );
+        }
+    }
+    if let Some(prefix) = staging_prefix
+        && let Ok(read_dir) = fs::read_dir(base_dir)
+    {
+        for item in read_dir.flatten() {
+            let name = item.file_name();
+            if name.to_string_lossy().starts_with(prefix) {
+                let target = item.path();
+                if let Err(err) = remove_path_if_exists(&target) {
+                    tracing::warn!(
+                        "Best-effort legacy staging cleanup skipped '{}': {err}",
+                        target.display()
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1129,7 +1292,7 @@ where
         force,
         &runtimes_base_dir(),
         None,
-        pinned_runtime_hash,
+        |name| pinned_runtime_hash(name).map(str::to_string),
         validate_runtime_binary,
         cancel,
         on_progress,
@@ -1138,19 +1301,20 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn ensure_runtime_in_dir<F>(
+pub(crate) async fn ensure_runtime_in_dir<F, FHash>(
     client: &reqwest::Client,
     backend: BackendKind,
     force: bool,
     base_dir: &Path,
     api_url: Option<&str>,
-    hash_lookup: fn(&str) -> Option<&'static str>,
+    hash_lookup: FHash,
     validator: fn(&Path) -> Result<bool, DownloaderError>,
     cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<PathBuf, DownloaderError>
 where
     F: FnMut(DownloadProgress),
+    FHash: Fn(&str) -> Option<String>,
 {
     let tag = PINNED_LLAMA_BUILD;
     let final_dir = base_dir.join(format!("{tag}-{}", backend.as_str()));
@@ -1191,28 +1355,43 @@ where
 
     let required_names = resolve_asset_names(backend, tag);
     let assets = fetch_release_assets_metadata(client, api_url, cancel).await?;
+    let downloads_dir = base_dir.join("downloads");
     let mut selected = Vec::with_capacity(required_names.len());
     let mut total_bytes = 0u64;
+    let mut existing_part_bytes = 0u64;
     for name in &required_names {
         let info = assets.get(name).ok_or_else(|| {
             DownloaderError::Network(format!(
                 "Required asset '{name}' missing from release {tag}"
             ))
         })?;
-        total_bytes = total_bytes.saturating_add(info.size);
-        selected.push(info.clone());
+        let effective_size = if info.size > 0 {
+            info.size
+        } else {
+            pinned_runtime_size(name).unwrap_or(0)
+        };
+        total_bytes = total_bytes.saturating_add(effective_size);
+        let dest_archive = downloads_dir.join(&info.name);
+        existing_part_bytes = existing_part_bytes.saturating_add(valid_part_bytes(
+            &dest_archive,
+            &info.name,
+            effective_size,
+        ));
+        let mut asset_info = info.clone();
+        asset_info.size = effective_size;
+        selected.push(asset_info);
     }
 
-    let downloads_dir = base_dir.join("downloads");
     let staging_dir = base_dir.join(format!(
         "staging_{tag}_{}_{}",
         backend.as_str(),
         uuid::Uuid::new_v4().simple()
     ));
-    check_available_disk_space(
-        &downloads_dir,
-        total_bytes.saturating_mul(3).max(150 * 1024 * 1024),
-    )?;
+    let required_disk = total_bytes
+        .saturating_mul(3)
+        .max(RUNTIME_MIN_DISK_BYTES)
+        .saturating_sub(existing_part_bytes);
+    check_available_disk_space(&downloads_dir, required_disk)?;
 
     let mut downloaded_archives = Vec::new();
     let mut done_base = 0u64;
@@ -1225,7 +1404,7 @@ where
             &dest_archive,
             &asset.name,
             asset.size,
-            pinned,
+            pinned.as_deref(),
             asset.digest.as_deref(),
             cancel,
             |phase, done, _| {
@@ -1313,6 +1492,12 @@ where
     };
     if res.is_err() {
         let _ = fs::remove_dir_all(&staging_dir);
+    } else {
+        cleanup_legacy_allowlist(
+            base_dir,
+            LEGACY_RUNTIME_ENTRIES,
+            Some(LEGACY_RUNTIME_STAGING_PREFIX),
+        );
     }
     res
 }
@@ -1329,19 +1514,19 @@ mod tests {
     #[test]
     fn resolves_windows_assets_per_backend() {
         assert_eq!(
-            resolve_asset_names(BackendKind::Cuda, "b11361"),
+            resolve_asset_names(BackendKind::Cuda, PINNED_LLAMA_BUILD),
             vec![
-                "llama-b11361-bin-win-cuda-12.4-x64.zip",
+                "llama-b13368-bin-win-cuda-12.4-x64.zip",
                 "cudart-llama-bin-win-cuda-12.4-x64.zip",
             ]
         );
         assert_eq!(
-            resolve_asset_names(BackendKind::Vulkan, "b11361"),
-            vec!["llama-b11361-bin-win-vulkan-x64.zip"]
+            resolve_asset_names(BackendKind::Vulkan, PINNED_LLAMA_BUILD),
+            vec!["llama-b13368-bin-win-vulkan-x64.zip"]
         );
         assert_eq!(
-            resolve_asset_names(BackendKind::Cpu, "b11361"),
-            vec!["llama-b11361-bin-win-cpu-x64.zip"]
+            resolve_asset_names(BackendKind::Cpu, PINNED_LLAMA_BUILD),
+            vec!["llama-b13368-bin-win-cpu-x64.zip"]
         );
     }
 
@@ -1407,7 +1592,9 @@ mod tests {
             );
             let slice = &payload[10..];
             let resp = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len() - 1,
+                payload.len(),
                 slice.len()
             );
             sock.write_all(resp.as_bytes()).await.expect("write hdr");
@@ -1702,8 +1889,8 @@ mod tests {
     #[test]
     fn runtime_swap_handles_first_install_stale_backup_and_rollback() {
         let dir = tempdir().expect("tempdir");
-        let final_dir = dir.path().join("b11361-cpu");
-        let backup_dir = dir.path().join("b11361-cpu.backup");
+        let final_dir = dir.path().join("b13368-cpu");
+        let backup_dir = dir.path().join("b13368-cpu.backup");
 
         // 1. First-time install
         let s1 = dir.path().join("s1");
@@ -1821,6 +2008,8 @@ mod tests {
         let api_url = format!("http://{addr}/release");
         let always_ok = |_: &Path| Ok(true);
 
+        let pin_lookup = move |_: &str| Some(zip_sha.clone());
+
         // force = false uses installed fast-path without hitting HTTP
         let p_fast = ensure_runtime_in_dir(
             &client,
@@ -1828,7 +2017,7 @@ mod tests {
             false,
             base_dir,
             Some(&api_url),
-            |_| None,
+            &pin_lookup,
             always_ok,
             &cancel,
             |_| {},
@@ -1845,7 +2034,7 @@ mod tests {
             true,
             base_dir,
             Some(&api_url),
-            |_| None,
+            &pin_lookup,
             always_ok,
             &cancel,
             |_| {},
@@ -1951,7 +2140,459 @@ mod tests {
         ));
 
         assert!(pinned_runtime_hash("unknown-asset.zip").is_none());
-        let known = pinned_runtime_hash("llama-b11361-bin-win-cpu-x64.zip").expect("known hash");
+        let known = pinned_runtime_hash("llama-b13368-bin-win-cpu-x64.zip").expect("known hash");
         assert_eq!(known.len(), 64);
+    }
+
+    #[test]
+    fn verify_digest_contract_fails_closed_without_pin_and_requires_sha256_prefix() {
+        let tofu_attempt = verify_digest_contract("foo.zip", "aaa", Some("sha256:aaa"), None);
+        assert!(
+            matches!(tofu_attempt, Err(DownloaderError::Integrity { .. })),
+            "must fail closed when pinned_hex is None, got {tofu_attempt:?}"
+        );
+
+        let bad_prefix = verify_digest_contract("foo.zip", "aaa", Some("md5:aaa"), Some("aaa"));
+        assert!(
+            matches!(bad_prefix, Err(DownloaderError::Integrity { .. })),
+            "must reject API digest without sha256: prefix, got {bad_prefix:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_download_rejects_206_range_mismatch_early_eof_and_oversize() {
+        let dir = tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+
+        // 1. HTTP 206 with mismatched Content-Range start offset
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let srv1 = tokio::spawn(async move {
+            let (mut sock, _) = listener1.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/20\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let dest1 = dir.path().join("mismatch.bin");
+        let part1 = dir.path().join("mismatch.bin.part");
+        fs::write(&part1, b"01234").unwrap();
+        let err1 = download_file_resumable_with_stall_timeout(
+            &client,
+            &format!("http://{addr1}/mismatch.bin"),
+            &dest1,
+            "mismatch.bin",
+            20,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            None,
+            Duration::from_secs(2),
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        srv1.await.unwrap();
+        assert!(
+            matches!(err1, DownloaderError::Network(_)),
+            "expected Network error on 206 Content-Range mismatch, got {err1:?}"
+        );
+
+        // 2. Clean early EOF returns Network and preserves .part
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let dest2 = dir.path().join("early.bin");
+        let part2 = dir.path().join("early.bin.part");
+        let err2 = download_file_resumable_with_stall_timeout(
+            &client,
+            &format!("http://{addr2}/early.bin"),
+            &dest2,
+            "early.bin",
+            20,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            None,
+            Duration::from_secs(2),
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        srv2.await.unwrap();
+        assert!(
+            matches!(err2, DownloaderError::Network(_)),
+            "expected Network error on early EOF, got {err2:?}"
+        );
+        assert_eq!(fs::read(&part2).unwrap(), b"hello");
+
+        // 3. Oversize stream aborts mid-stream
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let srv3 = tokio::spawn(async move {
+            let (mut sock, _) = listener3.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: close\r\n\r\n012345678901234567890123456789";
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let dest3 = dir.path().join("oversize.bin");
+        let err3 = download_file_resumable_with_stall_timeout(
+            &client,
+            &format!("http://{addr3}/oversize.bin"),
+            &dest3,
+            "oversize.bin",
+            10,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            None,
+            Duration::from_secs(2),
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        srv3.await.unwrap();
+        assert!(
+            matches!(err3, DownloaderError::Integrity { ref reason, .. } if reason.contains("exceeded expected size")),
+            "expected Integrity oversize abort, got {err3:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_download_recovers_from_http_416_by_restarting_cleanly() {
+        let payload = b"fresh-full-payload-after-416";
+        let expected_sha: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Request 1: Range request -> 416 Range Not Satisfiable
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n1 = s1.read(&mut buf).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf[..n1]).to_ascii_lowercase();
+            assert!(req1.contains("range: bytes=5-"));
+            s1.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+
+            // Request 2: Clean GET without Range -> 200 OK
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n2 = s2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n2]).to_ascii_lowercase();
+            assert!(!req2.contains("range:"));
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            s2.write_all(hdr.as_bytes()).await.unwrap();
+            s2.write_all(payload).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("r416.bin");
+        let part = dir.path().join("r416.bin.part");
+        fs::write(&part, b"stale").unwrap();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let placed = download_file_resumable(
+            &client,
+            &format!("http://{addr}/r416.bin"),
+            &dest,
+            "r416.bin",
+            payload.len() as u64,
+            Some(&expected_sha),
+            None,
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .expect("416 should reset .part and succeed");
+
+        srv.await.unwrap();
+        assert_eq!(fs::read(placed).unwrap(), payload);
+        assert!(!part.exists());
+    }
+
+    #[tokio::test]
+    async fn ensure_runtime_cuda_extracts_both_zips_and_cleans_legacy_b11361_dirs() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+
+        // Seed legacy b11361 runtime + staging dirs that should be cleaned after swap
+        fs::create_dir_all(base_dir.join("b11361-cuda")).unwrap();
+        fs::write(base_dir.join("b11361-cuda").join("old.dll"), b"old").unwrap();
+        fs::create_dir_all(base_dir.join("staging_b11361_cuda_deadbeef")).unwrap();
+
+        let make_zip = |filename: &str, content: &[u8]| -> (Vec<u8>, String) {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cursor);
+                zw.start_file(filename, SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(content).unwrap();
+                zw.finish().unwrap();
+            }
+            let bytes = cursor.into_inner();
+            let sha = Sha256::digest(&bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            (bytes, sha)
+        };
+
+        let (llama_zip, llama_sha) = make_zip("llama-server.exe", b"cuda-server-exe");
+        let (cudart_zip, cudart_sha) = make_zip("cudart64_12.dll", b"cudart-dll");
+        let names = resolve_asset_names(BackendKind::Cuda, PINNED_LLAMA_BUILD);
+        let llama_name = names[0].clone();
+        let cudart_name = names[1].clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let llama_zip_srv = llama_zip.clone();
+        let cudart_zip_srv = cudart_zip.clone();
+        let llama_name_srv = llama_name.clone();
+        let cudart_name_srv = cudart_name.clone();
+        let llama_sha_srv = llama_sha.clone();
+        let cudart_sha_srv = cudart_sha.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /release") {
+                    let body = serde_json::json!({
+                        "assets": [
+                            {
+                                "name": llama_name_srv,
+                                "browser_download_url": format!("http://{addr}/llama.zip"),
+                                "size": llama_zip_srv.len(),
+                                "digest": format!("sha256:{llama_sha_srv}"),
+                            },
+                            {
+                                "name": cudart_name_srv,
+                                "browser_download_url": format!("http://{addr}/cudart.zip"),
+                                "size": cudart_zip_srv.len(),
+                                "digest": format!("sha256:{cudart_sha_srv}"),
+                            }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if req.starts_with("GET /llama.zip") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        llama_zip_srv.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&llama_zip_srv).await.unwrap();
+                } else if req.starts_with("GET /cudart.zip") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        cudart_zip_srv.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&cudart_zip_srv).await.unwrap();
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let api_url = format!("http://{addr}/release");
+        let pin_lookup = move |name: &str| {
+            if name == llama_name {
+                Some(llama_sha.clone())
+            } else if name == cudart_name {
+                Some(cudart_sha.clone())
+            } else {
+                None
+            }
+        };
+
+        let exe = ensure_runtime_in_dir(
+            &client,
+            BackendKind::Cuda,
+            true,
+            base_dir,
+            Some(&api_url),
+            pin_lookup,
+            |_| Ok(true),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("2-zip CUDA install should succeed");
+
+        srv.await.unwrap();
+        let final_dir = exe.parent().unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"cuda-server-exe");
+        assert_eq!(
+            fs::read(final_dir.join("cudart64_12.dll")).unwrap(),
+            b"cudart-dll"
+        );
+        assert!(!base_dir.join("b11361-cuda").exists());
+        assert!(!base_dir.join("staging_b11361_cuda_deadbeef").exists());
+    }
+
+    #[test]
+    fn legacy_cleanup_refuses_relative_base_and_reparse_points_and_preserves_layout() {
+        // 1. Relative base_dir must be a safe no-op
+        cleanup_legacy_allowlist(
+            Path::new("relative_dir_do_not_touch"),
+            LEGACY_VLM_ENTRIES,
+            None,
+        );
+
+        // 2. Absolute base_dir cleans allowlisted legacy VLM dir while preserving pp-doclayout-v3
+        let dir = tempdir().unwrap();
+        let legacy_vlm = dir.path().join("paddleocr-vl-1.6");
+        let layout_dir = dir.path().join("pp-doclayout-v3");
+        fs::create_dir_all(&legacy_vlm).unwrap();
+        fs::write(legacy_vlm.join("old.gguf"), b"old").unwrap();
+        fs::create_dir_all(&layout_dir).unwrap();
+        fs::write(layout_dir.join("inference.onnx"), b"keep").unwrap();
+
+        cleanup_legacy_allowlist(dir.path(), LEGACY_VLM_ENTRIES, None);
+        assert!(!legacy_vlm.exists());
+        assert!(layout_dir.join("inference.onnx").is_file());
+
+        // 3. Reparse point (Windows directory junction) must be refused and target preserved
+        #[cfg(windows)]
+        {
+            let target_dir = dir.path().join("protected_target");
+            fs::create_dir_all(&target_dir).unwrap();
+            fs::write(target_dir.join("precious.txt"), b"keep").unwrap();
+
+            let junction = dir.path().join("paddleocr-vl-1.6");
+            let status = Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &junction.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                let err = remove_path_if_exists(&junction).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+                cleanup_legacy_allowlist(dir.path(), LEGACY_VLM_ENTRIES, None);
+                assert!(target_dir.join("precious.txt").is_file());
+                // Clean up junction link itself so tempdir drops cleanly
+                let _ = fs::remove_dir(&junction);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_runtime_uses_pinned_size_fallback_when_api_returns_zero() {
+        let dir = tempdir().unwrap();
+        let base_dir = dir.path();
+
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            zw.start_file("llama-server.exe", SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"tiny-cpu-exe").unwrap();
+            zw.finish().unwrap();
+        }
+        let tiny_zip = cursor.into_inner();
+        let tiny_sha: String = Sha256::digest(&tiny_zip)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let asset_name = resolve_asset_names(BackendKind::Cpu, PINNED_LLAMA_BUILD)
+            .into_iter()
+            .next()
+            .unwrap();
+        let pinned_size = pinned_runtime_size(&asset_name).expect("pinned CPU runtime size");
+        assert!(pinned_size > tiny_zip.len() as u64);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let asset_name_srv = asset_name.clone();
+        let tiny_zip_srv = tiny_zip.clone();
+        let tiny_sha_srv = tiny_sha.clone();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("GET /release") {
+                    let body = serde_json::json!({
+                        "assets": [
+                            {
+                                "name": asset_name_srv,
+                                "browser_download_url": format!("http://{addr}/cpu.zip"),
+                                "size": 0,
+                                "digest": format!("sha256:{tiny_sha_srv}"),
+                            }
+                        ]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else if req.starts_with("GET /cpu.zip") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        tiny_zip_srv.len()
+                    );
+                    sock.write_all(hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&tiny_zip_srv).await.unwrap();
+                }
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let api_url = format!("http://{addr}/release");
+        let mut observed_totals = Vec::new();
+        let err = ensure_runtime_in_dir(
+            &client,
+            BackendKind::Cpu,
+            true,
+            base_dir,
+            Some(&api_url),
+            |name| (name == asset_name).then(|| tiny_sha.clone()),
+            |_| Ok(true),
+            &cancel,
+            |p| observed_totals.push(p.total_bytes),
+        )
+        .await
+        .unwrap_err();
+
+        srv.await.unwrap();
+        assert!(
+            matches!(err, DownloaderError::Network(ref msg) if msg.contains("Download ended early")),
+            "expected early-EOF error enforcing pinned fallback size, got {err:?}"
+        );
+        assert!(observed_totals.contains(&pinned_size));
     }
 }

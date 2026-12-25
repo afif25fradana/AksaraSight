@@ -14,6 +14,7 @@ import type {
 import { useFocusTrap } from '../../hooks/useFocusTrap';
 import { SegmentedControl } from '../common/SegmentedControl';
 import { ManagedArtifactsSection } from './ManagedArtifactsSection';
+import { PINNED_ARTIFACTS } from '../../constants/artifacts';
 
 export interface SettingsViewProps {
   settings: AppSettings;
@@ -34,6 +35,7 @@ export interface SettingsViewProps {
   onDownloadVlm: () => void;
   onDownloadLayout: () => void;
   onCancelDownload: (target: DownloadTarget) => void;
+  onRetryDownloads?: () => void;
   onOpenDataFolder: () => void;
   onOpenLogsFolder: () => void;
 }
@@ -117,6 +119,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onDownloadVlm,
   onDownloadLayout,
   onCancelDownload,
+  onRetryDownloads,
   onOpenDataFolder,
   onOpenLogsFolder,
 }) => {
@@ -532,6 +535,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             onDownloadVlm={onDownloadVlm}
             onDownloadLayout={onDownloadLayout}
             onCancelDownload={onCancelDownload}
+            onRetryStatus={onRetryDownloads}
           />
 
           <section className="space-y-2.5" aria-label="OCR Defaults">
@@ -592,7 +596,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <div className="flex items-center justify-between gap-4 px-4 sm:px-5 py-4 hover:bg-[#1E1E1E]/40 transition-colors">
                 <div className="min-w-0">
                   <h3 className="text-[13.5px] font-medium text-[#F3F3F3]">
-                    Two-Stage Layout Detection (PP-DocLayoutV3)
+                    Two-Stage Layout Detection ({PINNED_ARTIFACTS.layout.name})
                   </h3>
                   <p className="text-[12px] text-[#A6A6A6] mt-0.5">
                     Detects reading order, tables, and formulas before VLM cropping. Falls back to
@@ -603,7 +607,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   type="button"
                   role="switch"
                   aria-checked={draft.two_stage_layout}
-                  aria-label="Two-Stage Layout Detection (PP-DocLayoutV3)"
+                  aria-label={`Two-Stage Layout Detection (${PINNED_ARTIFACTS.layout.name})`}
                   onClick={() =>
                     setDraft((prev) => ({ ...prev, two_stage_layout: !prev.two_stage_layout }))
                   }

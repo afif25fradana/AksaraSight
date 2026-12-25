@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import App from '../App';
+import { SetupView } from '../components/setup/SetupView';
 import { computeTaskbarProgressState } from '../hooks/useDownloads';
 import { ProgressBarStatus, setTaskbarProgress } from '../ipc/window';
 import type { DownloadProgressEvent, DownloadSnapshot } from '../types';
@@ -60,6 +61,7 @@ function makeSnapshot(overrides: Partial<DownloadSnapshot> = {}): DownloadSnapsh
     runtime_installed: { cuda: false, vulkan: false, cpu: false },
     active_backend: 'cuda',
     vlm_installed: false,
+    vlm_corrupt: null,
     layout_installed: false,
     layout_corrupt: null,
     active_downloads: {},
@@ -70,8 +72,8 @@ function makeSnapshot(overrides: Partial<DownloadSnapshot> = {}): DownloadSnapsh
 function makeProgress(overrides: Partial<DownloadProgressEvent> = {}): DownloadProgressEvent {
   return {
     target: 'runtime',
-    stage: 'Downloading llama-b11361-bin-win-cuda-12.4-x64.zip',
-    current_file: 'llama-b11361-bin-win-cuda-12.4-x64.zip',
+    stage: 'Downloading llama-b13368-bin-win-cuda-12.4-x64.zip',
+    current_file: 'llama-b13368-bin-win-cuda-12.4-x64.zip',
     bytes_downloaded: 500,
     total_bytes: 1000,
     percent: 50,
@@ -147,7 +149,7 @@ describe('computeTaskbarProgressState', () => {
         {
           vlm_model: makeProgress({
             target: 'vlm_model',
-            stage: 'Verifying PaddleOCR-VL-1.6-GGUF.gguf (SHA-256)...',
+            stage: 'Verifying PaddleOCR-VL-1.8-GGUF.gguf (SHA-256)...',
             bytes_downloaded: 1000,
             total_bytes: 1000,
             percent: 100,
@@ -382,7 +384,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
         'download-progress',
         makeProgress({
           target: 'runtime',
-          stage: 'Verifying llama-b11361-bin-win-cuda-12.4-x64.zip (SHA-256)...',
+          stage: 'Verifying llama-b13368-bin-win-cuda-12.4-x64.zip (SHA-256)...',
           bytes_downloaded: 1000,
           total_bytes: 1000,
           percent: 100,
@@ -880,7 +882,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
         'download-progress',
         makeProgress({
           target: 'runtime',
-          stage: 'Verifying llama-b11361-bin-win-cuda-12.4-x64.zip (SHA-256)...',
+          stage: 'Verifying llama-b13368-bin-win-cuda-12.4-x64.zip (SHA-256)...',
           bytes_downloaded: 200 * MB,
           total_bytes: 200 * MB,
           percent: 100,
@@ -1005,7 +1007,8 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
           makeSnapshot({
             runtime_installed: { cuda: false, vulkan: false, cpu: false },
             vlm_installed: false,
-            layout_installed: true,
+            vlm_corrupt: null,
+            layout_installed: false,
             layout_corrupt: corruptReason,
           })
         ),
@@ -1055,5 +1058,149 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
         invokeMock.mock.calls.filter(([cmd]) => cmd === 'download_layout_model')
       ).toHaveLength(2);
     });
+  });
+
+  it('surfaces vlm_corrupt recovery alerts in SetupView and Settings and invokes download_vlm_model on repair', async () => {
+    const corruptReason = 'SHA-256 mismatch for PaddleOCR-VL-1.8-GGUF.gguf';
+    setupDefaultMocks({
+      downloadStatus: () =>
+        Promise.resolve(
+          makeSnapshot({
+            runtime_installed: { cuda: true, vulkan: false, cpu: false },
+            vlm_installed: false,
+            vlm_corrupt: corruptReason,
+            layout_installed: false,
+            layout_corrupt: null,
+          })
+        ),
+    });
+
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(corruptReason);
+
+    const retryVlmBtn = screen.getByRole('button', { name: /Retry PaddleOCR-VL-1\.8-GGUF/i });
+    fireEvent.click(retryVlmBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('download_vlm_model', undefined);
+    });
+
+    act(() => {
+      emitListenEvent(
+        'download-progress',
+        makeProgress({
+          target: 'vlm_model',
+          stage: 'Failed',
+          done: true,
+          error: 'Network interrupted',
+        })
+      );
+    });
+
+    const setupRegion = screen.getByRole('region', { name: 'Model setup' });
+    fireEvent.click(within(setupRegion).getByRole('button', { name: 'Settings' }));
+    await waitFor(() => {
+      expect(screen.getByText('Corrupt (Repair Required)')).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText('Existing VLM weights failed validation and must be repaired.')
+    ).toBeInTheDocument();
+
+    const repairBtn = screen.getByRole('button', { name: 'Repair VLM Model' });
+    fireEvent.click(repairBtn);
+
+    await waitFor(() => {
+      expect(
+        invokeMock.mock.calls.filter(([cmd]) => cmd === 'download_vlm_model')
+      ).toHaveLength(2);
+    });
+  });
+
+  it('distinguishes downloadSnapshot === null with Retry UI in Settings and reloads status on click', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    let shouldFail = true;
+    setupDefaultMocks({
+      downloadStatus: () =>
+        shouldFail
+          ? Promise.reject(new Error('IPC status unavailable'))
+          : Promise.resolve(
+              makeSnapshot({
+                runtime_installed: { cuda: true, vulkan: false, cpu: false },
+                vlm_installed: true,
+                vlm_corrupt: null,
+                layout_installed: false,
+                layout_corrupt: null,
+              })
+            ),
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('region', { name: /document intake/i })).toBeInTheDocument();
+    });
+
+    const nav = screen.getByRole('navigation', { name: 'Application Navigation' });
+    fireEvent.click(within(nav).getByRole('button', { name: 'Settings' }));
+
+    const managedRegion = await screen.findByRole('region', {
+      name: 'Managed Runtime and Model Downloads',
+    });
+    const alert = within(managedRegion).getByRole('alert');
+    expect(alert).toHaveTextContent(/could not check installed model status/i);
+    expect(within(managedRegion).getAllByText('Status Unavailable')).toHaveLength(3);
+
+    shouldFail = false;
+    fireEvent.click(within(alert).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(within(managedRegion).queryByText('Status Unavailable')).toBeNull();
+    });
+    expect(within(managedRegion).getAllByText('Installed (Verified)')).toHaveLength(2);
+    warnSpy.mockRestore();
+  });
+
+  it('renders Status Unavailable and Retry button in SetupView when downloadSnapshot is null', () => {
+    const onRetryStatus = vi.fn();
+    render(
+      <SetupView
+        settings={{
+          backend: 'cuda',
+          dpi: 150,
+          prompt_mode: 'text',
+          two_stage_layout: true,
+          port: 8080,
+          max_tokens: 4096,
+          max_image_dimension: 2048,
+          timeout_secs: 60,
+          max_retries: 2,
+        }}
+        hardwareHint={null}
+        downloadSnapshot={null}
+        progressByTarget={{}}
+        errorByTarget={{}}
+        startingByTarget={{}}
+        batchState={{ active: false, total: 0, completed: 0, queue: [] }}
+        onDownloadAll={vi.fn()}
+        onCancelAll={vi.fn()}
+        onDownloadRuntime={vi.fn()}
+        onDownloadVlm={vi.fn()}
+        onDownloadLayout={vi.fn()}
+        onCancelDownload={vi.fn()}
+        onRetryStatus={onRetryStatus}
+        onContinueToWorkspace={vi.fn()}
+        onOpenSettings={vi.fn()}
+      />
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/could not check installed model status/i);
+    expect(screen.getAllByText('Status Unavailable')).toHaveLength(3);
+    expect(screen.getByRole('button', { name: /^download$/i })).toBeDisabled();
+
+    fireEvent.click(within(alert).getByRole('button', { name: /retry/i }));
+    expect(onRetryStatus).toHaveBeenCalledTimes(1);
   });
 });

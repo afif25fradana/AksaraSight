@@ -1397,4 +1397,73 @@ mod tests {
         });
         assert_eq!(mixed.resolve_status(), JobStatus::Partial);
     }
+
+    #[test]
+    fn sampling_for_prompt_selects_expected_penalties() {
+        let formula = sampling_for_prompt("Formula Recognition:");
+        assert_eq!(formula.repeat_penalty, Some(1.1));
+        assert_eq!(formula.dry_multiplier, None);
+
+        for prompt in [
+            "OCR:",
+            "Table Recognition:",
+            "Chart Recognition:",
+            "Seal Recognition:",
+        ] {
+            let s = sampling_for_prompt(prompt);
+            assert_eq!(s.dry_multiplier, Some(0.5));
+            assert_eq!(s.dry_base, Some(1.75));
+            assert_eq!(s.dry_allowed_length, Some(3));
+            assert_eq!(s.dry_penalty_last_n, Some(256));
+        }
+
+        let unknown = sampling_for_prompt("Custom:");
+        assert_eq!(unknown.repeat_penalty, None);
+        assert_eq!(unknown.dry_multiplier, None);
+    }
+
+    #[tokio::test]
+    async fn engine_vlm_request_sends_aligned_model_alias() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("page.png");
+        RgbImage::from_pixel(64, 64, Rgb([200, 200, 200]))
+            .save(&img_path)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],"usage":{"completion_tokens":2}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let settings = AppSettings {
+            port,
+            two_stage_layout: false,
+            ..Default::default()
+        };
+        let cfg = JobConfig::from_settings(&settings);
+        let cancel = CancellationToken::new();
+        let engine = OcrEngine::with_overrides(VlmClient::new(0.01), None, None, None);
+        let res = engine
+            .process_document(&img_path, &settings, &cfg, &cancel, |_, _, _| {})
+            .await;
+
+        let raw_req = srv.await.unwrap();
+        assert_eq!(res.status, JobStatus::Success);
+        assert!(
+            raw_req.contains("\"model\":\"paddleocr-vl\""),
+            "expected model alias 'paddleocr-vl' in ChatPayload, got: {raw_req}"
+        );
+    }
 }

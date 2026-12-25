@@ -92,7 +92,8 @@ function AppContent() {
   const isMissingRequiredArtifacts = Boolean(
     downloadSnapshot &&
       (!downloadSnapshot.runtime_installed[activeBackend] ||
-        !downloadSnapshot.vlm_installed)
+        !downloadSnapshot.vlm_installed ||
+        Boolean(downloadSnapshot.vlm_corrupt))
   );
   const isInitialStatusLoading = isDownloadsInitialLoading || isSettingsLoading;
   const [setupMode, setSetupMode] = useState<'auto' | 'open' | 'dismissed'>('auto');
@@ -175,21 +176,26 @@ function AppContent() {
   }, []);
 
   const handleDownloadAllMissing = useCallback(() => {
+    if (!downloadSnapshot) return;
     const targetBackend = activeBackend;
     const missing: DownloadTarget[] = [];
-    if (!downloadSnapshot?.runtime_installed[targetBackend]) {
+    if (!downloadSnapshot.runtime_installed[targetBackend]) {
       missing.push('runtime');
     }
-    if (!downloadSnapshot?.vlm_installed) {
+    if (!downloadSnapshot.vlm_installed || downloadSnapshot.vlm_corrupt) {
       missing.push('vlm_model');
     }
-    if (!downloadSnapshot?.layout_installed || downloadSnapshot?.layout_corrupt) {
+    if (!downloadSnapshot.layout_installed || downloadSnapshot.layout_corrupt) {
       missing.push('layout_model');
     }
     if (missing.length > 0) {
       startBatchDownload(missing, targetBackend);
     }
   }, [activeBackend, downloadSnapshot, startBatchDownload]);
+
+  const handleRetryDownloads = useCallback(() => {
+    void refreshDownloads(false, true);
+  }, [refreshDownloads]);
 
   const handleToggleSidebar = useCallback(() => {
     setIsSidebarCollapsed((prev) => !prev);
@@ -418,6 +424,7 @@ function AppContent() {
               onDownloadVlm={startVlmDownload}
               onDownloadLayout={startLayoutDownload}
               onCancelDownload={handleCancelDownload}
+              onRetryDownloads={handleRetryDownloads}
               onOpenDataFolder={handleOpenData}
               onOpenLogsFolder={handleOpenLogs}
             />
@@ -448,6 +455,7 @@ function AppContent() {
               onDownloadVlm={startVlmDownload}
               onDownloadLayout={startLayoutDownload}
               onCancelDownload={handleCancelDownload}
+              onRetryStatus={handleRetryDownloads}
               onContinueToWorkspace={handleContinueToWorkspace}
               onOpenSettings={handleOpenSettings}
             />

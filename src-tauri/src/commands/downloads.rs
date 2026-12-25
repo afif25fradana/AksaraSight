@@ -1,16 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, State};
 use tokio_util::sync::CancellationToken;
 
 use crate::commands::{AppState, emit_or_warn};
-use crate::constants::{PINNED_LLAMA_BUILD, layout_models_dir, vlm_models_dir};
+use crate::constants::{PINNED_LLAMA_BUILD, layout_models_dir, runtimes_base_dir, vlm_models_dir};
 use crate::runtime::downloader::{
     DownloadProgress, DownloadTarget, DownloaderError, download_layout_model as dl_layout,
     download_vlm_models as dl_vlm, ensure_runtime, get_local_layout_model_path,
-    get_local_vlm_model_paths, is_runtime_installed,
+    get_local_vlm_model_paths, is_runtime_installed_in,
 };
 use crate::settings::BackendKind;
 
@@ -33,6 +34,7 @@ pub struct DownloadSnapshot {
     pub runtime_installed: HashMap<String, bool>,
     pub active_backend: BackendKind,
     pub vlm_installed: bool,
+    pub vlm_corrupt: Option<String>,
     pub layout_installed: bool,
     pub layout_corrupt: Option<String>,
     pub active_downloads: HashMap<String, DownloadProgressEvent>,
@@ -299,6 +301,45 @@ impl Drop for DownloadSlotGuard {
     }
 }
 
+pub(crate) fn inspect_download_status_in(
+    runtimes_dir: &Path,
+    vlm_dir: &Path,
+    layout_dir: &Path,
+    active_backend: BackendKind,
+    active_downloads: HashMap<String, DownloadProgressEvent>,
+) -> DownloadSnapshot {
+    let mut runtime_installed = HashMap::new();
+    for b in [BackendKind::Cuda, BackendKind::Vulkan, BackendKind::Cpu] {
+        runtime_installed.insert(
+            b.as_str().to_string(),
+            is_runtime_installed_in(runtimes_dir, PINNED_LLAMA_BUILD, b),
+        );
+    }
+    let (vlm_installed, vlm_corrupt) = match get_local_vlm_model_paths(Some(vlm_dir), false) {
+        Ok(Some(_)) => (true, None),
+        Ok(None) => (false, None),
+        Err(err) => {
+            tracing::warn!("VLM model integrity/IO check failed: {err}");
+            (false, Some(err.to_string()))
+        }
+    };
+    let (layout_installed, layout_corrupt) =
+        match get_local_layout_model_path(Some(layout_dir), false) {
+            Ok(Some(_)) => (true, None),
+            Ok(None) => (false, None),
+            Err(err) => (false, Some(err.to_string())),
+        };
+    DownloadSnapshot {
+        runtime_installed,
+        active_backend,
+        vlm_installed,
+        vlm_corrupt,
+        layout_installed,
+        layout_corrupt,
+        active_downloads,
+    }
+}
+
 #[tauri::command]
 pub async fn get_download_status(state: State<'_, AppState>) -> Result<DownloadSnapshot, String> {
     let active_backend = crate::commands::settings::ensure_first_run_backend(&state).await?;
@@ -309,34 +350,13 @@ pub async fn get_download_status(state: State<'_, AppState>) -> Result<DownloadS
         .active_snapshot();
 
     tokio::task::spawn_blocking(move || {
-        let mut runtime_installed = HashMap::new();
-        for b in [BackendKind::Cuda, BackendKind::Vulkan, BackendKind::Cpu] {
-            runtime_installed.insert(
-                b.as_str().to_string(),
-                is_runtime_installed(PINNED_LLAMA_BUILD, b),
-            );
-        }
-        let vlm_installed = match get_local_vlm_model_paths(None, false) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(err) => {
-                tracing::warn!("VLM model integrity/IO check failed: {err}");
-                false
-            }
-        };
-        let (layout_installed, layout_corrupt) = match get_local_layout_model_path(None, false) {
-            Ok(Some(_)) => (true, None),
-            Ok(None) => (false, None),
-            Err(err) => (false, Some(err.to_string())),
-        };
-        DownloadSnapshot {
-            runtime_installed,
+        inspect_download_status_in(
+            &runtimes_base_dir(),
+            &vlm_models_dir(),
+            &layout_models_dir(),
             active_backend,
-            vlm_installed,
-            layout_installed,
-            layout_corrupt,
             active_downloads,
-        }
+        )
     })
     .await
     .map_err(|e| format!("Failed to inspect download status: {e}"))
@@ -525,5 +545,64 @@ mod tests {
             assert!(!ev.done);
             assert!(ev.error.is_none());
         }
+    }
+
+    #[test]
+    fn inspect_download_status_reports_vlm_corrupt_and_ignores_legacy_only_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtimes_dir = dir.path().join("runtimes").join("llama-cpp");
+        let models_root = dir.path().join("models");
+        let vlm_dir = models_root.join("paddleocr-vl-1.8");
+        let layout_dir = models_root.join("pp-doclayout-v3");
+
+        // 1. Legacy-only dirs (b11361-cpu + paddleocr-vl-1.6) must report installed: false
+        let legacy_rt = runtimes_dir.join("b11361-cpu");
+        std::fs::create_dir_all(&legacy_rt).unwrap();
+        std::fs::write(legacy_rt.join("llama-server.exe"), b"old").unwrap();
+        std::fs::write(
+            legacy_rt.join("manifest.json"),
+            r#"{"tag":"b11361","backend":"cpu","executable":"llama-server.exe","assets":[]}"#,
+        )
+        .unwrap();
+        let legacy_vlm = models_root.join("paddleocr-vl-1.6");
+        std::fs::create_dir_all(&legacy_vlm).unwrap();
+        std::fs::write(legacy_vlm.join("PaddleOCR-VL-1.6-GGUF.gguf"), b"old").unwrap();
+
+        let snap_legacy = inspect_download_status_in(
+            &runtimes_dir,
+            &vlm_dir,
+            &layout_dir,
+            BackendKind::Cpu,
+            HashMap::new(),
+        );
+        assert_eq!(snap_legacy.runtime_installed.get("cpu"), Some(&false));
+        assert_eq!(snap_legacy.runtime_installed.get("cuda"), Some(&false));
+        assert_eq!(snap_legacy.runtime_installed.get("vulkan"), Some(&false));
+        assert!(!snap_legacy.vlm_installed);
+        assert!(snap_legacy.vlm_corrupt.is_none());
+
+        // 2. Partial/corrupt v1.8 VLM dir sets vlm_corrupt
+        std::fs::create_dir_all(&vlm_dir).unwrap();
+        std::fs::write(
+            vlm_dir.join(crate::constants::VLM_MODEL_FILENAME),
+            b"truncated",
+        )
+        .unwrap();
+        let snap_corrupt = inspect_download_status_in(
+            &runtimes_dir,
+            &vlm_dir,
+            &layout_dir,
+            BackendKind::Cpu,
+            HashMap::new(),
+        );
+        assert!(!snap_corrupt.vlm_installed);
+        assert!(
+            snap_corrupt
+                .vlm_corrupt
+                .as_deref()
+                .is_some_and(|m| m.contains("Size mismatch")),
+            "expected vlm_corrupt to be populated, got {:?}",
+            snap_corrupt.vlm_corrupt
+        );
     }
 }

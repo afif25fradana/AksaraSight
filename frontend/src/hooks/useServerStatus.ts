@@ -59,11 +59,11 @@ export function useServerStatus(runningJobDocId: string | null) {
   }, [toast]);
 
   const handleToggleServer = useCallback(async () => {
-    if (transitioningRef.current || isTransitioning || serverStatus?.status === 'STARTING') {
+    if (transitioningRef.current || isTransitioning) {
       return;
     }
-    const isRunning = serverStatus?.status === 'READY';
-    if (isRunning && runningJobDocId) {
+    const isStoppable = serverStatus?.status === 'READY' || serverStatus?.status === 'STARTING';
+    if (isStoppable && runningJobDocId) {
       toast.warning('Cannot stop engine while an extraction is running');
       return;
     }
@@ -72,25 +72,21 @@ export function useServerStatus(runningJobDocId: string | null) {
     setIsTransitioning(true);
     const liveSeqBefore = liveStatusSeqRef.current;
     try {
-      const next = isRunning ? await stopServer() : await startServer();
+      const next = isStoppable ? await stopServer() : await startServer();
       if (!mountedRef.current) return;
       const hasNewerLiveEvent = liveStatusSeqRef.current !== liveSeqBefore;
       if (!hasNewerLiveEvent) {
         setServerStatus(next);
-        if (next.status !== 'STARTING') {
-          transitioningRef.current = false;
-          setIsTransitioning(false);
-        }
-      } else if (next.status !== 'STARTING') {
-        transitioningRef.current = false;
-        setIsTransitioning(false);
       }
     } catch (err) {
+      if (mountedRef.current) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
       transitioningRef.current = false;
       if (mountedRef.current) {
         setIsTransitioning(false);
       }
-      toast.error(err instanceof Error ? err.message : String(err));
     }
   }, [isTransitioning, serverStatus?.status, runningJobDocId, toast]);
 

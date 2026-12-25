@@ -113,6 +113,7 @@ describe('App Tauri IPC Integration', () => {
             runtime_installed: { cuda: true, vulkan: false, cpu: false },
             active_backend: 'cuda',
             vlm_installed: true,
+            vlm_corrupt: null,
             layout_installed: true,
             layout_corrupt: null,
             active_downloads: {},
@@ -378,6 +379,7 @@ describe('App Tauri IPC Integration', () => {
           runtime_installed: { cuda: true, vulkan: false, cpu: false },
           active_backend: 'cuda',
           vlm_installed: false,
+          vlm_corrupt: null,
           layout_installed: true,
           layout_corrupt: null,
           active_downloads: {
@@ -533,7 +535,7 @@ describe('App Tauri IPC Integration', () => {
     });
   });
 
-  it('ignores server toggle while status is STARTING and never invokes stop_server', async () => {
+  it('permits stopping a STARTING server in Sidebar and useServerStatus', async () => {
     const baseImpl = invokeMock.getMockImplementation()!;
     invokeMock.mockImplementation((cmd: string, args?: unknown) => {
       if (cmd === 'get_server_status') {
@@ -545,15 +547,28 @@ describe('App Tauri IPC Integration', () => {
           recent_logs: [],
         });
       }
+      if (cmd === 'stop_server') {
+        return Promise.resolve({
+          status: 'OFFLINE',
+          message: 'Stopped',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: null,
+          recent_logs: [],
+        });
+      }
       return baseImpl(cmd, args);
     });
 
     render(<App />);
 
-    const startingBtn = await screen.findByRole('button', { name: 'Starting Engine' });
-    expect(startingBtn).toHaveTextContent('Starting...');
-    expect(startingBtn).toBeDisabled();
-    fireEvent.click(startingBtn);
+    const stopBtn = await screen.findByRole('button', { name: 'Stop Engine' });
+    expect(stopBtn).toHaveTextContent('Stop');
+    expect(stopBtn).toBeEnabled();
+    fireEvent.click(stopBtn);
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('stop_server', undefined);
+    });
 
     const wrapper = ({ children }: { children: React.ReactNode }) => (
       <ToastProvider>{children}</ToastProvider>
@@ -568,7 +583,7 @@ describe('App Tauri IPC Integration', () => {
       await result.current.handleToggleServer();
     });
 
-    expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'stop_server')).toBe(false);
+    expect(invokeMock.mock.calls.filter(([cmd]) => cmd === 'stop_server')).toHaveLength(2);
     expect(invokeMock.mock.calls.some(([cmd]) => cmd === 'start_server')).toBe(false);
   });
 
@@ -692,6 +707,7 @@ describe('App Tauri IPC Integration', () => {
           runtime_installed: { cuda: false, vulkan: false, cpu: false },
           active_backend: 'cuda',
           vlm_installed: false,
+          vlm_corrupt: null,
           layout_installed: false,
           layout_corrupt: null,
           active_downloads: {},
@@ -803,5 +819,37 @@ describe('App Tauri IPC Integration', () => {
     expect(imgSrc).toContain('http://aksara.localhost');
     expect(imgSrc).not.toContain('data:');
     expect(imgSrc).not.toContain('blob:');
+  });
+
+  it('surfaces an error toast when manual Retry download status fails in Settings', async () => {
+    const baseImpl = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === 'get_download_status') {
+        return Promise.reject(new Error('IPC backend offline'));
+      }
+      return baseImpl(cmd, args);
+    });
+
+    render(<App />);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          'Could not check installed models. You can manage downloads in Settings.'
+        )
+      ).toBeInTheDocument();
+    });
+
+    const nav = screen.getByRole('navigation', { name: 'Application Navigation' });
+    fireEvent.click(within(nav).getByRole('button', { name: 'Settings' }));
+
+    const retryBtn = await screen.findByRole('button', { name: /^Retry$/i });
+    fireEvent.click(retryBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Failed to check download status: IPC backend offline/i)
+      ).toBeInTheDocument();
+    });
   });
 });

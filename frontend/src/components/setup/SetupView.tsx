@@ -35,6 +35,7 @@ export interface SetupViewProps {
   onDownloadVlm: () => void;
   onDownloadLayout: () => void;
   onCancelDownload: (target: DownloadTarget) => void;
+  onRetryStatus?: () => void;
   onContinueToWorkspace: () => void;
   onOpenSettings: () => void;
 }
@@ -60,14 +61,17 @@ export const SetupView: React.FC<SetupViewProps> = ({
   onDownloadVlm,
   onDownloadLayout,
   onCancelDownload,
+  onRetryStatus,
   onContinueToWorkspace,
   onOpenSettings,
 }) => {
   const activeBackend: BackendKind = settings.backend;
+  const isStatusUnavailable = downloadSnapshot === null;
   const runtimeReady = Boolean(downloadSnapshot?.runtime_installed[activeBackend]);
-  const vlmReady = Boolean(downloadSnapshot?.vlm_installed);
-  const layoutReady = Boolean(downloadSnapshot?.layout_installed && !downloadSnapshot?.layout_corrupt);
+  const vlmCorrupt = downloadSnapshot?.vlm_corrupt ?? null;
+  const vlmReady = Boolean(downloadSnapshot?.vlm_installed && !vlmCorrupt);
   const layoutCorrupt = downloadSnapshot?.layout_corrupt ?? null;
+  const layoutReady = Boolean(downloadSnapshot?.layout_installed && !layoutCorrupt);
 
   const isRequiredReady = runtimeReady && vlmReady;
   const isAnyDownloading =
@@ -120,7 +124,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
       sizeLabel: PINNED_ARTIFACTS.vlm.sizeLabel,
       required: true,
       ready: vlmReady,
-      corruptReason: null,
+      corruptReason: vlmCorrupt,
       onDownload: onDownloadVlm,
     },
     {
@@ -169,6 +173,27 @@ export const SetupView: React.FC<SetupViewProps> = ({
             <span>Settings</span>
           </button>
         </div>
+
+        {isStatusUnavailable && (
+          <div
+            role="alert"
+            className="p-3 rounded-lg bg-amber-400/10 border border-amber-500/25 text-[#fcd34d] text-xs flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>Could not check installed model status.</span>
+            </div>
+            {onRetryStatus && (
+              <button
+                type="button"
+                onClick={onRetryStatus}
+                className="h-7 px-2.5 rounded-md bg-[#1E1E1E] hover:bg-white/[0.08] text-[#F3F3F3] text-xs font-medium shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
 
         {(isAnyDownloading || isRequiredReady) && (
           <div className="space-y-1.5">
@@ -253,7 +278,9 @@ export const SetupView: React.FC<SetupViewProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
-                    {item.ready && !isActive ? (
+                    {isStatusUnavailable && !isActive ? (
+                      <span className="text-xs font-medium text-[#A6A6A6]">Status Unavailable</span>
+                    ) : item.ready && !isActive ? (
                       <span className="inline-flex items-center gap-1 text-xs font-medium text-[#78c697]">
                         <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>Ready</span>
@@ -352,7 +379,7 @@ export const SetupView: React.FC<SetupViewProps> = ({
               <button
                 type="button"
                 onClick={onDownloadAll}
-                disabled={isAnyDownloading}
+                disabled={isAnyDownloading || isStatusUnavailable}
                 className="h-9 px-4 rounded-md bg-[#2563EB] hover:bg-[#3B82F6] text-white text-[13px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />

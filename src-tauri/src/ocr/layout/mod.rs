@@ -126,6 +126,10 @@ pub fn prompt_for_label(label: &str) -> &'static str {
     }
 }
 
+fn is_formula_label(label: &str) -> bool {
+    matches!(label, "display_formula" | "inline_formula")
+}
+
 pub fn select_regions_for_mode(boxes: &[LayoutBox], mode: PromptMode) -> Vec<LayoutBox> {
     match mode {
         PromptMode::Table => boxes
@@ -135,14 +139,36 @@ pub fn select_regions_for_mode(boxes: &[LayoutBox], mode: PromptMode) -> Vec<Lay
             .collect(),
         PromptMode::Formula => boxes
             .iter()
-            .filter(|b| matches!(b.label.as_str(), "display_formula" | "inline_formula"))
+            .filter(|b| is_formula_label(&b.label))
             .cloned()
             .collect(),
-        PromptMode::Text => boxes
-            .iter()
-            .filter(|b| b.label != "image")
-            .cloned()
-            .collect(),
+        PromptMode::Text => {
+            let candidates: Vec<&LayoutBox> = boxes.iter().filter(|b| b.label != "image").collect();
+            let areas: Vec<f64> = candidates
+                .iter()
+                .map(|b| decoder::quad_area(&b.quad, b.bbox))
+                .collect();
+
+            candidates
+                .iter()
+                .enumerate()
+                .filter(|&(i, b)| {
+                    if !is_formula_label(&b.label) || areas[i] <= 1e-9 {
+                        return true;
+                    }
+                    let contained_in_larger = candidates.iter().enumerate().any(|(j, other)| {
+                        i != j
+                            && !is_formula_label(&other.label)
+                            && areas[j] > areas[i]
+                            && decoder::quad_intersection(&b.quad, b.bbox, &other.quad, other.bbox)
+                                / areas[i]
+                                >= decoder::MERGE_LARGE_IOA
+                    });
+                    !contained_in_larger
+                })
+                .map(|(_, b)| (*b).clone())
+                .collect()
+        }
     }
 }
 

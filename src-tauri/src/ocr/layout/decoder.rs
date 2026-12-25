@@ -7,7 +7,7 @@ use super::{LAYOUT_LABELS, LayoutBox, LayoutError, PageLayout, PageWarpParams};
 const MIN_BOX_EDGE_PX: i32 = 6;
 const NMS_IOU_SAME: f64 = 0.6;
 const NMS_IOU_DIFF: f64 = 0.98;
-const MERGE_LARGE_IOA: f64 = 0.9;
+pub(crate) const MERGE_LARGE_IOA: f64 = 0.9;
 
 pub(crate) enum IntTensorView<'a> {
     I32(&'a [usize], &'a [i32]),
@@ -420,22 +420,35 @@ fn convex_intersection_area(subject: &[[f64; 2]], clip: &[[f64; 2]]) -> f64 {
     polygon_area(&poly)
 }
 
-fn candidate_quad_area(c: &Candidate) -> f64 {
-    let poly = convex_ccw_or_slab(&c.quad, c.bbox);
+pub(crate) fn quad_area(quad: &[[f32; 2]; 4], bbox: [i32; 4]) -> f64 {
+    let poly = convex_ccw_or_slab(quad, bbox);
     polygon_area(&poly)
 }
 
-fn candidate_quad_intersection(a: &Candidate, b: &Candidate) -> f64 {
-    if a.bbox[2] <= b.bbox[0]
-        || b.bbox[2] <= a.bbox[0]
-        || a.bbox[3] <= b.bbox[1]
-        || b.bbox[3] <= a.bbox[1]
+pub(crate) fn quad_intersection(
+    quad_a: &[[f32; 2]; 4],
+    bbox_a: [i32; 4],
+    quad_b: &[[f32; 2]; 4],
+    bbox_b: [i32; 4],
+) -> f64 {
+    if bbox_a[2] <= bbox_b[0]
+        || bbox_b[2] <= bbox_a[0]
+        || bbox_a[3] <= bbox_b[1]
+        || bbox_b[3] <= bbox_a[1]
     {
         return 0.0;
     }
-    let pa = convex_ccw_or_slab(&a.quad, a.bbox);
-    let pb = convex_ccw_or_slab(&b.quad, b.bbox);
+    let pa = convex_ccw_or_slab(quad_a, bbox_a);
+    let pb = convex_ccw_or_slab(quad_b, bbox_b);
     convex_intersection_area(&pa, &pb)
+}
+
+fn candidate_quad_area(c: &Candidate) -> f64 {
+    quad_area(&c.quad, c.bbox)
+}
+
+fn candidate_quad_intersection(a: &Candidate, b: &Candidate) -> f64 {
+    quad_intersection(&a.quad, a.bbox, &b.quad, b.bbox)
 }
 
 fn candidate_quad_iou(a: &Candidate, b: &Candidate) -> f64 {

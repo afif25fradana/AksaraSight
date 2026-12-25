@@ -805,3 +805,79 @@ fn stitch_regions_wraps_undelimited_formulas_and_is_idempotent() {
         );
     }
 }
+
+#[test]
+fn select_regions_for_mode_text_suppresses_contained_formulas_while_formula_mode_keeps_all() {
+    let boxes = vec![
+        // Text paragraph containing an inline_formula and a contained display_formula (IoA = 1.0)
+        make_box("text", 22, [50, 50, 800, 400], 0),
+        make_box("inline_formula", 15, [100, 120, 220, 150], 1),
+        make_box("display_formula", 5, [100, 200, 400, 280], 2),
+        // Table containing an inline_formula (IoA = 1.0)
+        make_box("table", 21, [50, 450, 800, 650], 3),
+        make_box("inline_formula", 15, [100, 500, 200, 530], 4),
+        // Standalone display_formula (disjoint)
+        make_box("display_formula", 5, [50, 700, 400, 780], 5),
+        // Display formula only slightly overlapping text (50x50 / 200x80 = 0.156 < 0.9)
+        make_box("display_formula", 5, [750, 350, 950, 430], 6),
+        // Image containing a display_formula (image is dropped in Text mode, so formula stays)
+        make_box("image", 14, [50, 800, 800, 980], 7),
+        make_box("display_formula", 5, [100, 840, 400, 920], 8),
+    ];
+
+    let text_selected = select_regions_for_mode(&boxes, PromptMode::Text);
+    let text_orders: Vec<(&str, usize)> = text_selected
+        .iter()
+        .map(|b| (b.label.as_str(), b.reading_order))
+        .collect();
+    assert_eq!(
+        text_orders,
+        vec![
+            ("text", 0),
+            ("table", 3),
+            ("display_formula", 5),
+            ("display_formula", 6),
+            ("display_formula", 8),
+        ]
+    );
+
+    let formula_selected = select_regions_for_mode(&boxes, PromptMode::Formula);
+    let formula_orders: Vec<(&str, usize)> = formula_selected
+        .iter()
+        .map(|b| (b.label.as_str(), b.reading_order))
+        .collect();
+    assert_eq!(
+        formula_orders,
+        vec![
+            ("inline_formula", 1),
+            ("display_formula", 2),
+            ("inline_formula", 4),
+            ("display_formula", 5),
+            ("display_formula", 6),
+            ("display_formula", 8),
+        ]
+    );
+
+    let table_selected = select_regions_for_mode(&boxes, PromptMode::Table);
+    assert_eq!(table_selected.len(), 1);
+    assert_eq!(table_selected[0].reading_order, 3);
+}
+
+#[test]
+fn select_regions_for_mode_text_uses_quad_ioa_for_skewed_boxes() {
+    // Tilted band quad has AABB [0, 0, 200, 200], which encloses [10, 10, 40, 40],
+    // but the actual quad (150 <= x + y <= 250) has zero intersection with [10, 10, 40, 40].
+    let skewed_text = LayoutBox {
+        label: "text".to_string(),
+        class_id: 22,
+        score: 0.95,
+        bbox: [0, 0, 200, 200],
+        quad: [[0.0, 150.0], [150.0, 0.0], [200.0, 50.0], [50.0, 200.0]],
+        reading_order: 0,
+    };
+    let nearby_formula = make_box("display_formula", 5, [10, 10, 40, 40], 1);
+
+    let selected = select_regions_for_mode(&[skewed_text, nearby_formula], PromptMode::Text);
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[1].label, "display_formula");
+}

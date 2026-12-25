@@ -142,20 +142,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return candidates;
   }, [isOpen, doc, scope, currentPage]);
 
-  const exportNotice = useMemo<string | null>(() => {
-    if (!doc || scopedPages.length === 0) return null;
-    const note = doc.statusNote?.trim();
-    if (!note) return null;
-
-    if (scope === 'all') {
-      return doc.status === 'Truncated' || doc.status === 'Failed' ? note : null;
-    }
-    const hasScopedPartial = scopedPages.some(
-      (p) => p.status === 'PARTIAL' || Boolean(p.isTruncated)
-    );
-    return hasScopedPartial ? note : null;
-  }, [doc, scope, scopedPages]);
-
   const scopedMarkdown = useMemo(() => {
     if (scopedPages.length === 0) return '';
     const separator = includePageBreaks ? '\n\n---\n\n' : '\n\n';
@@ -429,11 +415,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                             : ''
                         }`}
                       >
-                        {idx === 0 && exportNotice && (
-                          <p className="text-[12px] italic text-neutral-600 mb-3 pb-2 border-b border-neutral-200">
-                            [Notice: {exportNotice}]
-                          </p>
-                        )}
                         <MarkdownRenderer
                           content={page.text}
                           taskMode={doc.promptMode}
@@ -447,11 +428,6 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                     style={{ colorScheme: 'light' }}
                     className="bg-white text-neutral-900 rounded-xl p-6 shadow-[0_6px_24px_rgba(0,0,0,0.4)]"
                   >
-                    {exportNotice && (
-                      <p className="text-[12px] italic text-neutral-600 mb-3 pb-2 border-b border-neutral-200">
-                        [Notice: {exportNotice}]
-                      </p>
-                    )}
                     <MarkdownRenderer
                       content={continuousDocxMarkdown}
                       taskMode={doc.promptMode}

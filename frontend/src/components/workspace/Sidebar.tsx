@@ -14,6 +14,7 @@ import {
   type DocumentItem,
   type ServerStatusInfo,
 } from '../../types';
+import type { ServerTransitionState } from '../../hooks/useServerStatus';
 
 export type SidebarTab = 'workspace' | 'settings';
 
@@ -26,6 +27,7 @@ export interface SidebarProps {
   backend: BackendKind;
   isExtracting: boolean;
   isTransitioning?: boolean;
+  transitionState?: ServerTransitionState;
   onSelectTab: (tab: SidebarTab) => void;
   onToggleCollapse: () => void;
   onNewDocument: () => void;
@@ -70,6 +72,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   backend,
   isExtracting,
   isTransitioning = false,
+  transitionState,
   onSelectTab,
   onToggleCollapse,
   onNewDocument,
@@ -126,32 +129,38 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const cfg = STATUS_CONFIG[status] ?? STATUS_CONFIG.OFFLINE;
   const isServerRunning = status === 'READY';
   const isStoppable = isServerRunning || status === 'STARTING';
-  const isStarting = !isStoppable && isTransitioning;
-  const isStopping = isStoppable && isTransitioning;
+  const isStarting =
+    transitionState !== undefined
+      ? transitionState === 'starting'
+      : !isStoppable && isTransitioning;
+  const isStopping =
+    transitionState !== undefined
+      ? transitionState === 'stopping'
+      : isStoppable && isTransitioning;
   const engineButtonDisabled = isStarting || isStopping || isExtracting;
 
   let engineButtonText = 'Start';
   let engineButtonAriaLabel = 'Start Engine';
   let engineButtonTitle = 'Start local llama-server backend';
 
-  if (isStoppable) {
+  if (isStarting) {
+    engineButtonText = 'Starting...';
+    engineButtonAriaLabel = 'Starting Engine';
+    engineButtonTitle = 'Starting Engine';
+  } else if (isStopping) {
+    engineButtonText = 'Stopping...';
+    engineButtonAriaLabel = 'Stopping Engine';
+    engineButtonTitle = 'Stopping Engine';
+  } else if (isStoppable) {
     if (isExtracting) {
       engineButtonText = 'Stop';
       engineButtonAriaLabel = 'Stop Engine (Disabled - Extraction in progress)';
       engineButtonTitle = 'Extraction in progress';
-    } else if (isStopping) {
-      engineButtonText = 'Stopping...';
-      engineButtonAriaLabel = 'Stopping Engine';
-      engineButtonTitle = 'Stopping Engine';
     } else {
       engineButtonText = 'Stop';
       engineButtonAriaLabel = 'Stop Engine';
       engineButtonTitle = 'Stop local llama-server';
     }
-  } else if (isStarting) {
-    engineButtonText = 'Starting...';
-    engineButtonAriaLabel = 'Starting Engine';
-    engineButtonTitle = 'Starting Engine';
   } else if (isExtracting) {
     engineButtonTitle = 'Extraction in progress';
   }

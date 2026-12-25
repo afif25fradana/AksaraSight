@@ -790,17 +790,33 @@ pub(crate) fn decode_v4_outputs(
         }
     }
 
-    // PaddleX 3.8 MergeBboxMode::Large containment filter (IoA >= 0.9)
+    // Containment filter (IoA >= 0.9)
     if kept.len() > 1 {
         let areas: Vec<f64> = kept.iter().map(candidate_quad_area).collect();
         let mut drop_indices: HashSet<usize> = HashSet::new();
         for i in 0..kept.len() {
-            if !is_merge_large_label(kept[i].label) || areas[i] <= 1e-9 {
+            let large_mode_i = is_merge_large_label(kept[i].label);
+            let table_inner_i = matches!(kept[i].label, "text" | "footnote" | "number");
+            if (!large_mode_i && !table_inner_i) || areas[i] <= 1e-9 {
                 continue;
             }
             for j in 0..kept.len() {
                 if i == j {
                     continue;
+                }
+                if table_inner_i {
+                    if !matches!(kept[j].label, "table" | "abstract" | "algorithm") {
+                        continue;
+                    }
+                } else {
+                    if kept[j].label == "image" {
+                        continue;
+                    }
+                    if matches!(kept[i].label, "display_formula" | "inline_formula")
+                        && !matches!(kept[j].label, "display_formula" | "inline_formula")
+                    {
+                        continue;
+                    }
                 }
                 let is_smaller = areas[i] < areas[j]
                     || ((areas[i] - areas[j]).abs() <= 1e-6

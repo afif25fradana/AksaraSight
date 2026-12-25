@@ -183,6 +183,56 @@ fn format_heading_region(label: &str, trimmed: &str) -> String {
     format!("{prefix}{collapsed}")
 }
 
+fn has_unescaped_dollar(s: &str) -> bool {
+    let mut escaped = false;
+    for b in s.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+        } else if b == b'$' {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_math_delimiters(trimmed: &str) -> bool {
+    let outer_delimited =
+        (trimmed.starts_with("$$") && trimmed.ends_with("$$") && trimmed.len() >= 4)
+            || (trimmed.starts_with(r"\[") && trimmed.ends_with(r"\]") && trimmed.len() >= 4)
+            || (trimmed.starts_with(r"\(") && trimmed.ends_with(r"\)") && trimmed.len() >= 4)
+            || (trimmed.len() >= 3
+                && trimmed.starts_with('$')
+                && trimmed.ends_with('$')
+                && !trimmed.starts_with("$$"));
+    outer_delimited
+        || trimmed.contains(r"\(")
+        || trimmed.contains(r"\[")
+        || trimmed.contains("$$")
+        || has_unescaped_dollar(trimmed)
+        || trimmed
+            .as_bytes()
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"<table"))
+        || trimmed.starts_with("```")
+}
+
+fn format_formula_region(label: &str, trimmed: &str) -> String {
+    if has_math_delimiters(trimmed) {
+        return trimmed.to_string();
+    }
+    if label == "inline_formula" && !trimmed.contains('\n') {
+        format!("${trimmed}$")
+    } else if trimmed.contains('\n') {
+        format!("$$\n{trimmed}\n$$")
+    } else {
+        format!("$${trimmed}$$")
+    }
+}
+
 pub fn stitch_regions(regions: &[RegionResult]) -> String {
     let mut parts = Vec::new();
     for (idx, r) in regions.iter().enumerate() {
@@ -202,6 +252,9 @@ pub fn stitch_regions(regions: &[RegionResult]) -> String {
             let text = match r.box_info.label.as_str() {
                 "doc_title" | "paragraph_title" => {
                     format_heading_region(&r.box_info.label, trimmed)
+                }
+                "display_formula" | "inline_formula" => {
+                    format_formula_region(&r.box_info.label, trimmed)
                 }
                 _ => trimmed.to_string(),
             };

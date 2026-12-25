@@ -201,6 +201,32 @@ pub(crate) fn guard_no_active_layout_download(
     Ok(())
 }
 
+pub(crate) fn enqueue_document_guarded(
+    downloads: &std::sync::Mutex<crate::commands::downloads::DownloadCoordinator>,
+    registry: &crate::ocr::queue::DocumentRegistry,
+    doc_id: &str,
+    prompt_mode: PromptMode,
+    dpi: u16,
+) -> Result<(), String> {
+    let dl = downloads
+        .lock()
+        .map_err(|_| "Downloads lock poisoned".to_string())?;
+    if dl.is_active(crate::runtime::downloader::DownloadTarget::LayoutModel) {
+        return Err(
+            "Cannot start extraction while the layout model is being verified or downloaded."
+                .to_string(),
+        );
+    }
+    registry
+        .enqueue_with_options(doc_id, prompt_mode, dpi)
+        .map_err(|err| match err {
+            EnqueueError::NotFound => format!("Document '{doc_id}' not found"),
+            EnqueueError::AlreadyProcessing => {
+                format!("Document '{doc_id}' is already being extracted")
+            }
+        })
+}
+
 #[tauri::command]
 pub async fn enqueue_extraction(
     doc_id: String,
@@ -214,18 +240,7 @@ pub async fn enqueue_extraction(
             "Invalid DPI {dpi}; supported values are 100, 150, 200"
         ));
     }
-    guard_no_active_layout_download(&state.downloads)?;
-    if let Err(err) = state
-        .registry
-        .enqueue_with_options(&doc_id, prompt_mode, dpi)
-    {
-        return Err(match err {
-            EnqueueError::NotFound => format!("Document '{doc_id}' not found"),
-            EnqueueError::AlreadyProcessing => {
-                format!("Document '{doc_id}' is already being extracted")
-            }
-        });
-    }
+    enqueue_document_guarded(&state.downloads, &state.registry, &doc_id, prompt_mode, dpi)?;
     emit_queue(&app, &state);
     state.worker_notify.notify_one();
     Ok(())
@@ -301,6 +316,13 @@ pub fn spawn_extraction_worker(app: AppHandle) {
             };
 
             emit_queue(&app, &state);
+
+            if let Err(err) = guard_no_active_layout_download(&state.downloads) {
+                let failed = state.registry.fail_document(&doc_id, err);
+                emit_queue(&app, &state);
+                emit_finished(&app, doc_id, failed);
+                continue;
+            }
 
             let server_info = state.server.poll_status().await;
             if server_info.status != ServerStatus::Ready {
@@ -574,5 +596,123 @@ mod tests {
                 .expect("cancelled doc still in registry should emit cancelled status");
         assert_eq!(ev_cancelled.status, QueueDocStatus::NotExtracted);
         assert_ne!(ev_cancelled.status, QueueDocStatus::Failed);
+    }
+
+    #[test]
+    fn layout_download_and_enqueue_are_mutually_exclusive_under_downloads_lock() {
+        use crate::commands::downloads::{
+            DownloadCoordinator, guard_no_active_extraction, try_start_download_guarded,
+        };
+        use crate::ocr::queue::DocumentRegistry;
+        use crate::runtime::downloader::DownloadTarget;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Barrier, Mutex};
+
+        let make_doc = |id: &str| StoredDocument {
+            id: id.into(),
+            name: format!("{id}.png"),
+            path: PathBuf::from(format!("{id}.png")),
+            page_count: 1,
+            size_label: "1 KB".into(),
+            status: QueueDocStatus::NotExtracted,
+            status_note: None,
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: HashMap::new(),
+            cancel_token: CancellationToken::new(),
+        };
+
+        // 1. Concurrent race via guarded helpers: at most one side can succeed, and on_started
+        // runs synchronously if and only if the layout download wins.
+        for _ in 0..8 {
+            let downloads = Arc::new(Mutex::new(DownloadCoordinator::default()));
+            let registry = Arc::new(DocumentRegistry::new());
+            let shutdown = CancellationToken::new();
+            let invalidated = Arc::new(AtomicBool::new(false));
+            registry.insert(make_doc("doc-race"));
+
+            let barrier = Arc::new(Barrier::new(2));
+            let dl_a = Arc::clone(&downloads);
+            let reg_a = Arc::clone(&registry);
+            let bar_a = Arc::clone(&barrier);
+            let t_enqueue = std::thread::spawn(move || {
+                bar_a.wait();
+                enqueue_document_guarded(&dl_a, &reg_a, "doc-race", PromptMode::Text, 100)
+            });
+
+            let dl_b = Arc::clone(&downloads);
+            let reg_b = Arc::clone(&registry);
+            let bar_b = Arc::clone(&barrier);
+            let shut_b = shutdown.clone();
+            let inv_b = Arc::clone(&invalidated);
+            let t_download = std::thread::spawn(move || {
+                bar_b.wait();
+                try_start_download_guarded(
+                    &dl_b,
+                    DownloadTarget::LayoutModel,
+                    &shut_b,
+                    || guard_no_active_extraction(&reg_b),
+                    || inv_b.store(true, Ordering::SeqCst),
+                )
+                .map(|_| ())
+            });
+
+            let enq_ok = t_enqueue.join().unwrap().is_ok();
+            let dl_ok = t_download.join().unwrap().is_ok();
+            assert!(
+                enq_ok ^ dl_ok,
+                "exactly one of enqueue ({enq_ok}) or layout download ({dl_ok}) must succeed"
+            );
+            assert_eq!(
+                invalidated.load(Ordering::SeqCst),
+                dl_ok,
+                "on_started invalidation must run synchronously iff layout download starts"
+            );
+        }
+
+        // 2. Deterministic ordering: holding downloads lock in try_start_download_guarded
+        // blocks enqueue_document_guarded until download is active, then rejects enqueue.
+        let downloads = Arc::new(Mutex::new(DownloadCoordinator::default()));
+        let registry = Arc::new(DocumentRegistry::new());
+        let shutdown = CancellationToken::new();
+        registry.insert(make_doc("doc-det"));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let dl_1 = Arc::clone(&downloads);
+        let reg_1 = Arc::clone(&registry);
+        let shut_1 = shutdown.clone();
+        let t_dl = std::thread::spawn(move || {
+            try_start_download_guarded(
+                &dl_1,
+                DownloadTarget::LayoutModel,
+                &shut_1,
+                || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                    guard_no_active_extraction(&reg_1)
+                },
+                || {},
+            )
+            .map(|_| ())
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("preflight should execute under downloads lock");
+
+        let dl_2 = Arc::clone(&downloads);
+        let reg_2 = Arc::clone(&registry);
+        let t_enq = std::thread::spawn(move || {
+            enqueue_document_guarded(&dl_2, &reg_2, "doc-det", PromptMode::Text, 100)
+        });
+
+        let _ = release_tx.send(());
+        assert!(t_dl.join().unwrap().is_ok());
+        let enq_err = t_enq
+            .join()
+            .unwrap()
+            .expect_err("enqueue must fail after layout download commits under downloads lock");
+        assert!(enq_err.contains("layout model"));
     }
 }

@@ -311,17 +311,13 @@ impl DocumentRegistry {
             JobStatus::Success => (QueueDocStatus::Done, result.layout_fallback_reason.clone()),
             JobStatus::Partial => (
                 QueueDocStatus::Truncated,
-                result
-                    .error
-                    .clone()
-                    .or_else(|| result.layout_fallback_reason.clone())
-                    .or_else(|| {
-                        if result.pages.iter().any(|p| p.truncated) {
-                            Some("Some pages were truncated at the token limit".to_string())
-                        } else {
-                            Some("Some pages failed or were partially extracted".to_string())
-                        }
-                    }),
+                result.error.clone().or_else(|| {
+                    if result.pages.iter().any(|p| p.truncated) {
+                        Some("Some pages were truncated at the token limit".to_string())
+                    } else {
+                        Some("Some pages failed or were partially extracted".to_string())
+                    }
+                }),
             ),
             JobStatus::Cancelled => {
                 let st = if d.pages_data.is_empty() {
@@ -380,14 +376,11 @@ impl DocumentRegistry {
         Some((d.name.clone(), markdown))
     }
 
-    /// Returns `(doc_name, sorted_valid_pages, partial_notice)` for `.docx` export.
+    /// Returns `(doc_name, sorted_valid_pages)` for `.docx` export.
     /// Filters to `JobStatus::Success | JobStatus::Partial` with non-whitespace markdown,
-    /// sorted ascending by `page_num`. Only sets `partial_notice` for `Truncated` or `Failed`.
+    /// sorted ascending by `page_num`.
     #[cfg(test)]
-    pub fn get_export_pages(
-        &self,
-        doc_id: &str,
-    ) -> Option<(String, Vec<ExportPage>, Option<String>)> {
+    pub fn get_export_pages(&self, doc_id: &str) -> Option<(String, Vec<ExportPage>)> {
         self.get_export_pages_scoped(doc_id, None)
     }
 
@@ -395,30 +388,10 @@ impl DocumentRegistry {
         &self,
         doc_id: &str,
         page_number: Option<u32>,
-    ) -> Option<(String, Vec<ExportPage>, Option<String>)> {
+    ) -> Option<(String, Vec<ExportPage>)> {
         let inner = self.inner.lock().expect("queue lock");
         let d = inner.docs.iter().find(|d| d.id == doc_id)?;
         let sorted = d.valid_sorted_pages(page_number);
-
-        let notice = match page_number {
-            None => {
-                if matches!(d.status, QueueDocStatus::Truncated | QueueDocStatus::Failed) {
-                    d.status_note.clone()
-                } else {
-                    None
-                }
-            }
-            Some(_) => {
-                if sorted
-                    .iter()
-                    .any(|p| p.status == JobStatus::Partial || p.truncated)
-                {
-                    d.status_note.clone()
-                } else {
-                    None
-                }
-            }
-        };
 
         let pages = sorted
             .into_iter()
@@ -429,7 +402,7 @@ impl DocumentRegistry {
             })
             .collect();
 
-        Some((d.name.clone(), pages, notice))
+        Some((d.name.clone(), pages))
     }
 
     pub fn cancel(&self, doc_id: &str) -> bool {
@@ -703,7 +676,73 @@ mod tests {
     }
 
     #[test]
-    fn get_export_pages_filters_sorts_and_scopes_notice_to_truncated_or_failed() {
+    fn finish_document_partial_preserves_truncation_note_over_layout_fallback_reason() {
+        let reg = DocumentRegistry::new();
+        let make_doc = |id: &str| StoredDocument {
+            id: id.into(),
+            name: "a.pdf".into(),
+            path: PathBuf::from(r"C:\docs\a.pdf"),
+            page_count: 2,
+            size_label: "1.0 MB".into(),
+            status: QueueDocStatus::Processing,
+            status_note: None,
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: HashMap::new(),
+            cancel_token: CancellationToken::new(),
+        };
+
+        reg.insert(make_doc("doc-partial-trunc"));
+        let mut trunc_res = OcrResult::new(r"C:\docs\a.pdf".into());
+        trunc_res.status = JobStatus::Partial;
+        trunc_res.layout_fallback_reason = Some("Layout model unavailable".into());
+        trunc_res.pages.push(PageResult {
+            page_num: 1,
+            markdown: "hello".into(),
+            latency: 0.1,
+            status: JobStatus::Partial,
+            error: None,
+            truncated: true,
+            tokens: Some(100),
+        });
+        let (st_trunc, note_trunc) = reg.finish_document("doc-partial-trunc", trunc_res).unwrap();
+        assert_eq!(st_trunc, QueueDocStatus::Truncated);
+        assert_eq!(
+            note_trunc.as_deref(),
+            Some("Some pages were truncated at the token limit")
+        );
+
+        reg.insert(make_doc("doc-partial-fail"));
+        let mut fail_res = OcrResult::new(r"C:\docs\a.pdf".into());
+        fail_res.status = JobStatus::Partial;
+        fail_res.layout_fallback_reason = Some("Layout model unavailable".into());
+        fail_res.pages.push(PageResult {
+            page_num: 1,
+            markdown: String::new(),
+            latency: 0.1,
+            status: JobStatus::Failed,
+            error: Some("err".into()),
+            truncated: false,
+            tokens: None,
+        });
+        let (st_fail, note_fail) = reg.finish_document("doc-partial-fail", fail_res).unwrap();
+        assert_eq!(st_fail, QueueDocStatus::Truncated);
+        assert_eq!(
+            note_fail.as_deref(),
+            Some("Some pages failed or were partially extracted")
+        );
+
+        reg.insert(make_doc("doc-success-fallback"));
+        let mut ok_res = OcrResult::new(r"C:\docs\a.pdf".into());
+        ok_res.status = JobStatus::Success;
+        ok_res.layout_fallback_reason = Some("Layout model unavailable".into());
+        let (st_ok, note_ok) = reg.finish_document("doc-success-fallback", ok_res).unwrap();
+        assert_eq!(st_ok, QueueDocStatus::Done);
+        assert_eq!(note_ok.as_deref(), Some("Layout model unavailable"));
+    }
+
+    #[test]
+    fn get_export_pages_filters_and_sorts_valid_pages() {
         let reg = DocumentRegistry::new();
         assert!(reg.get_export_pages("missing").is_none());
 
@@ -771,7 +810,7 @@ mod tests {
             cancel_token: CancellationToken::new(),
         });
 
-        let (name_done, exported_done, notice_done) = reg.get_export_pages("doc-done").unwrap();
+        let (name_done, exported_done) = reg.get_export_pages("doc-done").unwrap();
         assert_eq!(name_done, "done.pdf");
         assert_eq!(
             exported_done,
@@ -788,7 +827,6 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(notice_done, None);
 
         reg.insert(StoredDocument {
             id: "doc-trunc".into(),
@@ -803,8 +841,9 @@ mod tests {
             pages_data: pages_done.clone(),
             cancel_token: CancellationToken::new(),
         });
-        let (_, _, notice_trunc) = reg.get_export_pages("doc-trunc").unwrap();
-        assert_eq!(notice_trunc.as_deref(), Some("Truncated at limit"));
+        let (name_trunc, exported_trunc) = reg.get_export_pages("doc-trunc").unwrap();
+        assert_eq!(name_trunc, "trunc.pdf");
+        assert_eq!(exported_trunc.len(), 2);
 
         reg.insert(StoredDocument {
             id: "doc-failed".into(),
@@ -819,11 +858,9 @@ mod tests {
             pages_data: pages_done,
             cancel_token: CancellationToken::new(),
         });
-        let (_, _, notice_failed) = reg.get_export_pages("doc-failed").unwrap();
-        assert_eq!(
-            notice_failed.as_deref(),
-            Some("Extraction failed on page 4")
-        );
+        let (name_failed, exported_failed) = reg.get_export_pages("doc-failed").unwrap();
+        assert_eq!(name_failed, "failed.pdf");
+        assert_eq!(exported_failed.len(), 2);
     }
 
     #[test]
@@ -921,7 +958,7 @@ mod tests {
     }
 
     #[test]
-    fn get_export_pages_scoped_filters_page_and_scopes_notice_to_selected_page() {
+    fn get_export_pages_scoped_filters_selected_page() {
         let reg = DocumentRegistry::new();
         assert!(reg.get_export_pages_scoped("missing", Some(1)).is_none());
 
@@ -989,8 +1026,7 @@ mod tests {
             cancel_token: CancellationToken::new(),
         });
 
-        let (_, clean_pages, clean_notice) =
-            reg.get_export_pages_scoped("doc-trunc", Some(2)).unwrap();
+        let (_, clean_pages) = reg.get_export_pages_scoped("doc-trunc", Some(2)).unwrap();
         assert_eq!(
             clean_pages,
             vec![ExportPage {
@@ -999,22 +1035,15 @@ mod tests {
                 status: JobStatus::Success,
             }]
         );
-        assert_eq!(clean_notice, None);
 
-        let (_, partial_pages, partial_notice) =
-            reg.get_export_pages_scoped("doc-trunc", Some(1)).unwrap();
+        let (_, partial_pages) = reg.get_export_pages_scoped("doc-trunc", Some(1)).unwrap();
         assert_eq!(partial_pages.len(), 1);
         assert_eq!(partial_pages[0].page_num, 1);
-        assert_eq!(partial_notice.as_deref(), Some("Truncated at limit"));
 
-        let (_, trunc_flag_pages, trunc_flag_notice) =
-            reg.get_export_pages_scoped("doc-trunc", Some(4)).unwrap();
+        let (_, trunc_flag_pages) = reg.get_export_pages_scoped("doc-trunc", Some(4)).unwrap();
         assert_eq!(trunc_flag_pages.len(), 1);
-        assert_eq!(trunc_flag_notice.as_deref(), Some("Truncated at limit"));
 
-        let (_, failed_pages, failed_notice) =
-            reg.get_export_pages_scoped("doc-trunc", Some(3)).unwrap();
+        let (_, failed_pages) = reg.get_export_pages_scoped("doc-trunc", Some(3)).unwrap();
         assert!(failed_pages.is_empty());
-        assert_eq!(failed_notice, None);
     }
 }

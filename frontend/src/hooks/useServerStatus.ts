@@ -4,11 +4,14 @@ import { getServerStatus, startServer, stopServer } from '../ipc/commands';
 import { onServerStatus, safeUnlisten } from '../ipc/events';
 import { useToastContext } from '../context/ToastContext';
 
+export type ServerTransitionState = 'starting' | 'stopping' | null;
+
 export function useServerStatus(runningJobDocId: string | null) {
   const [serverStatus, setServerStatus] = useState<ServerStatusInfo | null>(null);
-  const [isTransitioning, setIsTransitioning] = useState(false);
+  const [transitionState, setTransitionState] = useState<ServerTransitionState>(null);
   const mountedRef = useRef(true);
-  const transitioningRef = useRef(false);
+  const transitionStateRef = useRef<ServerTransitionState>(null);
+  const opSeqRef = useRef(0);
   const receivedLiveStatusRef = useRef(false);
   const liveStatusSeqRef = useRef(0);
   const { toast } = useToastContext();
@@ -32,9 +35,15 @@ export function useServerStatus(runningJobDocId: string | null) {
       receivedLiveStatusRef.current = true;
       liveStatusSeqRef.current += 1;
       setServerStatus(info);
-      if (info.status === 'READY' || info.status === 'OFFLINE' || info.status === 'ERROR') {
-        transitioningRef.current = false;
-        setIsTransitioning(false);
+      const activeTransition = transitionStateRef.current;
+      if (
+        (activeTransition === 'starting' &&
+          (info.status === 'READY' || info.status === 'ERROR')) ||
+        (activeTransition === 'stopping' &&
+          (info.status === 'OFFLINE' || info.status === 'ERROR'))
+      ) {
+        transitionStateRef.current = null;
+        setTransitionState(null);
       }
     })
       .then((fn) => {
@@ -59,7 +68,7 @@ export function useServerStatus(runningJobDocId: string | null) {
   }, [toast]);
 
   const handleToggleServer = useCallback(async () => {
-    if (transitioningRef.current || isTransitioning) {
+    if (transitionStateRef.current !== null) {
       return;
     }
     const isStoppable = serverStatus?.status === 'READY' || serverStatus?.status === 'STARTING';
@@ -68,8 +77,10 @@ export function useServerStatus(runningJobDocId: string | null) {
       return;
     }
 
-    transitioningRef.current = true;
-    setIsTransitioning(true);
+    const seq = ++opSeqRef.current;
+    const nextTransition: ServerTransitionState = isStoppable ? 'stopping' : 'starting';
+    transitionStateRef.current = nextTransition;
+    setTransitionState(nextTransition);
     const liveSeqBefore = liveStatusSeqRef.current;
     try {
       const next = isStoppable ? await stopServer() : await startServer();
@@ -83,16 +94,19 @@ export function useServerStatus(runningJobDocId: string | null) {
         toast.error(err instanceof Error ? err.message : String(err));
       }
     } finally {
-      transitioningRef.current = false;
-      if (mountedRef.current) {
-        setIsTransitioning(false);
+      if (opSeqRef.current === seq) {
+        transitionStateRef.current = null;
+        if (mountedRef.current) {
+          setTransitionState(null);
+        }
       }
     }
-  }, [isTransitioning, serverStatus?.status, runningJobDocId, toast]);
+  }, [serverStatus?.status, runningJobDocId, toast]);
 
   return {
     serverStatus,
-    isTransitioning,
+    transitionState,
+    isTransitioning: transitionState !== null,
     isEngineOnline: serverStatus?.status === 'READY',
     handleToggleServer,
   };

@@ -743,6 +743,79 @@ describe('Workspace Components', () => {
     expect(screen.getByRole('button', { name: 'Start Engine' })).toBeEnabled();
   });
 
+  it('respects explicit transitionState prop in Sidebar even when serverStatus is intermediate or stale', () => {
+    const noop = vi.fn();
+    const { rerender } = render(
+      <Sidebar
+        activeTab="workspace"
+        isCollapsed={false}
+        documents={[]}
+        selectedDocId={null}
+        serverStatus={{
+          status: 'STARTING',
+          message: 'Starting...',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: null,
+          recent_logs: [],
+        }}
+        backend="cuda"
+        isExtracting={false}
+        isTransitioning={true}
+        transitionState="starting"
+        onSelectTab={noop}
+        onToggleCollapse={noop}
+        onNewDocument={noop}
+        onSelectDoc={noop}
+        onClearFinished={noop}
+        onRetryDoc={noop}
+        onRemoveDoc={noop}
+        onCancelWait={noop}
+        onToggleServer={noop}
+        onOpenLogsFolder={noop}
+      />
+    );
+
+    const startingBtn = screen.getByRole('button', { name: 'Starting Engine' });
+    expect(startingBtn).toBeDisabled();
+    expect(startingBtn).toHaveTextContent('Starting...');
+    expect(startingBtn).not.toHaveTextContent('Stopping...');
+
+    rerender(
+      <Sidebar
+        activeTab="workspace"
+        isCollapsed={false}
+        documents={[]}
+        selectedDocId={null}
+        serverStatus={{
+          status: 'OFFLINE',
+          message: 'Offline',
+          endpoint: 'http://127.0.0.1:8080/v1',
+          pid: null,
+          recent_logs: [],
+        }}
+        backend="cuda"
+        isExtracting={false}
+        isTransitioning={true}
+        transitionState="stopping"
+        onSelectTab={noop}
+        onToggleCollapse={noop}
+        onNewDocument={noop}
+        onSelectDoc={noop}
+        onClearFinished={noop}
+        onRetryDoc={noop}
+        onRemoveDoc={noop}
+        onCancelWait={noop}
+        onToggleServer={noop}
+        onOpenLogsFolder={noop}
+      />
+    );
+
+    const stoppingBtn = screen.getByRole('button', { name: 'Stopping Engine' });
+    expect(stoppingBtn).toBeDisabled();
+    expect(stoppingBtn).toHaveTextContent('Stopping...');
+    expect(stoppingBtn).not.toHaveTextContent('Starting...');
+  });
+
   it('supports keyboard navigation, Escape focus return, Recommended badge, and Syncs with Settings in ExtractionOptionsPopover', () => {
     const onClose = vi.fn();
     render(

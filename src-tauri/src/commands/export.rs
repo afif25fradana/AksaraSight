@@ -113,19 +113,15 @@ pub fn export_document_with_options(
                 .map_err(|e| format!("Failed to write Markdown file: {e}"))?;
         }
         ExportFormat::Docx => {
-            let (_name, pages, notice) = registry
+            let (_name, pages) = registry
                 .get_export_pages_scoped(doc_id, options.page_number)
                 .ok_or_else(|| format!("Document '{doc_id}' not found"))?;
             if pages.is_empty() {
                 return Err("No extracted text available to export".to_string());
             }
-            let bytes = generate_docx_bytes_with_options(
-                &pages,
-                notice.as_deref(),
-                None,
-                options.include_page_breaks,
-            )
-            .map_err(|e| format!("Failed to generate Word document: {e}"))?;
+            let bytes =
+                generate_docx_bytes_with_options(&pages, None, None, options.include_page_breaks)
+                    .map_err(|e| format!("Failed to generate Word document: {e}"))?;
             write_bytes_atomic(&sanitized_path, &bytes)
                 .map_err(|e| format!("Failed to write Word document: {e}"))?;
         }
@@ -476,6 +472,8 @@ mod tests {
         assert!(xml_no_breaks.contains("Alpha page"));
         assert!(xml_no_breaks.contains("Beta page"));
         assert!(!xml_no_breaks.contains("<w:br w:type=\"page\"/>"));
+        assert!(!xml_no_breaks.contains("[Notice:"));
+        assert!(!xml_no_breaks.contains("Page 3 failed"));
 
         let docx_scoped = export_document_with_options(
             &registry,

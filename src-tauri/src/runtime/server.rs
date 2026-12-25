@@ -238,6 +238,7 @@ impl Drop for StartingGuard<'_> {
 }
 
 pub struct ServerManager {
+    stop_lock: Mutex<()>,
     inner: Mutex<ManagedInner>,
     health_client: reqwest::Client,
     #[cfg(test)]
@@ -251,6 +252,7 @@ impl ServerManager {
             .build()
             .expect("reqwest client");
         Self {
+            stop_lock: Mutex::new(()),
             inner: Mutex::new(ManagedInner {
                 child: None,
                 job: None,
@@ -302,6 +304,7 @@ impl ServerManager {
             }
         });
         guard.starting
+            || guard.stopping
             || child_running
             || matches!(guard.status, ServerStatus::Starting | ServerStatus::Ready)
     }
@@ -321,7 +324,7 @@ impl ServerManager {
     ) -> Result<(), ServerError> {
         let start_gen = {
             let mut guard = lock_or_recover(&self.inner);
-            if guard.starting {
+            if guard.starting || guard.stopping {
                 return Err(ServerError::AlreadyRunning);
             }
             if let Some(child) = guard.child.as_mut() {
@@ -707,12 +710,13 @@ impl ServerManager {
     }
 
     pub fn stop(&self) {
+        // Serialize teardown so concurrent stop() calls cannot clear `stopping` early.
+        let _stop_guard = lock_or_recover(&self.stop_lock);
         let (mut child_opt, job_opt, readers) = {
             let mut guard = lock_or_recover(&self.inner);
             guard.stopping = true;
             guard.generation = guard.generation.wrapping_add(1);
             guard.startup_deadline = None;
-            guard.status = ServerStatus::Offline;
             guard.message = "Stopping server...".to_string();
             (
                 guard.child.take(),
@@ -1389,5 +1393,115 @@ mod tests {
         assert_eq!(lines[0], "before");
         assert!(lines[1].contains('\u{FFFD}') && lines[1].contains("invalid"));
         assert_eq!(lines[2], "after");
+    }
+
+    #[test]
+    fn stop_keeps_active_non_offline_and_blocks_start_until_teardown_finishes() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = std::thread::spawn(move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let mgr = Arc::new(ServerManager::new("http://127.0.0.1:8080/v1".into()));
+        {
+            let mut guard = lock_or_recover(&mgr.inner);
+            guard.status = ServerStatus::Ready;
+            guard.log_readers.push(blocker);
+        }
+
+        let mgr_stop = Arc::clone(&mgr);
+        let stop_thread = std::thread::spawn(move || mgr_stop.stop());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !lock_or_recover(&mgr.inner).stopping {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stop() did not enter teardown phase"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let active_mid_stop = mgr.is_active();
+        let status_mid_stop = mgr.status_snapshot().status;
+        let settings = AppSettings::default();
+        let start_mid_stop = mgr.start_with_paths(
+            &settings,
+            PathBuf::from("nonexistent-llama-server.exe"),
+            PathBuf::from("model.gguf"),
+            PathBuf::from("mmproj.gguf"),
+        );
+
+        let _ = release_tx.send(());
+        stop_thread.join().unwrap();
+
+        assert!(
+            active_mid_stop,
+            "server must remain active while stop() teardown is in flight"
+        );
+        assert_ne!(
+            status_mid_stop,
+            ServerStatus::Offline,
+            "server status must not transition to Offline before teardown finishes"
+        );
+        assert!(
+            matches!(start_mid_stop, Err(ServerError::AlreadyRunning)),
+            "start_with_paths must reject with AlreadyRunning during stop() teardown, got {start_mid_stop:?}"
+        );
+        assert!(!mgr.is_active());
+        assert_eq!(mgr.status_snapshot().status, ServerStatus::Offline);
+    }
+
+    #[test]
+    fn concurrent_stop_waits_for_teardown_instead_of_clearing_stopping_early() {
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = std::thread::spawn(move || {
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let mgr = Arc::new(ServerManager::new("http://127.0.0.1:8080/v1".into()));
+        {
+            let mut guard = lock_or_recover(&mgr.inner);
+            guard.status = ServerStatus::Ready;
+            guard.log_readers.push(blocker);
+        }
+
+        let mgr_t1 = Arc::clone(&mgr);
+        let t1 = std::thread::spawn(move || mgr_t1.stop());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !lock_or_recover(&mgr.inner).stopping {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first stop() did not enter teardown phase"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let (t2_done_tx, t2_done_rx) = std::sync::mpsc::channel::<()>();
+        let mgr_t2 = Arc::clone(&mgr);
+        let t2 = std::thread::spawn(move || {
+            mgr_t2.stop();
+            let _ = t2_done_tx.send(());
+        });
+
+        let t2_finished_early = t2_done_rx.recv_timeout(Duration::from_millis(80)).is_ok();
+        let still_stopping = lock_or_recover(&mgr.inner).stopping;
+        let still_active = mgr.is_active();
+
+        let _ = release_tx.send(());
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert!(
+            !t2_finished_early,
+            "concurrent stop() must wait for first teardown instead of returning early"
+        );
+        assert!(
+            still_stopping,
+            "concurrent stop() must not clear stopping flag before first teardown finishes"
+        );
+        assert!(still_active);
+        assert!(!mgr.is_active());
+        assert_eq!(mgr.status_snapshot().status, ServerStatus::Offline);
     }
 }

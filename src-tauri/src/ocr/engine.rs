@@ -177,6 +177,12 @@ impl CachedLayoutEntry {
     }
 }
 
+#[derive(Default)]
+struct CachedLayoutState {
+    epoch: u64,
+    entry: Option<CachedLayoutEntry>,
+}
+
 enum LayoutResolveOutcome {
     Ready(Arc<dyn LayoutBackend>),
     Missing,
@@ -189,7 +195,7 @@ pub struct OcrEngine {
     layout_override: Option<Arc<dyn LayoutBackend>>,
     layout_models_dir_override: Option<PathBuf>,
     pdfium_dll_override: Option<PathBuf>,
-    cached_layout: std::sync::Mutex<Option<CachedLayoutEntry>>,
+    cached_layout: std::sync::Mutex<CachedLayoutState>,
 }
 
 impl Default for OcrEngine {
@@ -205,7 +211,7 @@ impl OcrEngine {
             layout_override: None,
             layout_models_dir_override: None,
             pdfium_dll_override: None,
-            cached_layout: std::sync::Mutex::new(None),
+            cached_layout: std::sync::Mutex::new(CachedLayoutState::default()),
         }
     }
 
@@ -220,14 +226,14 @@ impl OcrEngine {
             layout_override,
             layout_models_dir_override,
             pdfium_dll_override,
-            cached_layout: std::sync::Mutex::new(None),
+            cached_layout: std::sync::Mutex::new(CachedLayoutState::default()),
         }
     }
 
     pub fn invalidate_layout_cache(&self) {
-        if let Ok(mut guard) = self.cached_layout.lock() {
-            *guard = None;
-        }
+        let mut guard = self.cached_layout.lock().unwrap_or_else(|p| p.into_inner());
+        guard.epoch = guard.epoch.wrapping_add(1);
+        guard.entry = None;
     }
 
     async fn resolve_layout_detector_with<FFast, FVerify>(
@@ -242,7 +248,10 @@ impl OcrEngine {
             + 'static,
     {
         let models_dir = self.layout_models_dir_override.clone();
-        let cached_snapshot = self.cached_layout.lock().ok().and_then(|g| g.clone());
+        let (start_epoch, cached_snapshot) = {
+            let guard = self.cached_layout.lock().unwrap_or_else(|p| p.into_inner());
+            (guard.epoch, guard.entry.clone())
+        };
 
         let join_res = tokio::task::spawn_blocking(move || {
             let fast_path = match fast_check(models_dir.as_deref()) {
@@ -287,8 +296,9 @@ impl OcrEngine {
 
         match join_res {
             Ok((maybe_entry, outcome)) => {
-                if let Ok(mut guard) = self.cached_layout.lock() {
-                    *guard = maybe_entry;
+                let mut guard = self.cached_layout.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.epoch == start_epoch {
+                    guard.entry = maybe_entry;
                 }
                 outcome
             }
@@ -769,6 +779,7 @@ impl OcrEngine {
                             }
                         }
                         Err(LayoutError::CorruptModel(_, reason)) => {
+                            self.invalidate_layout_cache();
                             result.aborted = true;
                             result.error = Some(reason);
                             page_res = Some(PageResult {
@@ -782,6 +793,7 @@ impl OcrEngine {
                             });
                         }
                         Err(err) => {
+                            self.invalidate_layout_cache();
                             if result.layout_fallback_reason.is_none() {
                                 result.layout_fallback_reason = Some(err.to_string());
                             }
@@ -1281,7 +1293,7 @@ mod tests {
         assert!(
             matches!(fourth, LayoutResolveOutcome::CorruptAbort(msg) if msg.contains("SHA-256"))
         );
-        assert!(engine.cached_layout.lock().unwrap().is_none());
+        assert!(engine.cached_layout.lock().unwrap().entry.is_none());
     }
 
     #[tokio::test]
@@ -1491,6 +1503,210 @@ mod tests {
         assert!(
             raw_req.contains("\"model\":\"paddleocr-vl\""),
             "expected model alias 'paddleocr-vl' in ChatPayload, got: {raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_layout_detector_discards_stale_build_after_concurrent_invalidation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempdir().unwrap();
+        let model_path = dir.path().join("inference.onnx");
+        fs::write(&model_path, b"model-v1").unwrap();
+
+        let engine = Arc::new(OcrEngine::with_overrides(
+            VlmClient::new(0.01),
+            None,
+            Some(dir.path().to_path_buf()),
+            None,
+        ));
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let p1 = model_path.clone();
+        let p2 = model_path.clone();
+
+        let eng_clone = Arc::clone(&engine);
+        let first_task = tokio::spawn(async move {
+            eng_clone
+                .resolve_layout_detector_with(
+                    move |_| Ok(Some(p1)),
+                    move |_| {
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        Ok(Arc::new(LayoutDetector::new(p2, 0.3)))
+                    },
+                )
+                .await
+        });
+
+        entered_rx.await.expect("builder should enter");
+        engine.invalidate_layout_cache();
+        let _ = release_tx.send(());
+
+        let first = match first_task.await.unwrap() {
+            LayoutResolveOutcome::Ready(d) => d,
+            _ => panic!("expected first build ready"),
+        };
+
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&verify_calls);
+        let p3 = model_path.clone();
+        let p4 = model_path.clone();
+        let second = match engine
+            .resolve_layout_detector_with(
+                move |_| Ok(Some(p3)),
+                move |_| {
+                    calls_ref.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(LayoutDetector::new(p4, 0.3)))
+                },
+            )
+            .await
+        {
+            LayoutResolveOutcome::Ready(d) => d,
+            _ => panic!("expected second build ready"),
+        };
+
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            1,
+            "stale build completed after invalidation must not populate cache"
+        );
+        assert!(!Arc::ptr_eq(&first, &second));
+    }
+
+    #[tokio::test]
+    async fn process_document_invalidates_layout_cache_on_detect_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailingLayout(bool);
+        impl LayoutBackend for FailingLayout {
+            fn detect(&self, _img: &RgbImage) -> Result<PageLayout, LayoutError> {
+                if self.0 {
+                    Err(LayoutError::CorruptModel(
+                        PathBuf::from("inference.onnx"),
+                        "corrupt runtime".into(),
+                    ))
+                } else {
+                    Err(LayoutError::Unavailable("ort session error".into()))
+                }
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("page.png");
+        RgbImage::from_pixel(100, 100, Rgb([200, 200, 200]))
+            .save(&img_path)
+            .unwrap();
+        let model_path = dir.path().join("inference.onnx");
+        fs::write(&model_path, b"model-v1").unwrap();
+
+        // Case 1: LayoutError::Unavailable invalidates cached layout session
+        let (port, srv) = spawn_mock_vlm(1, "fallback").await;
+        let settings = AppSettings {
+            port,
+            two_stage_layout: true,
+            ..Default::default()
+        };
+        let cfg = JobConfig::from_settings(&settings);
+        let cancel = CancellationToken::new();
+
+        let engine_unavail = OcrEngine::with_overrides(
+            VlmClient::new(0.01),
+            Some(Arc::new(FailingLayout(false))),
+            Some(dir.path().to_path_buf()),
+            None,
+        );
+        let calls_unavail = Arc::new(AtomicUsize::new(0));
+        let p = model_path.clone();
+        let c = Arc::clone(&calls_unavail);
+        let _ = engine_unavail
+            .resolve_layout_detector_with(
+                {
+                    let p = p.clone();
+                    move |_| Ok(Some(p))
+                },
+                move |_| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(LayoutDetector::new(p, 0.3)))
+                },
+            )
+            .await;
+        assert_eq!(calls_unavail.load(Ordering::SeqCst), 1);
+
+        let res_unavail = engine_unavail
+            .process_document(&img_path, &settings, &cfg, &cancel, |_, _, _| {})
+            .await;
+        srv.await.unwrap();
+        assert!(res_unavail.layout_fallback_reason.is_some());
+
+        let p = model_path.clone();
+        let c = Arc::clone(&calls_unavail);
+        let _ = engine_unavail
+            .resolve_layout_detector_with(
+                {
+                    let p = p.clone();
+                    move |_| Ok(Some(p))
+                },
+                move |_| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(LayoutDetector::new(p, 0.3)))
+                },
+            )
+            .await;
+        assert_eq!(
+            calls_unavail.load(Ordering::SeqCst),
+            2,
+            "LayoutError::Unavailable during detect must invalidate layout cache"
+        );
+
+        // Case 2: LayoutError::CorruptModel invalidates cached layout session
+        let engine_corrupt = OcrEngine::with_overrides(
+            VlmClient::new(0.01),
+            Some(Arc::new(FailingLayout(true))),
+            Some(dir.path().to_path_buf()),
+            None,
+        );
+        let calls_corrupt = Arc::new(AtomicUsize::new(0));
+        let p = model_path.clone();
+        let c = Arc::clone(&calls_corrupt);
+        let _ = engine_corrupt
+            .resolve_layout_detector_with(
+                {
+                    let p = p.clone();
+                    move |_| Ok(Some(p))
+                },
+                move |_| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(LayoutDetector::new(p, 0.3)))
+                },
+            )
+            .await;
+        assert_eq!(calls_corrupt.load(Ordering::SeqCst), 1);
+
+        let res_corrupt = engine_corrupt
+            .process_document(&img_path, &settings, &cfg, &cancel, |_, _, _| {})
+            .await;
+        assert!(res_corrupt.aborted);
+
+        let p = model_path.clone();
+        let c = Arc::clone(&calls_corrupt);
+        let _ = engine_corrupt
+            .resolve_layout_detector_with(
+                {
+                    let p = p.clone();
+                    move |_| Ok(Some(p))
+                },
+                move |_| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(LayoutDetector::new(p, 0.3)))
+                },
+            )
+            .await;
+        assert_eq!(
+            calls_corrupt.load(Ordering::SeqCst),
+            2,
+            "LayoutError::CorruptModel during detect must invalidate layout cache"
         );
     }
 }

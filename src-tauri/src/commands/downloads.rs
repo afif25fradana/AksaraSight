@@ -192,23 +192,42 @@ impl ProgressEmitter {
     }
 }
 
+pub(crate) fn try_start_download_guarded(
+    downloads: &Mutex<DownloadCoordinator>,
+    target: DownloadTarget,
+    parent_shutdown: &CancellationToken,
+    preflight: impl FnOnce() -> Result<(), String>,
+    on_started: impl FnOnce(),
+) -> Result<CancellationToken, String> {
+    // Hold downloads lock across preflight, slot claim, and on_started (DAG: downloads -> inner state).
+    let mut guard = downloads
+        .lock()
+        .map_err(|_| "Downloads lock poisoned".to_string())?;
+    preflight()?;
+    let token = guard.try_start(target, parent_shutdown)?;
+    on_started();
+    Ok(token)
+}
+
 fn spawn_download_task<F, Fut>(
     app: AppHandle,
     state: &AppState,
     target: DownloadTarget,
+    preflight: impl FnOnce() -> Result<(), String>,
+    on_started: impl FnOnce(),
     work: F,
 ) -> Result<(), String>
 where
     F: FnOnce(CancellationToken, ProgressEmitter) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = Result<(), DownloaderError>> + Send + 'static,
 {
-    let token = {
-        let mut guard = state
-            .downloads
-            .lock()
-            .map_err(|_| "Downloads lock poisoned".to_string())?;
-        guard.try_start(target, &state.app_shutdown)?
-    };
+    let token = try_start_download_guarded(
+        &state.downloads,
+        target,
+        &state.app_shutdown,
+        preflight,
+        on_started,
+    )?;
     emit_or_warn(&app, "download-progress", initial_progress_event(target));
     let downloads = Arc::clone(&state.downloads);
 
@@ -369,13 +388,14 @@ pub async fn download_runtime(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    guard_server_inactive(&state.server)?;
     let client = state.http_client.clone();
     let force_reinstall = force.unwrap_or(false);
     spawn_download_task(
         app,
         &state,
         DownloadTarget::Runtime,
+        || guard_server_inactive(&state.server),
+        || {},
         move |token, mut progress| async move {
             ensure_runtime(&client, backend, force_reinstall, &token, |p| {
                 progress.report(p)
@@ -388,12 +408,13 @@ pub async fn download_runtime(
 
 #[tauri::command]
 pub async fn download_vlm_model(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    guard_server_inactive(&state.server)?;
     let client = state.http_client.clone();
     spawn_download_task(
         app,
         &state,
         DownloadTarget::VlmModel,
+        || guard_server_inactive(&state.server),
+        || {},
         move |token, mut progress| async move {
             dl_vlm(&client, &vlm_models_dir(), &token, |p| progress.report(p))
                 .await
@@ -407,15 +428,15 @@ pub async fn download_layout_model(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    guard_no_active_extraction(&state.registry)?;
     let client = state.http_client.clone();
     let engine = Arc::clone(&state.engine);
     spawn_download_task(
         app,
         &state,
         DownloadTarget::LayoutModel,
+        || guard_no_active_extraction(&state.registry),
+        || state.engine.invalidate_layout_cache(),
         move |token, mut progress| async move {
-            engine.invalidate_layout_cache();
             let res = dl_layout(&client, &layout_models_dir(), &token, |p| {
                 progress.report(p)
             })

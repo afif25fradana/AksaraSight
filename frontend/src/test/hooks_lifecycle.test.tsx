@@ -853,4 +853,142 @@ describe('Hook Lifecycle & Async IPC Races', () => {
       )
     ).toBe(true);
   });
+
+  it('tracks transitionState direction and only clears on matching terminal server-status events', async () => {
+    const startDeferred = createDeferred<ServerStatusInfo>();
+    const stopDeferred = createDeferred<ServerStatusInfo>();
+
+    invokeMock.mockImplementation((cmd: string) => {
+      switch (cmd) {
+        case 'get_server_status':
+          return Promise.resolve({
+            status: 'OFFLINE',
+            message: 'Offline',
+            endpoint: 'http://127.0.0.1:8080/v1',
+            pid: null,
+            recent_logs: [],
+          });
+        case 'start_server':
+          return startDeferred.promise;
+        case 'stop_server':
+          return stopDeferred.promise;
+        default:
+          return Promise.reject(new Error(`Unexpected IPC command: ${cmd}`));
+      }
+    });
+
+    const { result } = renderHook(() => useServerStatus(null), { wrapper });
+    await waitFor(() => expect(result.current.serverStatus?.status).toBe('OFFLINE'));
+    expect(result.current.transitionState).toBeNull();
+
+    // Start transition: stale OFFLINE and intermediate STARTING must not clear 'starting'
+    let startPromise!: Promise<void>;
+    act(() => {
+      startPromise = result.current.handleToggleServer();
+    });
+    expect(result.current.transitionState).toBe('starting');
+    expect(result.current.isTransitioning).toBe(true);
+
+    act(() => {
+      emitListenEvent('server-status', {
+        status: 'OFFLINE',
+        message: 'Stale offline',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: null,
+        recent_logs: [],
+      });
+    });
+    expect(result.current.transitionState).toBe('starting');
+    expect(result.current.isTransitioning).toBe(true);
+
+    act(() => {
+      emitListenEvent('server-status', {
+        status: 'STARTING',
+        message: 'Starting...',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: 1234,
+        recent_logs: [],
+      });
+    });
+    expect(result.current.transitionState).toBe('starting');
+    expect(result.current.isTransitioning).toBe(true);
+
+    act(() => {
+      emitListenEvent('server-status', {
+        status: 'READY',
+        message: 'Ready',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: 1234,
+        recent_logs: [],
+      });
+    });
+    expect(result.current.transitionState).toBeNull();
+    expect(result.current.isTransitioning).toBe(false);
+
+    await act(async () => {
+      startDeferred.resolve({
+        status: 'READY',
+        message: 'Ready',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: 1234,
+        recent_logs: [],
+      });
+      await startPromise;
+    });
+
+    // Stop transition: stale READY and intermediate STARTING must not clear 'stopping'
+    let stopPromise!: Promise<void>;
+    act(() => {
+      stopPromise = result.current.handleToggleServer();
+    });
+    expect(result.current.transitionState).toBe('stopping');
+    expect(result.current.isTransitioning).toBe(true);
+
+    act(() => {
+      emitListenEvent('server-status', {
+        status: 'READY',
+        message: 'Stale ready',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: 1234,
+        recent_logs: [],
+      });
+    });
+    expect(result.current.transitionState).toBe('stopping');
+    expect(result.current.isTransitioning).toBe(true);
+
+    act(() => {
+      emitListenEvent('server-status', {
+        status: 'STARTING',
+        message: 'Stale starting',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: 1234,
+        recent_logs: [],
+      });
+    });
+    expect(result.current.transitionState).toBe('stopping');
+    expect(result.current.isTransitioning).toBe(true);
+
+    act(() => {
+      emitListenEvent('server-status', {
+        status: 'OFFLINE',
+        message: 'Stopped',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: null,
+        recent_logs: [],
+      });
+    });
+    expect(result.current.transitionState).toBeNull();
+    expect(result.current.isTransitioning).toBe(false);
+
+    await act(async () => {
+      stopDeferred.resolve({
+        status: 'OFFLINE',
+        message: 'Stopped',
+        endpoint: 'http://127.0.0.1:8080/v1',
+        pid: null,
+        recent_logs: [],
+      });
+      await stopPromise;
+    });
+  });
 });

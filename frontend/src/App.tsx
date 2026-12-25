@@ -125,7 +125,7 @@ function AppContent() {
     handleExportDocument,
   } = useExtractionQueue(settings.dpi);
 
-  const { serverStatus, isTransitioning, isEngineOnline, handleToggleServer } =
+  const { serverStatus, transitionState, isTransitioning, isEngineOnline, handleToggleServer } =
     useServerStatus(runningJobDocId);
 
   const closeLightbox = useCallback(() => {
@@ -381,6 +381,7 @@ function AppContent() {
         backend={settings.backend}
         isExtracting={runningJobDocId !== null}
         isTransitioning={isTransitioning}
+        transitionState={transitionState}
         onSelectTab={handleTabChange}
         onToggleCollapse={handleToggleSidebar}
         onNewDocument={handleNewDocument}

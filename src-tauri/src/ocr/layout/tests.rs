@@ -458,6 +458,74 @@ fn merge_bbox_large_drops_contained_large_mode_boxes_only() {
 }
 
 #[test]
+fn image_container_does_not_suppress_contained_title_formula_or_chart() {
+    let rows = [
+        // 700x700 image (49% of 1000x1000 page, kept by full-page filter)
+        make_row(14, 0.95, rect_quad(50.0, 50.0, 750.0, 750.0)),
+        // Contained doc_title, display_formula, chart
+        make_row(6, 0.90, rect_quad(80.0, 80.0, 350.0, 140.0)),
+        make_row(5, 0.88, rect_quad(80.0, 200.0, 350.0, 280.0)),
+        make_row(3, 0.86, rect_quad(80.0, 350.0, 500.0, 650.0)),
+    ];
+    let q = 4;
+    let qi = [0, 1, 2, 3];
+    let rel = vec![0.0; q * q];
+    let roor = vec![0.0; q * q];
+
+    let layout = decode_simple(&rows, &qi, q, &rel, &roor, None, (1000, 1000)).unwrap();
+    let labels: Vec<&str> = layout.boxes.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        vec!["image", "doc_title", "display_formula", "chart"]
+    );
+}
+
+#[test]
+fn text_container_does_not_suppress_contained_formulas() {
+    let rows = [
+        // Large text container
+        make_row(22, 0.95, rect_quad(50.0, 50.0, 800.0, 400.0)),
+        // Contained display_formula and inline_formula
+        make_row(5, 0.90, rect_quad(100.0, 80.0, 400.0, 160.0)),
+        make_row(15, 0.88, rect_quad(100.0, 220.0, 260.0, 260.0)),
+    ];
+    let q = 4;
+    let qi = [0, 1, 2];
+    let rel = vec![0.0; q * q];
+    let roor = vec![0.0; q * q];
+
+    let layout = decode_simple(&rows, &qi, q, &rel, &roor, None, (1000, 1000)).unwrap();
+    let labels: Vec<&str> = layout.boxes.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, vec!["text", "display_formula", "inline_formula"]);
+}
+
+#[test]
+fn table_abstract_algorithm_suppress_contained_text_footnote_number() {
+    let rows = [
+        // Table containing text, footnote, number -> all 3 inner boxes suppressed
+        make_row(21, 0.95, rect_quad(20.0, 20.0, 450.0, 300.0)),
+        make_row(22, 0.85, rect_quad(40.0, 40.0, 200.0, 90.0)),
+        make_row(10, 0.82, rect_quad(40.0, 110.0, 200.0, 160.0)),
+        make_row(16, 0.80, rect_quad(250.0, 40.0, 320.0, 90.0)),
+        // Abstract containing text -> text suppressed
+        make_row(0, 0.94, rect_quad(500.0, 20.0, 950.0, 250.0)),
+        make_row(22, 0.84, rect_quad(530.0, 50.0, 900.0, 200.0)),
+        // Algorithm containing text and number -> both suppressed
+        make_row(1, 0.93, rect_quad(20.0, 400.0, 450.0, 700.0)),
+        make_row(22, 0.83, rect_quad(50.0, 440.0, 350.0, 520.0)),
+        make_row(16, 0.81, rect_quad(50.0, 550.0, 120.0, 600.0)),
+    ];
+    let q = 9;
+    let qi = [0, 1, 2, 3, 4, 5, 6, 7, 8];
+    let rel = vec![0.0; q * q];
+    let roor = vec![0.0; q * q];
+
+    let layout = decode_simple(&rows, &qi, q, &rel, &roor, None, (1000, 1000)).unwrap();
+    let labels: Vec<&str> = layout.boxes.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, vec!["table", "abstract", "algorithm"]);
+}
+
+#[test]
 fn d2ro_orders_multicolumn_breaks_cycles_handles_components_dup_qi_and_extreme_logits() {
     let q = 6;
     let set_mat = |mat: &mut [f32], i: usize, j: usize, v: f32| {
@@ -557,8 +625,8 @@ fn crop_region_and_layout_region_handle_sentinels_bounds_overflow_and_zero_image
         Err(LayoutError::InvalidCrop(_, 0, 0))
     ));
 
-    // crop_layout_region delegates cleanly with Some(&warp) or None
-    let lbox = make_box("text", 22, [10, 20, 50, 40], 0);
+    // crop_layout_region delegates cleanly with Some(&warp) or None for >= 28px crops
+    let lbox = make_box("text", 22, [10, 20, 50, 50], 0);
     let warp = PageWarpParams {
         roll_deg: 0.5,
         quadrant_conf: 0.99,
@@ -567,8 +635,46 @@ fn crop_region_and_layout_region_handle_sentinels_bounds_overflow_and_zero_image
         ky: 0.0,
     };
     let via_layout = crop_layout_region(&img, &lbox, Some(&warp), 0).unwrap();
-    assert_eq!(via_layout.dimensions(), (40, 20));
+    assert_eq!(via_layout.dimensions(), (40, 30));
     assert_eq!(*via_layout.get_pixel(0, 0), Rgb([12, 34, 56]));
+}
+
+#[test]
+fn crop_layout_region_centers_sub_28px_crops_on_white_canvas() {
+    let mut img = RgbImage::from_pixel(200, 100, Rgb([200, 200, 200]));
+    img.put_pixel(10, 20, Rgb([10, 20, 30]));
+    img.put_pixel(19, 31, Rgb([40, 50, 60]));
+
+    // Raw crop_region stays unpadded
+    let raw = crop_region(&img, [10, 20, 20, 32], 0).unwrap();
+    assert_eq!(raw.dimensions(), (10, 12));
+
+    // 10x12 -> centered on 28x28 white canvas at offset (9, 8)
+    let small_box = make_box("inline_formula", 15, [10, 20, 20, 32], 0);
+    let small = crop_layout_region(&img, &small_box, None, 0).unwrap();
+    assert_eq!(small.dimensions(), (28, 28));
+    assert_eq!(*small.get_pixel(0, 0), Rgb([255, 255, 255]));
+    assert_eq!(*small.get_pixel(27, 27), Rgb([255, 255, 255]));
+    assert_eq!(*small.get_pixel(9, 8), Rgb([10, 20, 30]));
+    assert_eq!(*small.get_pixel(18, 19), Rgb([40, 50, 60]));
+
+    // 40x20 -> centered on 40x28 white canvas at offset (0, 4)
+    img.put_pixel(50, 10, Rgb([11, 22, 33]));
+    let wide_box = make_box("text", 22, [50, 10, 90, 30], 0);
+    let wide = crop_layout_region(&img, &wide_box, None, 0).unwrap();
+    assert_eq!(wide.dimensions(), (40, 28));
+    assert_eq!(*wide.get_pixel(0, 0), Rgb([255, 255, 255]));
+    assert_eq!(*wide.get_pixel(39, 27), Rgb([255, 255, 255]));
+    assert_eq!(*wide.get_pixel(0, 4), Rgb([11, 22, 33]));
+
+    // 12x40 -> centered on 28x40 white canvas at offset (8, 0)
+    img.put_pixel(100, 10, Rgb([77, 88, 99]));
+    let tall_box = make_box("number", 16, [100, 10, 112, 50], 0);
+    let tall = crop_layout_region(&img, &tall_box, None, 0).unwrap();
+    assert_eq!(tall.dimensions(), (28, 40));
+    assert_eq!(*tall.get_pixel(0, 0), Rgb([255, 255, 255]));
+    assert_eq!(*tall.get_pixel(27, 39), Rgb([255, 255, 255]));
+    assert_eq!(*tall.get_pixel(8, 0), Rgb([77, 88, 99]));
 }
 
 #[test]
@@ -657,4 +763,45 @@ fn stitch_regions_formats_headings_and_handles_failed_regions() {
         stitch_regions(&[failed_empty, failed_with_md]),
         "[Region 1 (table) failed: VLM timeout]\n\n> [Region 2 (text) failed: HTTP 500]"
     );
+}
+
+#[test]
+fn stitch_regions_wraps_undelimited_formulas_and_is_idempotent() {
+    let cases = [
+        ("display_formula", r"E = mc^2", r"$$E = mc^2$$"),
+        (
+            "display_formula",
+            "\\begin{aligned}\na &= b\n\\end{aligned}",
+            "$$\n\\begin{aligned}\na &= b\n\\end{aligned}\n$$",
+        ),
+        ("inline_formula", r"x^2 + y^2", r"$x^2 + y^2$"),
+        ("inline_formula", "a\n+ b", "$$\na\n+ b\n$$"),
+        ("display_formula", r"$$E = mc^2$$", r"$$E = mc^2$$"),
+        ("display_formula", r"\[E = mc^2\]", r"\[E = mc^2\]"),
+        ("inline_formula", r"\(x^2\)", r"\(x^2\)"),
+        ("inline_formula", r"$x^2$", r"$x^2$"),
+        ("display_formula", r"where $x > 0$", r"where $x > 0$"),
+        ("display_formula", r"500\$ + 200\$", r"$$500\$ + 200\$$$"),
+        ("display_formula", r"a \\$ b", r"a \\$ b"),
+        (
+            "display_formula",
+            "<TABLE><tr><td>1</td></tr></TABLE>",
+            "<TABLE><tr><td>1</td></tr></TABLE>",
+        ),
+        (
+            "display_formula",
+            "```latex\nx = 1\n```",
+            "```latex\nx = 1\n```",
+        ),
+    ];
+
+    for (label, input, expected) in cases {
+        let once = stitch_regions(&[make_region(label, input, RegionStatus::Success, None)]);
+        assert_eq!(once, expected, "label={label}, input={input:?}");
+        let twice = stitch_regions(&[make_region(label, &once, RegionStatus::Success, None)]);
+        assert_eq!(
+            twice, once,
+            "idempotence failed for label={label}, input={input:?}"
+        );
+    }
 }

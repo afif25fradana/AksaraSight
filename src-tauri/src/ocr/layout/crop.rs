@@ -1,6 +1,8 @@
-use image::RgbImage;
+use image::{Rgb, RgbImage};
 
 use super::{LayoutBox, LayoutError, PageWarpParams};
+
+const MIN_VLM_CROP_EDGE: u32 = 28;
 
 pub fn crop_region(img: &RgbImage, bbox: [i32; 4], pad_px: i32) -> Result<RgbImage, LayoutError> {
     let w = i32::try_from(img.width()).unwrap_or(i32::MAX);
@@ -37,7 +39,21 @@ pub fn crop_layout_region(
     _warp: Option<&PageWarpParams>,
     pad_px: i32,
 ) -> Result<RgbImage, LayoutError> {
-    crop_region(img, region.bbox, pad_px)
+    let cropped = crop_region(img, region.bbox, pad_px)?;
+    let (w, h) = cropped.dimensions();
+    if w >= MIN_VLM_CROP_EDGE && h >= MIN_VLM_CROP_EDGE {
+        return Ok(cropped);
+    }
+    let out_w = w.max(MIN_VLM_CROP_EDGE);
+    let out_h = h.max(MIN_VLM_CROP_EDGE);
+    let mut canvas = RgbImage::from_pixel(out_w, out_h, Rgb([255, 255, 255]));
+    image::imageops::replace(
+        &mut canvas,
+        &cropped,
+        i64::from((out_w - w) / 2),
+        i64::from((out_h - h) / 2),
+    );
+    Ok(canvas)
 }
 
 pub fn is_blank_page(img: &RgbImage, std_threshold: f64) -> bool {

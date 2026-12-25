@@ -394,7 +394,7 @@ describe('ExportModal', () => {
     expect(within(darkContainer).getByText('Mathematical Formula')).toBeInTheDocument();
   });
 
-  it('keeps word count stable across page break toggles and scopes truncation notices to affected pages', () => {
+  it('keeps word count stable across page break toggles and omits Notice banners from docx paper previews', () => {
     const truncatedDoc: DocumentItem = {
       ...multiPageDoc,
       id: 'doc-truncated',
@@ -417,17 +417,16 @@ describe('ExportModal', () => {
 
     const dialog = screen.getByRole('dialog');
     const wordCountOn = within(dialog).getByText(/2 pages · .+ words/).textContent;
-    const noticeText = '[Notice: Page 2 was truncated at token limit.]';
 
-    expect(within(dialog).getByText(noticeText)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/\[Notice:/)).toBeNull();
 
     fireEvent.click(within(dialog).getByRole('switch', { name: 'Page breaks' }));
     const wordCountOff = within(dialog).getByText(/2 pages · .+ words/).textContent;
     expect(wordCountOff).toBe(wordCountOn);
-    expect(within(dialog).getByText(noticeText)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/\[Notice:/)).toBeNull();
 
     fireEvent.click(within(dialog).getByRole('button', { name: 'Page 1' }));
-    expect(within(dialog).queryByText(noticeText)).toBeNull();
+    expect(within(dialog).queryByText(/\[Notice:/)).toBeNull();
   });
 
   it('contains zero legacy WinUI 3 hex tokens and zero emojis in ExportModal.tsx', () => {

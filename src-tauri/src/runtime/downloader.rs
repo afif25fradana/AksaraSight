@@ -256,7 +256,7 @@ pub fn get_local_vlm_model_paths(
     Ok(Some((model_path, mmproj_path)))
 }
 
-/// Resolves cached PP-DocLayoutV3 `inference.onnx`.
+/// Resolves cached PP-DocLayoutV4 `inference.onnx`.
 /// Returns `Ok(None)` when absent; returns `Err(CorruptLayoutModel)` if present with size/SHA-256 mismatch.
 pub fn get_local_layout_model_path(
     models_dir: Option<&Path>,
@@ -1093,6 +1093,9 @@ where
                 total_bytes: expected_size,
                 percent: 100.0,
             });
+            if let Some(models_parent) = dest_dir.parent() {
+                cleanup_legacy_allowlist(models_parent, LEGACY_LAYOUT_ENTRIES, None);
+            }
             return Ok(dest);
         }
         fs::remove_file(&dest)?;
@@ -1101,7 +1104,7 @@ where
     let needed_bytes =
         expected_size.saturating_sub(valid_part_bytes(&dest, filename, expected_size));
     disk_check(dest_dir, needed_bytes + extra_disk_bytes)?;
-    download_file_resumable(
+    let placed = download_file_resumable(
         client,
         url,
         &dest,
@@ -1130,10 +1133,15 @@ where
             });
         },
     )
-    .await
+    .await?;
+    if let Some(models_parent) = dest_dir.parent() {
+        cleanup_legacy_allowlist(models_parent, LEGACY_LAYOUT_ENTRIES, None);
+    }
+    Ok(placed)
 }
 
 const LEGACY_VLM_ENTRIES: &[&str] = &["paddleocr-vl-1.6", "paddleocr-vl-1.6.backup"];
+const LEGACY_LAYOUT_ENTRIES: &[&str] = &["pp-doclayout-v3", "pp-doclayout-v3.backup"];
 const LEGACY_RUNTIME_ENTRIES: &[&str] = &[
     "b11361-cuda",
     "b11361-cuda.backup",
@@ -2460,10 +2468,10 @@ mod tests {
             None,
         );
 
-        // 2. Absolute base_dir cleans allowlisted legacy VLM dir while preserving pp-doclayout-v3
+        // 2. Absolute base_dir cleans allowlisted legacy VLM dir while preserving pp-doclayout-v4
         let dir = tempdir().unwrap();
         let legacy_vlm = dir.path().join("paddleocr-vl-1.6");
-        let layout_dir = dir.path().join("pp-doclayout-v3");
+        let layout_dir = dir.path().join("pp-doclayout-v4");
         fs::create_dir_all(&legacy_vlm).unwrap();
         fs::write(legacy_vlm.join("old.gguf"), b"old").unwrap();
         fs::create_dir_all(&layout_dir).unwrap();
@@ -2471,6 +2479,19 @@ mod tests {
 
         cleanup_legacy_allowlist(dir.path(), LEGACY_VLM_ENTRIES, None);
         assert!(!legacy_vlm.exists());
+        assert!(layout_dir.join("inference.onnx").is_file());
+
+        // 2b. LEGACY_LAYOUT_ENTRIES removes pp-doclayout-v3 & backup while preserving pp-doclayout-v4
+        let legacy_layout = dir.path().join("pp-doclayout-v3");
+        let legacy_layout_bak = dir.path().join("pp-doclayout-v3.backup");
+        fs::create_dir_all(&legacy_layout).unwrap();
+        fs::write(legacy_layout.join("inference.onnx"), b"old-v3").unwrap();
+        fs::create_dir_all(&legacy_layout_bak).unwrap();
+        fs::write(legacy_layout_bak.join("inference.onnx"), b"old-v3-bak").unwrap();
+
+        cleanup_legacy_allowlist(dir.path(), LEGACY_LAYOUT_ENTRIES, None);
+        assert!(!legacy_layout.exists());
+        assert!(!legacy_layout_bak.exists());
         assert!(layout_dir.join("inference.onnx").is_file());
 
         // 3. Reparse point (Windows directory junction) must be refused and target preserved
@@ -2594,5 +2615,84 @@ mod tests {
             "expected early-EOF error enforcing pinned fallback size, got {err:?}"
         );
         assert!(observed_totals.contains(&pinned_size));
+    }
+
+    #[tokio::test]
+    async fn download_layout_model_cleans_legacy_v3_only_after_verified_swap() {
+        let dir = tempdir().unwrap();
+        let models_root = dir.path();
+        let legacy_v3 = models_root.join("pp-doclayout-v3");
+        let legacy_v3_bak = models_root.join("pp-doclayout-v3.backup");
+        let dest_v4 = models_root.join("pp-doclayout-v4");
+        fs::create_dir_all(&legacy_v3).unwrap();
+        fs::write(legacy_v3.join("inference.onnx"), b"old-v3").unwrap();
+        fs::create_dir_all(&legacy_v3_bak).unwrap();
+        fs::write(legacy_v3_bak.join("inference.onnx"), b"old-v3-bak").unwrap();
+
+        let payload = b"verified-pp-doclayout-v4-onnx-bytes";
+        let expected_sha: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(payload).await.unwrap();
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let url = format!("http://{addr}/inference.onnx");
+
+        // 1. Corrupt SHA-256 fails verification -> legacy V3 dirs MUST be preserved
+        let bad_err = download_layout_model_with_spec(
+            &client,
+            &dest_v4,
+            "inference.onnx",
+            payload.len() as u64,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            &url,
+            0,
+            |_, _| Ok(()),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(bad_err, DownloaderError::Integrity { .. }));
+        assert!(legacy_v3.join("inference.onnx").is_file());
+        assert!(legacy_v3_bak.join("inference.onnx").is_file());
+
+        // 2. Verified download & swap -> legacy V3 dirs MUST be cleaned
+        let placed = download_layout_model_with_spec(
+            &client,
+            &dest_v4,
+            "inference.onnx",
+            payload.len() as u64,
+            &expected_sha,
+            &url,
+            0,
+            |_, _| Ok(()),
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("verified V4 download should succeed");
+
+        srv.await.unwrap();
+        assert_eq!(fs::read(&placed).unwrap(), payload);
+        assert!(!legacy_v3.exists());
+        assert!(!legacy_v3_bak.exists());
     }
 }

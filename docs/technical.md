@@ -12,7 +12,7 @@ There is no root `package.json`; the frontend lives in `frontend/` and the Rust/
 - [Rust](https://rustup.rs/) `1.94.0` or newer (with `clippy`)
 - [Node.js 24](https://nodejs.org/) (`npm`)
 - Tauri CLI v2: `cargo install tauri-cli --version "^2"`
-- [Microsoft Visual C++ Redistributable (x64, 14.20+)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+- [Microsoft Visual C++ Redistributable (x64, 14.40+)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 
 ### Setup & build commands
 
@@ -50,15 +50,15 @@ cargo tauri build --bundles nsis
 ## Component layout
 
 - `frontend/`: React 19, TypeScript, Tailwind CSS v4, Vite, and KaTeX UI communicating over Tauri IPC.
-- `src-tauri/src/runtime/`: Resumable SHA-256 downloader, `llama-server.exe` lifecycle manager, and Win32 Job Object wrapper.
-- `src-tauri/src/ocr/`: PDF/image pipeline (`pdfium-render`), `PP-DocLayoutV3` ONNX layout detector (`ort` dynamic loading), loopback VLM client, OTSL-to-HTML table formatter, sequential queue, LaTeX-to-OMML converter (`omml.rs`), and write-only OOXML `.docx` generator.
+- `src-tauri/src/runtime/`: Resumable SHA-256 downloader (pinned to `ggml-org/llama.cpp` `b13368` for `cuda-12.4`, `vulkan`, and `cpu`; `PaddleOCR-VL-1.8-GGUF` at `160d75a`; `PP-DocLayoutV4_onnx` at `beb3488`), safe static-allowlist cleanup of legacy `v2.1.0` model artifacts, `llama-server.exe` lifecycle manager (`-c 16384`, `--alias paddleocr-vl`), and Win32 Job Object wrapper.
+- `src-tauri/src/ocr/`: PDF/image pipeline (`pdfium-render`), `PP-DocLayoutV4` ONNX layout detector in `src-tauri/src/ocr/layout/{mod,decoder,crop,tests}.rs` (`ort` dynamic loading, 6-output quad decoding, D²RO reading order, `PageWarpParams` seam, and `MergeBboxMode::Large` containment filtering), loopback VLM client, OTSL-to-HTML table formatter, sequential queue, LaTeX-to-OMML converter (`omml.rs`), and write-only OOXML `.docx` generator (`docx_export/`).
 - `src-tauri/src/protocol.rs`: Asynchronous `aksara://` custom protocol streaming page previews directly from the in-memory document registry without base64 IPC overhead.
 - `scripts/stage_native_dlls.ps1`: Downloads and verifies ONNX Runtime `v1.32.0` and non-V8 PDFium `chromium/8206` into `src-tauri/resources/`.
 
 ## Local data locations
 
 - Settings: `%APPDATA%\AksaraSight\settings.json`
-- Runtimes & models: `%LOCALAPPDATA%\AksaraSight\runtimes\` and `%LOCALAPPDATA%\AksaraSight\models\`
+- Runtimes & models: `%LOCALAPPDATA%\AksaraSight\runtimes\llama-cpp\` and `%LOCALAPPDATA%\AksaraSight\models\` (`paddleocr-vl-1.8/`, `pp-doclayout-v4/`)
 - Server logs: `%LOCALAPPDATA%\AksaraSight\logs\`
 
 The NSIS uninstaller includes an optional checkbox to remove cached models, runtimes, logs, and settings on uninstall.

@@ -8,7 +8,7 @@ use crate::constants::DEFAULT_JPEG_QUALITY;
 use crate::ocr::formatter::{convert_otsl_to_html, has_otsl_tags, trim_repetition_loop};
 use crate::ocr::layout::{
     LayoutBackend, LayoutDetector, LayoutError, MAX_REGIONS_PER_PAGE, RegionResult, RegionStatus,
-    crop_region, is_blank_page, select_regions_for_mode, stitch_regions,
+    crop_layout_region, is_blank_page, prompt_for_label, select_regions_for_mode, stitch_regions,
 };
 use crate::ocr::pdf_pipeline::{PipelineError, rgb_to_jpeg_data_url, spawn_document_stream};
 use crate::ocr::vlm_client::{SamplingOptions, VlmClient, VlmError};
@@ -477,15 +477,24 @@ impl OcrEngine {
                         }
                     };
                     match detect_res {
-                        Ok(all_boxes) => {
+                        Ok(page_layout) => {
                             let layout_latency = t_lay.elapsed().as_secs_f64();
-                            if all_boxes.is_empty() {
+                            if page_layout.boxes.is_empty() {
                                 let rgb_for_blank = Arc::clone(&rgb);
-                                let is_blank = tokio::task::spawn_blocking(move || {
+                                let is_blank = match tokio::task::spawn_blocking(move || {
                                     is_blank_page(&rgb_for_blank, 2.0)
                                 })
                                 .await
-                                .unwrap_or(false);
+                                {
+                                    Ok(b) => b,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            "Blank-page check task failed on page {}: {err}",
+                                            page.page_num
+                                        );
+                                        false
+                                    }
+                                };
                                 if is_blank {
                                     page_res = Some(PageResult {
                                         page_num: page.page_num,
@@ -496,10 +505,15 @@ impl OcrEngine {
                                         truncated: false,
                                         tokens: None,
                                     });
+                                } else {
+                                    tracing::warn!(
+                                        "Layout detector returned 0 regions on non-blank page {}; falling back to full-page OCR",
+                                        page.page_num
+                                    );
                                 }
                             } else {
                                 let mut matching =
-                                    select_regions_for_mode(&all_boxes, config.prompt_mode);
+                                    select_regions_for_mode(&page_layout.boxes, config.prompt_mode);
                                 if matching.is_empty() && config.prompt_mode != PromptMode::Text {
                                     page_res = Some(PageResult {
                                         page_num: page.page_num,
@@ -558,60 +572,69 @@ impl OcrEngine {
                                             page_deadline.duration_since(now).as_secs_f64();
                                         let reg_timeout = timeout_secs.min(remaining.max(1.0));
                                         let rgb_for_crop = Arc::clone(&rgb);
-                                        let bbox = rbox.bbox;
-                                        let reg_b64 = match tokio::task::spawn_blocking(move || {
-                                            crop_region(&rgb_for_crop, bbox, 4).and_then(|c| {
-                                                rgb_to_jpeg_data_url(&c, DEFAULT_JPEG_QUALITY)
-                                                    .map_err(|e| {
-                                                        LayoutError::Unavailable(e.to_string())
-                                                    })
+                                        let region_for_crop = rbox.clone();
+                                        let warp = page_layout.warp;
+                                        let reg_b64 =
+                                            match tokio::task::spawn_blocking(move || {
+                                                crop_layout_region(
+                                                    &rgb_for_crop,
+                                                    &region_for_crop,
+                                                    warp.as_ref(),
+                                                    4,
+                                                )
+                                                .and_then(|c| {
+                                                    rgb_to_jpeg_data_url(&c, DEFAULT_JPEG_QUALITY)
+                                                        .map_err(|e| {
+                                                            LayoutError::Unavailable(e.to_string())
+                                                        })
+                                                })
                                             })
-                                        })
-                                        .await
-                                        {
-                                            Ok(Ok(s)) => s,
-                                            Ok(Err(err)) => {
-                                                region_results.push(RegionResult {
-                                                    box_info: rbox.clone(),
-                                                    markdown: format!(
-                                                        "> [Region {} ({}) failed: {err}]",
-                                                        idx + 1,
-                                                        rbox.label
-                                                    ),
-                                                    latency: 0.0,
-                                                    status: RegionStatus::Failed,
-                                                    truncated: false,
-                                                    error: Some(err.to_string()),
-                                                });
-                                                continue;
-                                            }
-                                            Err(join_err) => {
-                                                let msg = format!(
-                                                    "Region encode task failed: {join_err}"
-                                                );
-                                                region_results.push(RegionResult {
-                                                    box_info: rbox.clone(),
-                                                    markdown: format!(
-                                                        "> [Region {} ({}) failed: {msg}]",
-                                                        idx + 1,
-                                                        rbox.label
-                                                    ),
-                                                    latency: 0.0,
-                                                    status: RegionStatus::Failed,
-                                                    truncated: false,
-                                                    error: Some(msg),
-                                                });
-                                                continue;
-                                            }
-                                        };
+                                            .await
+                                            {
+                                                Ok(Ok(s)) => s,
+                                                Ok(Err(err)) => {
+                                                    region_results.push(RegionResult {
+                                                        box_info: rbox.clone(),
+                                                        markdown: format!(
+                                                            "> [Region {} ({}) failed: {err}]",
+                                                            idx + 1,
+                                                            rbox.label
+                                                        ),
+                                                        latency: 0.0,
+                                                        status: RegionStatus::Failed,
+                                                        truncated: false,
+                                                        error: Some(err.to_string()),
+                                                    });
+                                                    continue;
+                                                }
+                                                Err(join_err) => {
+                                                    let msg = format!(
+                                                        "Region encode task failed: {join_err}"
+                                                    );
+                                                    region_results.push(RegionResult {
+                                                        box_info: rbox.clone(),
+                                                        markdown: format!(
+                                                            "> [Region {} ({}) failed: {msg}]",
+                                                            idx + 1,
+                                                            rbox.label
+                                                        ),
+                                                        latency: 0.0,
+                                                        status: RegionStatus::Failed,
+                                                        truncated: false,
+                                                        error: Some(msg),
+                                                    });
+                                                    continue;
+                                                }
+                                            };
 
-                                        let sampling = sampling_for_prompt(&rbox.prompt);
+                                        let prompt = prompt_for_label(&rbox.label);
+                                        let sampling = sampling_for_prompt(prompt);
                                         match self
                                             .vlm
                                             .complete(
                                                 &endpoint,
                                                 &reg_b64,
-                                                &rbox.prompt,
+                                                prompt,
                                                 max_tokens,
                                                 reg_timeout,
                                                 max_retries,
@@ -622,8 +645,7 @@ impl OcrEngine {
                                         {
                                             Ok(comp) => {
                                                 total_tokens += comp.completion_tokens.unwrap_or(0);
-                                                let is_tbl = rbox.category == "table"
-                                                    || rbox.prompt == "Table Recognition:";
+                                                let is_tbl = rbox.label == "table";
                                                 let (clean_md, trunc) = postprocess_text(
                                                     &comp.text,
                                                     comp.truncated,
@@ -935,7 +957,7 @@ impl OcrEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ocr::layout::LayoutBox;
+    use crate::ocr::layout::{LayoutBox, PageLayout};
     use image::{Rgb, RgbImage};
     use std::fs;
     use tempfile::tempdir;
@@ -944,8 +966,28 @@ mod tests {
 
     struct MockLayout(Vec<LayoutBox>);
     impl LayoutBackend for MockLayout {
-        fn detect(&self, _img: &RgbImage) -> Result<Vec<LayoutBox>, LayoutError> {
-            Ok(self.0.clone())
+        fn detect(&self, _img: &RgbImage) -> Result<PageLayout, LayoutError> {
+            Ok(PageLayout {
+                boxes: self.0.clone(),
+                warp: None,
+            })
+        }
+    }
+
+    fn mock_text_box(bbox: [i32; 4], reading_order: usize) -> LayoutBox {
+        let [x1, y1, x2, y2] = bbox;
+        LayoutBox {
+            label: "text".into(),
+            class_id: 22,
+            score: 0.9,
+            bbox,
+            quad: [
+                [x1 as f32, y1 as f32],
+                [x2 as f32, y1 as f32],
+                [x2 as f32, y2 as f32],
+                [x1 as f32, y2 as f32],
+            ],
+            reading_order,
         }
     }
 
@@ -1062,15 +1104,7 @@ mod tests {
 
         // 2. 45 detected boxes capped to MAX_REGIONS_PER_PAGE = 40
         let boxes: Vec<LayoutBox> = (0..45)
-            .map(|i| LayoutBox {
-                index: i,
-                label: "text".into(),
-                category: "text".into(),
-                bbox: [10, 10, 50, 50],
-                confidence: 0.9,
-                reading_order: i as i32,
-                prompt: "OCR:".into(),
-            })
+            .map(|i| mock_text_box([10, 10, 50, 50], i))
             .collect();
         let (port, srv) = spawn_mock_vlm(40, "region").await;
         let cap_settings = AppSettings {
@@ -1127,17 +1161,7 @@ mod tests {
             .save(&img_path)
             .unwrap();
 
-        let boxes: Vec<LayoutBox> = (0..2)
-            .map(|i| LayoutBox {
-                index: i,
-                label: "text".into(),
-                category: "text".into(),
-                bbox: [10, 10, 80, 80],
-                confidence: 0.9,
-                reading_order: i as i32,
-                prompt: "OCR:".into(),
-            })
-            .collect();
+        let boxes: Vec<LayoutBox> = (0..2).map(|i| mock_text_box([10, 10, 80, 80], i)).collect();
         let (port, srv) =
             spawn_mock_vlm_status(2, "500 Internal Server Error", "backend failure").await;
         let settings = AppSettings {
@@ -1273,9 +1297,12 @@ mod tests {
 
         struct ThreadCheckLayout(Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>);
         impl LayoutBackend for ThreadCheckLayout {
-            fn detect(&self, _img: &RgbImage) -> Result<Vec<LayoutBox>, LayoutError> {
+            fn detect(&self, _img: &RgbImage) -> Result<PageLayout, LayoutError> {
                 *self.0.lock().unwrap() = Some(std::thread::current().id());
-                Ok(vec![])
+                Ok(PageLayout {
+                    boxes: vec![],
+                    warp: None,
+                })
             }
         }
 

@@ -553,9 +553,9 @@ mod tests {
         let runtimes_dir = dir.path().join("runtimes").join("llama-cpp");
         let models_root = dir.path().join("models");
         let vlm_dir = models_root.join("paddleocr-vl-1.8");
-        let layout_dir = models_root.join("pp-doclayout-v3");
+        let layout_dir = models_root.join("pp-doclayout-v4");
 
-        // 1. Legacy-only dirs (b11361-cpu + paddleocr-vl-1.6) must report installed: false
+        // 1. Legacy-only dirs (b11361-cpu + paddleocr-vl-1.6 + pp-doclayout-v3) must report installed: false
         let legacy_rt = runtimes_dir.join("b11361-cpu");
         std::fs::create_dir_all(&legacy_rt).unwrap();
         std::fs::write(legacy_rt.join("llama-server.exe"), b"old").unwrap();
@@ -567,6 +567,9 @@ mod tests {
         let legacy_vlm = models_root.join("paddleocr-vl-1.6");
         std::fs::create_dir_all(&legacy_vlm).unwrap();
         std::fs::write(legacy_vlm.join("PaddleOCR-VL-1.6-GGUF.gguf"), b"old").unwrap();
+        let legacy_layout = models_root.join("pp-doclayout-v3");
+        std::fs::create_dir_all(&legacy_layout).unwrap();
+        std::fs::write(legacy_layout.join("inference.onnx"), b"old-v3").unwrap();
 
         let snap_legacy = inspect_download_status_in(
             &runtimes_dir,
@@ -580,12 +583,20 @@ mod tests {
         assert_eq!(snap_legacy.runtime_installed.get("vulkan"), Some(&false));
         assert!(!snap_legacy.vlm_installed);
         assert!(snap_legacy.vlm_corrupt.is_none());
+        assert!(!snap_legacy.layout_installed);
+        assert!(snap_legacy.layout_corrupt.is_none());
 
-        // 2. Partial/corrupt v1.8 VLM dir sets vlm_corrupt
+        // 2. Partial/corrupt v1.8 VLM dir and v4 layout dir set corrupt fields
         std::fs::create_dir_all(&vlm_dir).unwrap();
         std::fs::write(
             vlm_dir.join(crate::constants::VLM_MODEL_FILENAME),
             b"truncated",
+        )
+        .unwrap();
+        std::fs::create_dir_all(&layout_dir).unwrap();
+        std::fs::write(
+            layout_dir.join(crate::constants::LAYOUT_MODEL_FILENAME),
+            b"truncated-v4",
         )
         .unwrap();
         let snap_corrupt = inspect_download_status_in(
@@ -603,6 +614,15 @@ mod tests {
                 .is_some_and(|m| m.contains("Size mismatch")),
             "expected vlm_corrupt to be populated, got {:?}",
             snap_corrupt.vlm_corrupt
+        );
+        assert!(!snap_corrupt.layout_installed);
+        assert!(
+            snap_corrupt
+                .layout_corrupt
+                .as_deref()
+                .is_some_and(|m| m.contains("Size mismatch")),
+            "expected layout_corrupt to be populated, got {:?}",
+            snap_corrupt.layout_corrupt
         );
     }
 }

@@ -1,6 +1,6 @@
 <h1><img src="src-tauri/icons/icon.png" alt="" width="36" align="absmiddle" /> AksaraSight</h1>
 
-AksaraSight is an offline-first Windows 11 x64 desktop app for document OCR. It extracts text, tables, and math formulas from PDFs and images into Markdown (`.md`) and Microsoft Word (`.docx`) using a local vision-language model (`PaddleOCR-VL-1.6-GGUF`) and optional ONNX layout detection (`PP-DocLayoutV3`).
+AksaraSight is an offline-first Windows 11 x64 desktop app for document OCR. It extracts text, tables, and math formulas from PDFs and images into Markdown (`.md`) and Microsoft Word (`.docx`) using a local vision-language model (`PaddleOCR-VL-1.8-GGUF`) and optional ONNX layout detection (`PP-DocLayoutV4`).
 
 > [!NOTE]
 > Looking for the original Python + FastAPI version? The legacy v1.x codebase is archived at [afif25fradana/AksaraSight-py](https://github.com/afif25fradana/AksaraSight-py). Version 2.0 rewrites the app for Windows in Rust and Tauri v2.
@@ -16,14 +16,14 @@ I built AksaraSight to convert scanned PDFs, tables, and math-heavy pages into e
 ### Requirements
 
 - **OS**: Windows 11 (x64)
-- **System runtime**: [Microsoft Visual C++ Redistributable (x64, 14.20 or later)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist), checked by the installer
-- **Disk space**: At least ~2.4 GB free in `%LOCALAPPDATA%\AksaraSight\` for the local runtime, VLM weights (~1.69 GiB / 1.82 GB plus 500 MB staging headroom), and optional layout model (~124.5 MiB / 130.5 MB)
+- **System runtime**: [Microsoft Visual C++ Redistributable (x64, 14.40 or later)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist), checked by the installer
+- **Disk space**: At least ~2.4 GB free in `%LOCALAPPDATA%\AksaraSight\` for the local runtime, VLM weights (~1.69 GiB / 1.82 GB plus 500 MB staging headroom), and optional layout model (~130.5 MiB / 136.8 MB)
 - **GPU (optional)**: NVIDIA GPU with driver `>= 550.54` for automatic CUDA acceleration, a Vulkan-capable GPU (manual selection), or CPU-only mode
 
 ### Install
 
 1. Download `AksaraSight_2.1.0_x64-setup.exe` from the [GitHub Releases](https://github.com/afif25fradana/AksaraSight/releases) page.
-2. Run the installer. It installs per-user (no admin rights required) and checks for the x64 Visual C++ Redistributable (`14.20+`).
+2. Run the installer. It installs per-user (no admin rights required) and checks for the x64 Visual C++ Redistributable (`14.40+`).
 
 The NSIS uninstaller includes an optional checkbox to remove cached models, runtimes, logs, and settings (see [local data locations](docs/technical.md#local-data-locations)).
 
@@ -36,9 +36,9 @@ On first launch, AksaraSight opens a setup screen listing the required local run
 
 | Artifact | Pinned source | Download size | Required |
 | :--- | :--- | :--- | :--- |
-| `llama-server.exe` runtime | `ggerganov/llama.cpp` tag `b11361` | Varies by backend (`cuda`, `vulkan`, `cpu`) | Yes |
-| `PaddleOCR-VL-1.6-GGUF` (weights + `mmproj`) | `PaddlePaddle/PaddleOCR-VL-1.6-GGUF` | ~1.69 GiB | Yes |
-| `PP-DocLayoutV3` (`inference.onnx`) | `PaddlePaddle/PP-DocLayoutV3_onnx` | ~124.5 MiB | Optional (for two-stage layout) |
+| `llama-server.exe` runtime | `ggml-org/llama.cpp` tag `b13368` | Varies by backend (`cuda-12.4`, `vulkan`, `cpu`) | Yes |
+| `PaddleOCR-VL-1.8-GGUF` (weights + `mmproj`) | `PaddlePaddle/PaddleOCR-VL-1.8-GGUF` (`160d75a`) | ~1.69 GiB | Yes |
+| `PP-DocLayoutV4` (`inference.onnx`) | `PaddlePaddle/PP-DocLayoutV4_onnx` (`beb3488`) | ~130.5 MiB | Optional (for two-stage layout) |
 
 | Downloading artifacts | Ready to launch |
 | :---: | :---: |
@@ -58,7 +58,7 @@ AksaraSight checks `nvidia-smi.exe` on startup:
 ## Supported formats & features
 
 - **Input formats**: `.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.tif`, `.bmp`, `.webp` via native drag-and-drop or the Windows file dialog.
-- **Two-stage layout OCR**: An optional CPU ONNX pass (`PP-DocLayoutV3`) detects text blocks, tables, formulas, charts, and seals in reading order, skips blank pages, and sends cropped regions to `PaddleOCR-VL-1.6-GGUF` with task-specific prompts. It falls back to single-stage full-page OCR when the layout model is not installed or disabled.
+- **Two-stage layout OCR**: An optional CPU ONNX pass (`PP-DocLayoutV4`) detects text blocks, tables, formulas, charts, and seals in reading order, skips blank pages, and sends cropped regions to `PaddleOCR-VL-1.8-GGUF` with task-specific prompts. It falls back to single-stage full-page OCR when the layout model is not installed or disabled.
 - **Side-by-side review**: Compare the source page against formatted Markdown, HTML tables, inline and block KaTeX math, or raw Markdown.
 - **Native exports**: Save to **Markdown (`.md`)** or **Microsoft Word (`.docx`)** from an export dialog with live preview, full-document or single-page scope, and optional page breaks. Rust generates `.docx` files directly as OOXML with native Word OMML equations, stepped heading styles, repeating table headers, merged cells, and Word's 63-column limit.
 - **Isolated local server**: `llama-server.exe` binds only to `127.0.0.1` with proxy variables stripped, and runs inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`) so no background process stays behind if the app exits or crashes.

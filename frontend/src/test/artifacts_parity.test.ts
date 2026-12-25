@@ -85,14 +85,35 @@ describe('Rust-TS Pinned Artifact Parity & Zero Stale v2.1.0 Literals', () => {
     const layoutDisplayName = extractRustConstStr(constantsRs, 'LAYOUT_DISPLAY_NAME');
     const layoutRepo = extractRustConstStr(constantsRs, 'PINNED_LAYOUT_REPO');
     const layoutRevision = extractRustConstStr(constantsRs, 'PINNED_LAYOUT_REVISION');
+    const layoutFilename = extractRustConstStr(constantsRs, 'LAYOUT_MODEL_FILENAME');
+    const layoutSizeBytes = extractRustConstU64(constantsRs, 'LAYOUT_MODEL_SIZE_BYTES');
+    const expectedLayoutSizeLabel = `${(layoutSizeBytes / (1024 * 1024)).toFixed(1)} MB`;
+
+    const layoutDirMatch = constantsRs.match(
+      /pub\s+fn\s+layout_models_dir\(\)\s*->\s*PathBuf\s*\{\s*app_data_dir\(\)\.join\("([^"]+)"\)\.join\("([^"]+)"\)\s*\}/
+    );
+    expect(layoutDirMatch).not.toBeNull();
+    const expectedLayoutDir = `${layoutDirMatch![1]}/${layoutDirMatch![2]}`;
+
     expect(PINNED_ARTIFACTS.layout.title).toBe(layoutDisplayName);
+    expect(PINNED_ARTIFACTS.layout.repo).toBe(layoutRepo);
+    expect(PINNED_ARTIFACTS.layout.revision).toBe(layoutRevision);
     expect(PINNED_ARTIFACTS.layout.repoRevision).toBe(
       `${layoutRepo} (${layoutRevision.slice(0, 7)})`
     );
+    expect(PINNED_ARTIFACTS.layout.filename).toBe(layoutFilename);
+    expect(PINNED_ARTIFACTS.layout.dir).toBe(expectedLayoutDir);
+    expect(PINNED_ARTIFACTS.layout.sizeBytes).toBe(layoutSizeBytes);
+    expect(PINNED_ARTIFACTS.layout.sizeLabel).toBe(expectedLayoutSizeLabel);
   });
 
-  it('contains zero stale v2.1.0 artifact literals across frontend/src/', () => {
-    const stalePattern = new RegExp(['paddleocr-vl-1\\.6', 'b11361'].join('|'), 'i');
+  it('contains zero stale v2.1.0 or DocLayoutV3 artifact literals across frontend/src/', () => {
+    const stalePattern = new RegExp(
+      ['paddleocr-vl-1\\.6', 'b11361', 'pp[-_]?doclayout[-_]?v3', '124\\.5\\s*MB', '46bbdf1'].join(
+        '|'
+      ),
+      'i'
+    );
     const sources = import.meta.glob<string>('../**/*.{ts,tsx}', {
       query: '?raw',
       import: 'default',

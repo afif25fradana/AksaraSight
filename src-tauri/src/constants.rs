@@ -69,14 +69,14 @@ pub const VLM_MMPROJ_SHA256: &str =
 pub const VLM_MMPROJ_SIZE_BYTES: u64 = 881_770_560;
 pub const REQUIRED_EXTRA_DISK_BYTES: u64 = 500_000_000;
 
-// Pinned Layout ONNX model (PP-DocLayoutV3)
-pub const LAYOUT_DISPLAY_NAME: &str = "PP-DocLayoutV3 ONNX";
-pub const PINNED_LAYOUT_REPO: &str = "PaddlePaddle/PP-DocLayoutV3_onnx";
-pub const PINNED_LAYOUT_REVISION: &str = "46bbdf188bb0a772c08aed74882ce7e51a8f1ea6";
+// Pinned Layout ONNX model (PP-DocLayoutV4)
+pub const LAYOUT_DISPLAY_NAME: &str = "PP-DocLayoutV4 ONNX";
+pub const PINNED_LAYOUT_REPO: &str = "PaddlePaddle/PP-DocLayoutV4_onnx";
+pub const PINNED_LAYOUT_REVISION: &str = "beb3488e0d7f3a3610d5dc9c2277de8fbdf40d1c";
 pub const LAYOUT_MODEL_FILENAME: &str = "inference.onnx";
-pub const LAYOUT_MODEL_SIZE_BYTES: u64 = 130_502_049;
+pub const LAYOUT_MODEL_SIZE_BYTES: u64 = 136_832_715;
 pub const LAYOUT_MODEL_SHA256: &str =
-    "45bf71750b00739a41fc209f132eb104a4d6b5bb29483c9078164d8b87cf28ba";
+    "47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75";
 
 pub fn is_supported_extension(ext_without_dot: &str) -> bool {
     let lower = ext_without_dot.trim_start_matches('.').to_ascii_lowercase();
@@ -135,7 +135,7 @@ pub fn vlm_models_dir() -> PathBuf {
 }
 
 pub fn layout_models_dir() -> PathBuf {
-    app_data_dir().join("models").join("pp-doclayout-v3")
+    app_data_dir().join("models").join("pp-doclayout-v4")
 }
 
 pub fn logs_dir() -> PathBuf {
@@ -216,6 +216,20 @@ mod tests {
         assert!(is_lower_hex_len(VLM_MODEL_SHA256, 64));
         assert!(is_lower_hex_len(VLM_MMPROJ_SHA256, 64));
         assert!(vlm_models_dir().ends_with(Path::new("models").join("paddleocr-vl-1.8")));
+
+        assert_eq!(LAYOUT_DISPLAY_NAME, "PP-DocLayoutV4 ONNX");
+        assert_eq!(PINNED_LAYOUT_REPO, "PaddlePaddle/PP-DocLayoutV4_onnx");
+        assert_eq!(
+            PINNED_LAYOUT_REVISION,
+            "beb3488e0d7f3a3610d5dc9c2277de8fbdf40d1c"
+        );
+        assert_eq!(LAYOUT_MODEL_FILENAME, "inference.onnx");
+        assert_eq!(LAYOUT_MODEL_SIZE_BYTES, 136_832_715);
+        assert_eq!(
+            LAYOUT_MODEL_SHA256,
+            "47e158c877ba082674a00463e01a52aa84917f3ba5a2c77731688c85eb4b6e75"
+        );
+        assert!(layout_models_dir().ends_with(Path::new("models").join("pp-doclayout-v4")));
     }
 
     #[test]

@@ -30,27 +30,27 @@ downloaded by the user through the application into `%LOCALAPPDATA%\AksaraSight\
 each download is verified against pinned SHA-256 checksums and remains subject
 to its upstream license:
 
-- llama.cpp (`b11361`) — `llama-server.exe`
-  Archives: `llama-b11361-bin-win-cuda-12.4-x64.zip`,
-            `llama-b11361-bin-win-vulkan-x64.zip`,
-            `llama-b11361-bin-win-cpu-x64.zip`
-  Source: https://github.com/ggerganov/llama.cpp (release tag `b11361`)
+- llama.cpp (`b13368`) — `llama-server.exe`
+  Archives: `llama-b13368-bin-win-cuda-12.4-x64.zip`,
+            `llama-b13368-bin-win-vulkan-x64.zip`,
+            `llama-b13368-bin-win-cpu-x64.zip`
+  Source: https://github.com/ggml-org/llama.cpp (release tag `b13368`)
   License: MIT License — Copyright (c) 2023-2026 The ggml authors
 
 - NVIDIA CUDA Runtime 12.4 (optional, CUDA backend only)
   Archive: `cudart-llama-bin-win-cuda-12.4-x64.zip` (fetched from the
-           `ggerganov/llama.cpp` `b11361` release assets)
+           `ggml-org/llama.cpp` `b13368` release assets)
   License: NVIDIA CUDA Toolkit End User License Agreement (proprietary)
            https://docs.nvidia.com/cuda/eula/index.html
 
-- PaddleOCR-VL-1.6-GGUF (`PaddleOCR-VL-1.6-GGUF.gguf`, `PaddleOCR-VL-1.6-GGUF-mmproj.gguf`)
-  Source: https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.6-GGUF
-  Pinned Revision: `511b09642bb324401f15f97cc23bc67e8f0a291d`
+- PaddleOCR-VL-1.8-GGUF (`PaddleOCR-VL-1.8-GGUF.gguf`, `PaddleOCR-VL-1.8-GGUF-mmproj.gguf`)
+  Source: https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF
+  Pinned Revision: `160d75aebaf1c56c6bd3b8b195e14d2a2b9b52a2`
   License: Apache License 2.0 (PaddlePaddle)
 
-- PP-DocLayoutV3 ONNX (`inference.onnx`)
-  Source: https://huggingface.co/PaddlePaddle/PP-DocLayoutV3_onnx
-  Pinned Revision: `46bbdf188bb0a772c08aed74882ce7e51a8f1ea6`
+- PP-DocLayoutV4 ONNX (`inference.onnx`)
+  Source: https://huggingface.co/PaddlePaddle/PP-DocLayoutV4_onnx
+  Pinned Revision: `beb3488e0d7f3a3610d5dc9c2277de8fbdf40d1c`
   License: Apache License 2.0 (PaddlePaddle)
 
 
@@ -147,7 +147,19 @@ Transitive Frontend Package License Notes (`frontend/package-lock.json`):
   `BlueOak-1.0.0`).
 
 
-6. REFERENCED OPEN-SOURCE LICENSE TEXTS
+6. PORTED THIRD-PARTY ALGORITHMS
+--------------------------------
+- PaddleX 3.8 & oar-ocr (`PP-DocLayoutV4` post-processing)
+  Ported into: `src-tauri/src/ocr/layout/decoder.rs` (quad-polygon NMS,
+               `MergeBboxMode::Large` containment filtering, and D²RO reading
+               order decoding)
+  Upstream Sources:
+    - https://github.com/PaddlePaddle/PaddleX
+    - https://github.com/GreatV/oar-ocr
+  License: Apache License 2.0 (PaddlePaddle / GreatV)
+
+
+7. REFERENCED OPEN-SOURCE LICENSE TEXTS
 ---------------------------------------
 
 --- MIT License (Standard Template) ---
@@ -217,7 +229,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
---- Apache License, Version 2.0 (PaddleOCR-VL-1.6-GGUF, PP-DocLayoutV3_onnx, dual-licensed Rust/npm dependencies) ---
+--- Apache License, Version 2.0 (PaddleOCR-VL-1.8-GGUF, PP-DocLayoutV4_onnx, PaddleX / oar-ocr ported layout post-processing, dual-licensed Rust/npm dependencies) ---
 
                                  Apache License
                            Version 2.0, January 2004

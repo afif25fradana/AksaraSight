@@ -22,9 +22,14 @@ export const PINNED_ARTIFACTS = {
     sizeLabel: '1.69 GB',
   },
   layout: {
-    name: 'PP-DocLayoutV3',
-    title: 'PP-DocLayoutV3 ONNX',
-    repoRevision: 'PaddlePaddle/PP-DocLayoutV3_onnx (46bbdf1)',
-    sizeLabel: '124.5 MB',
+    name: 'PP-DocLayoutV4',
+    title: 'PP-DocLayoutV4 ONNX',
+    repo: 'PaddlePaddle/PP-DocLayoutV4_onnx',
+    revision: 'beb3488e0d7f3a3610d5dc9c2277de8fbdf40d1c',
+    repoRevision: 'PaddlePaddle/PP-DocLayoutV4_onnx (beb3488)',
+    filename: 'inference.onnx',
+    dir: 'models/pp-doclayout-v4',
+    sizeBytes: 136_832_715,
+    sizeLabel: '130.5 MB',
   },
 } as const;

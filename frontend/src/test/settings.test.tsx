@@ -82,7 +82,7 @@ describe('SettingsView', () => {
       screen.getByRole('heading', { name: 'Managed llama-server Runtime (b13368)' })
     ).toBeInTheDocument();
     expect(screen.getByText('PaddleOCR-VL-1.8-GGUF')).toBeInTheDocument();
-    expect(screen.getByText('PP-DocLayoutV3 ONNX')).toBeInTheDocument();
+    expect(screen.getByText('PP-DocLayoutV4 ONNX')).toBeInTheDocument();
 
     // Control 3: Rasterization DPI presets
     const dpiGroup = screen.getByRole('group', { name: 'Document Render Resolution' });
@@ -276,7 +276,7 @@ describe('SettingsView', () => {
         },
       },
       errorByTarget: {
-        layout_model: 'SHA-256 verification failed for PP-DocLayoutV3.onnx',
+        layout_model: 'SHA-256 verification failed for PP-DocLayoutV4.onnx',
       },
       onCancelDownload,
     });
@@ -303,7 +303,7 @@ describe('SettingsView', () => {
     expect(onCancelDownload).toHaveBeenCalledWith('vlm_model');
 
     expect(screen.getByRole('alert')).toHaveTextContent(
-      'SHA-256 verification failed for PP-DocLayoutV3.onnx'
+      'SHA-256 verification failed for PP-DocLayoutV4.onnx'
     );
   });
 

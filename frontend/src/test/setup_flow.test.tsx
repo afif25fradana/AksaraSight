@@ -1000,7 +1000,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
   });
 
   it('surfaces layout_corrupt recovery alerts in SetupView and Settings and invokes download_layout_model on repair', async () => {
-    const corruptReason = 'SHA-256 mismatch for pp_doclayout_v3.onnx';
+    const corruptReason = 'SHA-256 mismatch for pp_doclayout_v4.onnx';
     setupDefaultMocks({
       downloadStatus: () =>
         Promise.resolve(
@@ -1020,7 +1020,7 @@ describe('First-Run Model Setup & Taskbar Progress Integration', () => {
     expect(alert).toHaveTextContent(corruptReason);
     expect(screen.queryByText('Ready')).toBeNull();
 
-    const retryLayoutBtn = screen.getByRole('button', { name: /Retry PP-DocLayoutV3/i });
+    const retryLayoutBtn = screen.getByRole('button', { name: /Retry PP-DocLayoutV4/i });
     fireEvent.click(retryLayoutBtn);
 
     await waitFor(() => {

@@ -65,7 +65,7 @@ pub const VLM_MODEL_SIZE_BYTES: u64 = 935_768_736;
 
 pub const VLM_MMPROJ_FILENAME: &str = "PaddleOCR-VL-1.8-GGUF-mmproj.gguf";
 pub const VLM_MMPROJ_SHA256: &str =
-    "7562bdda11508e21e988741409a01b2e65a7e7dd97d8ecd5baec475ec76ab567";
+    "7562bdda11508e21e988791409a01b2e65a7e7dd97d8ecd5baec475ec76ab567";
 pub const VLM_MMPROJ_SIZE_BYTES: u64 = 881_770_560;
 pub const REQUIRED_EXTRA_DISK_BYTES: u64 = 500_000_000;
 

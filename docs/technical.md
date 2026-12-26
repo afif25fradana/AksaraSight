@@ -12,7 +12,7 @@ There is no root `package.json`; the frontend lives in `frontend/` and the Rust/
 - [Rust](https://rustup.rs/) `1.94.0` or newer (with `clippy`)
 - [Node.js 24](https://nodejs.org/) (`npm`)
 - Tauri CLI v2: `cargo install tauri-cli --version "^2"`
-- [Microsoft Visual C++ Redistributable (x64, 14.40+)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+- [Microsoft Visual C++ v14 Redistributable (x64, 14.52+)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
 
 ### Setup & build commands
 
@@ -41,7 +41,7 @@ Run the desktop app in development mode:
 cargo tauri dev
 ```
 
-Build the Windows NSIS installer (`src-tauri/target/release/bundle/nsis/AksaraSight_2.1.0_x64-setup.exe`):
+Build the Windows NSIS installer (`src-tauri/target/release/bundle/nsis/AksaraSight_2.2.0_x64-setup.exe`):
 
 ```powershell
 cargo tauri build --bundles nsis

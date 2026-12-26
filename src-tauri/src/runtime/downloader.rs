@@ -466,7 +466,7 @@ pub(crate) fn validate_binary_with_args_and_timeout(
                     && (code as u32) == 0xC000_0135
                 {
                     return Err(DownloaderError::Validation(
-                        "Runtime failed to launch because Microsoft Visual C++ 2015–2022 Redistributable (x64) is missing (0xC0000135).".into(),
+                        "Runtime failed to launch because Microsoft Visual C++ v14 Redistributable (x64, 14.52 or later) is missing (0xC0000135).".into(),
                     ));
                 }
                 return Ok(false);

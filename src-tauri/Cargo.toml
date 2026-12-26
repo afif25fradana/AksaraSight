@@ -1,6 +1,6 @@
 [package]
 name = "aksarasight"
-version = "2.1.0"
+version = "2.2.0"
 description = "Windows 11 x64 local archival & document OCR desktop application"
 authors = ["Afif Fradana"]
 license = "MIT"

@@ -4,6 +4,23 @@ All notable changes to AksaraSight are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.0] - 2026-12-26
+
+### Changed
+
+- Upgraded the local vision-language model to `PaddleOCR-VL-1.8-GGUF` (`160d75a`) and the managed `llama-server.exe` runtime to `llama.cpp` `b13368` (`cuda-12.4`, `vulkan`, and `cpu`), with static-allowlist cleanup of legacy `v2.1.0` model artifacts after installation.
+- Migrated optional two-stage layout detection from `PP-DocLayoutV3` to `PP-DocLayoutV4` (`PP-DocLayoutV4_onnx`, `beb3488`), adding 6-output quad decoding, quad-IoU NMS, D²RO reading order, and large-box containment filtering (`MergeBboxMode::Large`).
+- Raised the NSIS installer pre-install check for Microsoft Visual C++ v14 Redistributable (x64) to `14.52+` (`AksaraSight_2.2.0_x64-setup.exe`).
+- Split the internal `.docx` exporter (`ocr/docx_export/`) and ONNX layout engine (`ocr/layout/`) into modular submodules.
+
+### Fixed
+
+- Deduplicated `inline_formula` and `display_formula` regions contained inside larger non-image layout blocks in Full Document mode to prevent duplicate formula output, while keeping full formula recall in Formula mode.
+- Serialized `llama-server.exe` shutdown and tracked frontend server transition states to prevent overlapping start/stop races.
+- Added epoch tracking to the OCR layout cache with runtime invalidation and atomic download-locked preflight checks so artifact updates cannot race with active OCR runs.
+- Fixed sub-28px white-canvas crop centering, idempotent formula delimiter wrapping, and truncation-notice cleanup in exported `.docx` files.
+- Fixed the pinned `VLM_MMPROJ_SHA256` checksum for `PaddleOCR-VL-1.8-GGUF-mmproj.gguf`.
+
 ## [2.1.0] - 2026-12-22
 
 ### Added

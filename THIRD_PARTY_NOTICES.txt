@@ -1,10 +1,10 @@
-AksaraSight v2.1.0 — Third-Party Software and Model Notices
+AksaraSight v2.2.0 — Third-Party Software and Model Notices
 ==============================================================
 
 AksaraSight is licensed under the MIT License (see LICENSE).
 This document lists third-party native libraries, on-demand inference runtimes,
 AI models, system prerequisites, Rust crates, and frontend packages used by
-AksaraSight v2.1.0.
+AksaraSight v2.2.0.
 
 
 1. BUNDLED NATIVE LIBRARIES (Windows x64)
@@ -56,7 +56,7 @@ to its upstream license:
 
 3. SYSTEM PREREQUISITES
 -----------------------
-- Microsoft Visual C++ 2015–2022 Redistributable (x64)
+- Microsoft Visual C++ v14 Redistributable (x64, 14.52 or later)
   Required on Windows 11 x64 (`HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64`)
   for native DLLs (`onnxruntime.dll`, `pdfium.dll`) and `llama-server.exe`.
   Not redistributed in this repository; governed by Microsoft Software License

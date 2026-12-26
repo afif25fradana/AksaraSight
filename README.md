@@ -16,19 +16,19 @@ I built AksaraSight to convert scanned PDFs, tables, and math-heavy pages into e
 ### Requirements
 
 - **OS**: Windows 11 (x64)
-- **System runtime**: [Microsoft Visual C++ Redistributable (x64, 14.40 or later)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist), checked by the installer
+- **System runtime**: [Microsoft Visual C++ v14 Redistributable (x64, 14.52 or later)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist), checked by the installer
 - **Disk space**: At least ~2.4 GB free in `%LOCALAPPDATA%\AksaraSight\` for the local runtime, VLM weights (~1.69 GiB / 1.82 GB plus 500 MB staging headroom), and optional layout model (~130.5 MiB / 136.8 MB)
 - **GPU (optional)**: NVIDIA GPU with driver `>= 550.54` for automatic CUDA acceleration, a Vulkan-capable GPU (manual selection), or CPU-only mode
 
 ### Install
 
-1. Download `AksaraSight_2.1.0_x64-setup.exe` from the [GitHub Releases](https://github.com/afif25fradana/AksaraSight/releases) page.
-2. Run the installer. It installs per-user (no admin rights required) and checks for the x64 Visual C++ Redistributable (`14.40+`).
+1. Download `AksaraSight_2.2.0_x64-setup.exe` from the [GitHub Releases](https://github.com/afif25fradana/AksaraSight/releases) page.
+2. Run the installer. It installs per-user (no admin rights required) and checks for the x64 Visual C++ Redistributable (`14.52+`).
 
 The NSIS uninstaller includes an optional checkbox to remove cached models, runtimes, logs, and settings (see [local data locations](docs/technical.md#local-data-locations)).
 
 > [!NOTE]
-> `AksaraSight_2.1.0_x64-setup.exe` is an unsigned personal-project binary. Windows Defender SmartScreen may show an "Unknown publisher" prompt on first launch; select **More info** and **Run anyway** if you trust the release checksum, or [build from source](docs/technical.md#build-from-source).
+> `AksaraSight_2.2.0_x64-setup.exe` is an unsigned personal-project binary. Windows Defender SmartScreen may show an "Unknown publisher" prompt on first launch; select **More info** and **Run anyway** if you trust the release checksum, or [build from source](docs/technical.md#build-from-source).
 
 ### First-run setup
 

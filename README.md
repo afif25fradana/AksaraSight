@@ -72,17 +72,13 @@ AksaraSight checks `nvidia-smi.exe` on startup:
 
 ## OCR Edge Cases & Known Limitations
 
-### PDF DPI & dense tables (VLM repetition loops)
+### PDF DPI presets
 
-AksaraSight provides three PDF OCR DPI presets in **Settings**: `100` (default), `150` (marked Recommended in the UI), and `200` (Ultra Sharp, for archival scans or dense pages).
+AksaraSight provides three PDF OCR DPI presets in **Settings** for `PaddleOCR-VL-1.8-GGUF` and `PP-DocLayoutV4`:
 
-On dense multi-column tables or small print, rasterizing at `150 DPI` can occasionally cause the local VLM (`PaddleOCR-VL`) to enter a repetition loop or truncate the output. Switching to `200 DPI` avoids this by giving the vision encoder sharper glyph boundaries.
-
-You can reproduce this behavior locally on page 9 (Table 3) of [*Attention Is All You Need*](https://arxiv.org/abs/1706.03762) (`arXiv:1706.03762v7`):
-
-| 150 DPI (repetition loop / truncation) | 200 DPI (clean structured table) |
-| :---: | :---: |
-| ![Table 3 from Attention Is All You Need at 150 DPI showing a VLM repetition loop and truncated output](assets/dpi-150-repetition-loop.png) | ![Table 3 from Attention Is All You Need at 200 DPI showing a clean structured table](assets/dpi-200-clean-table.png) |
+- **`100 DPI`** (default): Fast rasterization for clean text pages.
+- **`150 DPI`** (Recommended): Handles most dense tables and formulas cleanly.
+- **`200 DPI`** (Ultra Sharp): Useful for blurry archival scans, tiny print, or extra-dense multi-column tables where finer glyph detail helps.
 
 ### Math formulas in `.docx` export
 

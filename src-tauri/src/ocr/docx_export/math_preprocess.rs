@@ -1,6 +1,112 @@
 use std::borrow::Cow;
 
-use super::xml_writer::{InlinePiece, RunStyle};
+use super::xml_writer::{InlinePiece, RunStyle, VertAlign};
+
+fn unwrap_script_text(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = raw.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                let rest = &raw[idx..];
+                let after = rest
+                    .strip_prefix(r"\text")
+                    .or_else(|| rest.strip_prefix(r"\mathrm"))?;
+                let inner_start = after.trim_start().strip_prefix('{')?;
+                let consumed = raw.len() - inner_start.len();
+                let mut depth = 1usize;
+                let mut close_offset = None;
+                for (j, c) in inner_start.char_indices() {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close_offset = Some(j);
+                                break;
+                            }
+                        }
+                        '\\' | '^' | '_' | '&' => return None,
+                        _ => {}
+                    }
+                }
+                let close = close_offset?;
+                out.push_str(&inner_start[..close]);
+                let next_pos = consumed + close + 1;
+                while chars.peek().is_some_and(|&(ci, _)| ci < next_pos) {
+                    chars.next();
+                }
+            }
+            '{' | '}' | '^' | '_' | '&' | '$' => return None,
+            _ => out.push(ch),
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub(super) fn parse_bare_script(latex: &str) -> Option<(VertAlign, String)> {
+    let trimmed = latex.trim();
+    let rest = trimmed
+        .strip_prefix("{}")
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    let (align, after_op) = if let Some(r) = rest.strip_prefix('^') {
+        (VertAlign::Superscript, r)
+    } else {
+        (VertAlign::Subscript, rest.strip_prefix('_')?)
+    };
+    let after_op = after_op.trim_start();
+    if let Some(inner_start) = after_op.strip_prefix('{') {
+        let mut depth = 1usize;
+        let mut close_offset = None;
+        for (j, c) in inner_start.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_offset = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close_offset?;
+        // Reject compound expressions like `{}^{14}\mathrm{C}` so they route to OMML.
+        if !inner_start[close + 1..].trim().is_empty() {
+            return None;
+        }
+        let text = unwrap_script_text(&inner_start[..close])?;
+        Some((align, text))
+    } else {
+        let mut chars = after_op.chars();
+        let ch = chars.next()?;
+        if !chars.as_str().is_empty()
+            || matches!(ch, '\\' | '{' | '}' | '^' | '_' | '&' | '$')
+            || ch.is_whitespace()
+        {
+            return None;
+        }
+        Some((align, ch.to_string()))
+    }
+}
+
+fn math_or_bare_script(inner: &str, text_style: &RunStyle, display: bool) -> InlinePiece {
+    if !display && let Some((vert_align, text)) = parse_bare_script(inner) {
+        return InlinePiece::Text {
+            text,
+            style: RunStyle {
+                vert_align: Some(vert_align),
+                ..text_style.clone()
+            },
+        };
+    }
+    InlinePiece::Math {
+        latex: inner.to_string(),
+        display,
+    }
+}
 
 fn starts_with_ascii_tag(bytes: &[u8], pos: usize, tag: &[u8]) -> bool {
     let end = pos + tag.len();
@@ -394,10 +500,7 @@ pub(super) fn tokenize_math_spans(
                                         style: text_style.clone(),
                                     });
                                 }
-                                pieces.push(InlinePiece::Math {
-                                    latex: inner.to_string(),
-                                    display: false,
-                                });
+                                pieces.push(math_or_bare_script(inner, text_style, false));
                                 text_start = close_idx + 2;
                             }
                             i = close_idx + 2;
@@ -416,10 +519,7 @@ pub(super) fn tokenize_math_spans(
                                         style: text_style.clone(),
                                     });
                                 }
-                                pieces.push(InlinePiece::Math {
-                                    latex: inner.to_string(),
-                                    display: allow_display,
-                                });
+                                pieces.push(math_or_bare_script(inner, text_style, allow_display));
                                 text_start = close_idx + 2;
                             }
                             i = close_idx + 2;
@@ -445,10 +545,7 @@ pub(super) fn tokenize_math_spans(
                                         style: text_style.clone(),
                                     });
                                 }
-                                pieces.push(InlinePiece::Math {
-                                    latex: inner.to_string(),
-                                    display: allow_display,
-                                });
+                                pieces.push(math_or_bare_script(inner, text_style, allow_display));
                                 text_start = close_idx + 2;
                             }
                             i = close_idx + 2;
@@ -477,10 +574,7 @@ pub(super) fn tokenize_math_spans(
                                     style: text_style.clone(),
                                 });
                             }
-                            pieces.push(InlinePiece::Math {
-                                latex: inner.to_string(),
-                                display: false,
-                            });
+                            pieces.push(math_or_bare_script(inner, text_style, false));
                             text_start = close_idx + 1;
                         }
                         i = close_idx + 1;

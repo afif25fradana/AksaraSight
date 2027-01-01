@@ -5,12 +5,14 @@ use pulldown_cmark::Alignment;
 use quick_xml::Writer;
 use quick_xml::events::{BytesEnd, BytesStart, Event as XmlEvent};
 
-use super::MAX_WORD_TABLE_COLUMNS;
 use super::math_preprocess::tokenize_math_spans;
-use super::xml_writer::{InlinePiece, ParaSpec, RunStyle, write_para};
+use super::xml_writer::{InlinePiece, ParaSpec, RunStyle, VertAlign, write_para};
+use super::{CONTENT_WIDTH_TWIPS, MAX_WORD_TABLE_COLUMNS};
 
 const MAX_ATTR_COLSPAN: usize = 1000;
-const CONTENT_WIDTH_TWIPS: u32 = 9360;
+const MIN_COL_WIDTH_TWIPS: u32 = 180;
+const MIN_COL_WEIGHT: u32 = 2;
+const MAX_COL_WEIGHT: u32 = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CellAlign {
@@ -84,16 +86,70 @@ fn write_table_truncation_note(
     }
 }
 
-fn col_widths_twips(cols: usize) -> Vec<u32> {
-    if cols == 0 {
+fn dampen_line_weight(text: &str) -> u32 {
+    let max_line = text.lines().map(|l| l.chars().count()).max().unwrap_or(0) as u32;
+    max_line.clamp(MIN_COL_WEIGHT, MAX_COL_WEIGHT)
+}
+
+fn measure_pieces_weight(pieces: &[InlinePiece]) -> u32 {
+    let mut cur_line = 0usize;
+    let mut max_line = 0usize;
+    fn walk(pieces: &[InlinePiece], cur: &mut usize, max: &mut usize) {
+        for piece in pieces {
+            match piece {
+                InlinePiece::Text { text, .. } => {
+                    for (idx, seg) in text.split('\n').enumerate() {
+                        if idx > 0 {
+                            *max = (*max).max(*cur);
+                            *cur = 0;
+                        }
+                        *cur += seg.chars().count();
+                    }
+                }
+                InlinePiece::Math { latex, .. } => *cur += latex.chars().count(),
+                InlinePiece::Hyperlink { pieces: inner, .. } => walk(inner, cur, max),
+                InlinePiece::LineBreak | InlinePiece::PageBreak => {
+                    *max = (*max).max(*cur);
+                    *cur = 0;
+                }
+            }
+        }
+    }
+    walk(pieces, &mut cur_line, &mut max_line);
+    max_line = max_line.max(cur_line);
+    (max_line as u32).clamp(MIN_COL_WEIGHT, MAX_COL_WEIGHT)
+}
+
+pub(super) fn compute_col_widths_twips(col_weights: &[u32]) -> Vec<u32> {
+    if col_weights.is_empty() {
         return Vec::new();
     }
-    let c = cols as u32;
-    let base = CONTENT_WIDTH_TWIPS / c;
-    let rem = CONTENT_WIDTH_TWIPS % c;
-    (0..c)
-        .map(|i| if i < rem { base + 1 } else { base })
-        .collect()
+    let cols = col_weights.len();
+    // Clamp minimum width so 63-column tables stay within CONTENT_WIDTH_TWIPS (9026 / 63 = 143).
+    let eff_min = MIN_COL_WIDTH_TWIPS.min(CONTENT_WIDTH_TWIPS / cols as u32);
+    let remaining = CONTENT_WIDTH_TWIPS.saturating_sub(eff_min * cols as u32) as u64;
+    let weights: Vec<u64> = col_weights.iter().map(|&w| (w as u64).max(1)).collect();
+    let total_w: u64 = weights.iter().sum();
+
+    let mut widths = Vec::with_capacity(cols);
+    let mut remainders = Vec::with_capacity(cols);
+    let mut assigned = 0u32;
+    for (i, &wt) in weights.iter().enumerate() {
+        let num = wt * remaining;
+        let share = (num / total_w) as u32;
+        let rem = num % total_w;
+        let w = eff_min + share;
+        widths.push(w);
+        remainders.push((rem, i));
+        assigned += w;
+    }
+
+    let leftover = (CONTENT_WIDTH_TWIPS - assigned) as usize;
+    remainders.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for &(_, idx) in remainders.iter().take(leftover) {
+        widths[idx] += 1;
+    }
+    widths
 }
 
 fn write_tbl_pr_and_grid(
@@ -129,6 +185,24 @@ fn write_tbl_pr_and_grid(
         w.write_event(XmlEvent::Empty(b))?;
     }
     w.write_event(XmlEvent::End(BytesEnd::new("w:tblBorders")))?;
+
+    let mut layout = BytesStart::new("w:tblLayout");
+    layout.push_attribute(("w:type", "fixed"));
+    w.write_event(XmlEvent::Empty(layout))?;
+
+    w.write_event(XmlEvent::Start(BytesStart::new("w:tblCellMar")))?;
+    for (side, val) in [
+        ("w:top", "40"),
+        ("w:left", "80"),
+        ("w:bottom", "40"),
+        ("w:right", "80"),
+    ] {
+        let mut mar = BytesStart::new(side);
+        mar.push_attribute(("w:w", val));
+        mar.push_attribute(("w:type", "dxa"));
+        w.write_event(XmlEvent::Empty(mar))?;
+    }
+    w.write_event(XmlEvent::End(BytesEnd::new("w:tblCellMar")))?;
     w.write_event(XmlEvent::End(BytesEnd::new("w:tblPr")))?;
 
     w.write_event(XmlEvent::Start(BytesStart::new("w:tblGrid")))?;
@@ -228,7 +302,13 @@ pub(super) fn render_gfm_table(
         }
     }
 
-    let col_widths = col_widths_twips(cols_to_render);
+    let mut col_weights = vec![MIN_COL_WEIGHT; cols_to_render];
+    for row in &rows_data {
+        for (c_idx, cell) in row.iter().enumerate() {
+            col_weights[c_idx] = col_weights[c_idx].max(measure_pieces_weight(&cell.pieces));
+        }
+    }
+    let col_widths = compute_col_widths_twips(&col_weights);
     w.write_event(XmlEvent::Start(BytesStart::new("w:tbl")))?;
     write_tbl_pr_and_grid(w, &col_widths)?;
 
@@ -257,6 +337,17 @@ pub(super) fn render_gfm_table(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HtmlRun {
+    pub(super) text: String,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
+    pub(super) underline: bool,
+    pub(super) strike: bool,
+    pub(super) code: bool,
+    pub(super) vert_align: Option<VertAlign>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct HtmlCell {
     pub(super) is_header: bool,
@@ -264,6 +355,7 @@ pub(super) struct HtmlCell {
     pub(super) rowspan: usize,
     pub(super) align: CellAlign,
     pub(super) text: String,
+    pub(super) runs: Vec<HtmlRun>,
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +373,7 @@ pub(super) struct HtmlTableExtractor {
     current_table: Vec<Vec<HtmlCell>>,
     current_row: Vec<HtmlCell>,
     cell_text: String,
+    cell_runs: Vec<HtmlRun>,
     current_truncated_rows: usize,
     in_table: bool,
     table_depth: usize,
@@ -291,6 +384,13 @@ pub(super) struct HtmlTableExtractor {
     cell_colspan: usize,
     cell_rowspan: usize,
     cell_align: CellAlign,
+    bold_depth: usize,
+    italic_depth: usize,
+    underline_depth: usize,
+    strike_depth: usize,
+    code_depth: usize,
+    sup_depth: usize,
+    sub_depth: usize,
     rowspan_by_col: HashMap<usize, usize>,
 }
 
@@ -302,6 +402,7 @@ impl HtmlTableExtractor {
             current_table: Vec::new(),
             current_row: Vec::new(),
             cell_text: String::new(),
+            cell_runs: Vec::new(),
             current_truncated_rows: 0,
             in_table: false,
             table_depth: 0,
@@ -312,7 +413,65 @@ impl HtmlTableExtractor {
             cell_colspan: 1,
             cell_rowspan: 1,
             cell_align: CellAlign::Left,
+            bold_depth: 0,
+            italic_depth: 0,
+            underline_depth: 0,
+            strike_depth: 0,
+            code_depth: 0,
+            sup_depth: 0,
+            sub_depth: 0,
             rowspan_by_col: HashMap::new(),
+        }
+    }
+
+    fn reset_cell_inline_state(&mut self) {
+        self.cell_text.clear();
+        self.cell_runs.clear();
+        self.bold_depth = 0;
+        self.italic_depth = 0;
+        self.underline_depth = 0;
+        self.strike_depth = 0;
+        self.code_depth = 0;
+        self.sup_depth = 0;
+        self.sub_depth = 0;
+    }
+
+    fn push_cell_text(&mut self, data: &str) {
+        if data.is_empty() {
+            return;
+        }
+        self.cell_text.push_str(data);
+        let bold = self.bold_depth > 0;
+        let italic = self.italic_depth > 0;
+        let underline = self.underline_depth > 0;
+        let strike = self.strike_depth > 0;
+        let code = self.code_depth > 0;
+        let vert_align = if self.sup_depth > 0 {
+            Some(VertAlign::Superscript)
+        } else if self.sub_depth > 0 {
+            Some(VertAlign::Subscript)
+        } else {
+            None
+        };
+        if let Some(last) = self.cell_runs.last_mut()
+            && last.bold == bold
+            && last.italic == italic
+            && last.underline == underline
+            && last.strike == strike
+            && last.code == code
+            && last.vert_align == vert_align
+        {
+            last.text.push_str(data);
+        } else {
+            self.cell_runs.push(HtmlRun {
+                text: data.to_string(),
+                bold,
+                italic,
+                underline,
+                strike,
+                code,
+                vert_align,
+            });
         }
     }
 
@@ -369,14 +528,14 @@ impl HtmlTableExtractor {
                     && !self.cell_text.is_empty()
                     && !self.cell_text.ends_with('\n')
                 {
-                    self.cell_text.push('\n');
+                    self.push_cell_text("\n");
                 }
                 self.nested_table_rows += 1;
                 return;
             }
             if matches!(tag, "td" | "th") {
                 if !self.cell_text.is_empty() && !self.cell_text.ends_with([' ', '\n']) {
-                    self.cell_text.push(' ');
+                    self.push_cell_text(" ");
                 }
                 return;
             }
@@ -464,16 +623,23 @@ impl HtmlTableExtractor {
                     } else {
                         CellAlign::Left
                     };
-                self.cell_text.clear();
+                self.reset_cell_inline_state();
             }
+            "b" | "strong" if self.in_cell => self.bold_depth += 1,
+            "i" | "em" if self.in_cell => self.italic_depth += 1,
+            "u" if self.in_cell => self.underline_depth += 1,
+            "s" | "del" | "strike" if self.in_cell => self.strike_depth += 1,
+            "code" if self.in_cell => self.code_depth += 1,
+            "sup" if self.in_cell => self.sup_depth += 1,
+            "sub" if self.in_cell => self.sub_depth += 1,
             "p" => {
                 if self.in_cell && !self.cell_text.is_empty() {
-                    self.cell_text.push('\n');
+                    self.push_cell_text("\n");
                 }
             }
             "br" => {
                 if self.in_cell {
-                    self.cell_text.push('\n');
+                    self.push_cell_text("\n");
                 } else if !self.in_table {
                     self.append_non_table_text("\n");
                 }
@@ -516,12 +682,23 @@ impl HtmlTableExtractor {
             if self.in_tr {
                 self.flush_row();
             }
+        } else if self.in_cell {
+            match tag {
+                "b" | "strong" => self.bold_depth = self.bold_depth.saturating_sub(1),
+                "i" | "em" => self.italic_depth = self.italic_depth.saturating_sub(1),
+                "u" => self.underline_depth = self.underline_depth.saturating_sub(1),
+                "s" | "del" | "strike" => self.strike_depth = self.strike_depth.saturating_sub(1),
+                "code" => self.code_depth = self.code_depth.saturating_sub(1),
+                "sup" => self.sup_depth = self.sup_depth.saturating_sub(1),
+                "sub" => self.sub_depth = self.sub_depth.saturating_sub(1),
+                _ => {}
+            }
         }
     }
 
     fn handle_data(&mut self, data: &str) {
         if self.in_cell {
-            self.cell_text.push_str(data);
+            self.push_cell_text(data);
         } else if !self.in_table {
             self.append_non_table_text(data);
         }
@@ -546,13 +723,38 @@ impl HtmlTableExtractor {
         } else {
             trimmed.to_string()
         };
+        let mut runs = std::mem::take(&mut self.cell_runs);
+        while let Some(first) = runs.first_mut() {
+            let t = first.text.trim_start();
+            if t.is_empty() {
+                runs.remove(0);
+            } else {
+                if t.len() != first.text.len() {
+                    first.text = t.to_string();
+                }
+                break;
+            }
+        }
+        while let Some(last) = runs.last_mut() {
+            let t = last.text.trim_end();
+            if t.is_empty() {
+                runs.pop();
+            } else {
+                if t.len() != last.text.len() {
+                    last.text = t.to_string();
+                }
+                break;
+            }
+        }
         self.current_row.push(HtmlCell {
             is_header: self.cell_is_header,
             colspan: self.cell_colspan,
             rowspan: self.cell_rowspan,
             align: self.cell_align,
             text,
+            runs,
         });
+        self.reset_cell_inline_state();
         self.in_cell = false;
         self.nested_table_rows = 0;
     }
@@ -732,7 +934,19 @@ pub(super) fn render_parsed_html_table(
         }
     }
 
-    let col_widths = col_widths_twips(max_cols);
+    let mut col_weights = vec![MIN_COL_WEIGHT; max_cols];
+    for &(_, col, cell, _, colspan) in &placements {
+        let wt = dampen_line_weight(&cell.text);
+        let per_col = if colspan > 1 {
+            wt.div_ceil(colspan as u32)
+        } else {
+            wt
+        };
+        for slot_w in &mut col_weights[col..(col + colspan)] {
+            *slot_w = (*slot_w).max(per_col);
+        }
+    }
+    let col_widths = compute_col_widths_twips(&col_weights);
     w.write_event(XmlEvent::Start(BytesStart::new("w:tbl")))?;
     write_tbl_pr_and_grid(w, &col_widths)?;
 
@@ -765,16 +979,27 @@ pub(super) fn render_parsed_html_table(
                         jc: Some(cell.align.as_ooxml()),
                         ..Default::default()
                     };
-                    let pieces = if cell.text.is_empty() {
-                        Vec::new()
-                    } else {
+                    let mut pieces = Vec::new();
+                    for run in &cell.runs {
                         let style = RunStyle {
-                            bold: cell.is_header,
+                            bold: cell.is_header || run.bold,
+                            italic: run.italic,
+                            underline: run.underline,
+                            strike: run.strike,
+                            font_name: if run.code { Some("Consolas") } else { None },
                             font_size: Some(19),
+                            vert_align: run.vert_align,
                             ..Default::default()
                         };
-                        tokenize_math_spans(&cell.text, &style, false)
-                    };
+                        if run.code {
+                            pieces.push(InlinePiece::Text {
+                                text: run.text.clone(),
+                                style,
+                            });
+                        } else {
+                            pieces.extend(tokenize_math_spans(&run.text, &style, false));
+                        }
+                    }
                     let vm = if *rowspan > 1 {
                         Some(VMergeKind::Restart)
                     } else {

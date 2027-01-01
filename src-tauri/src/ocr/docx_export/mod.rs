@@ -15,10 +15,23 @@ use zip::write::SimpleFileOptions;
 use crate::ocr::engine::JobStatus;
 
 use markdown::MdDocxRenderer;
-use xml_writer::{InlinePiece, ParaSpec, RunStyle, write_para};
+use xml_writer::{DocxRelAllocator, InlinePiece, ParaSpec, RunStyle, write_para};
 
 pub const MAX_WORD_TABLE_COLUMNS: usize = 63;
 pub const MAX_HTML_TABLE_ROWS: usize = 1000;
+
+pub(super) const PAGE_WIDTH_TWIPS: u32 = 11_906;
+pub(super) const PAGE_HEIGHT_TWIPS: u32 = 16_838;
+pub(super) const PAGE_MARGIN_TWIPS: u32 = 1_440;
+pub(super) const CONTENT_WIDTH_TWIPS: u32 = PAGE_WIDTH_TWIPS - 2 * PAGE_MARGIN_TWIPS; // 9_026
+#[allow(dead_code)]
+pub(super) const CONTENT_HEIGHT_TWIPS: u32 = PAGE_HEIGHT_TWIPS - 2 * PAGE_MARGIN_TWIPS; // 13_958
+#[allow(dead_code)]
+pub(super) const EMU_PER_TWIP: u64 = 635;
+#[allow(dead_code)]
+pub(super) const MAX_IMG_WIDTH_EMU: u64 = (CONTENT_WIDTH_TWIPS as u64) * EMU_PER_TWIP; // 5_731_510
+#[allow(dead_code)]
+pub(super) const MAX_IMG_HEIGHT_EMU: u64 = (CONTENT_HEIGHT_TWIPS as u64) * EMU_PER_TWIP; // 8_863_330
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportPage {
@@ -65,7 +78,7 @@ fn generate_docx_bytes_with_limits(
     max_html_table_rows: usize,
     include_page_breaks: bool,
 ) -> Result<Vec<u8>, DocxExportError> {
-    let document_xml = build_document_xml(
+    let (document_xml, document_rels_xml) = build_document_xml(
         pages,
         notice,
         doc_error,
@@ -81,7 +94,7 @@ fn generate_docx_bytes_with_limits(
         for (name, content) in [
             ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
             ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
-            ("word/_rels/document.xml.rels", DOCUMENT_RELS_XML.as_bytes()),
+            ("word/_rels/document.xml.rels", document_rels_xml.as_slice()),
             ("word/styles.xml", STYLES_XML.as_bytes()),
             ("word/numbering.xml", NUMBERING_XML.as_bytes()),
             ("word/settings.xml", SETTINGS_XML.as_bytes()),
@@ -101,7 +114,8 @@ fn build_document_xml(
     doc_error: Option<&str>,
     max_html_table_rows: usize,
     include_page_breaks: bool,
-) -> Result<Vec<u8>, std::io::Error> {
+) -> Result<(Vec<u8>, Vec<u8>), std::io::Error> {
+    let mut rels = DocxRelAllocator::new();
     let mut w = Writer::new(Vec::new());
     w.write_event(XmlEvent::Decl(BytesDecl::new(
         "1.0",
@@ -181,7 +195,7 @@ fn build_document_xml(
 
         let total = valid_pages.len();
         for (page_idx, page) in valid_pages.iter().enumerate() {
-            let mut renderer = MdDocxRenderer::new(max_html_table_rows);
+            let mut renderer = MdDocxRenderer::new(max_html_table_rows, &mut rels);
             renderer.render_markdown(&mut w, &page.markdown)?;
             if include_page_breaks && page_idx + 1 < total {
                 write_para(&mut w, &ParaSpec::default(), &[InlinePiece::PageBreak])?;
@@ -195,16 +209,19 @@ fn build_document_xml(
     }
 
     w.write_event(XmlEvent::Start(BytesStart::new("w:sectPr")))?;
+    let page_w = PAGE_WIDTH_TWIPS.to_string();
+    let page_h = PAGE_HEIGHT_TWIPS.to_string();
     let mut pg_sz = BytesStart::new("w:pgSz");
-    pg_sz.push_attribute(("w:w", "12240"));
-    pg_sz.push_attribute(("w:h", "15840"));
+    pg_sz.push_attribute(("w:w", page_w.as_str()));
+    pg_sz.push_attribute(("w:h", page_h.as_str()));
     w.write_event(XmlEvent::Empty(pg_sz))?;
 
+    let margin = PAGE_MARGIN_TWIPS.to_string();
     let mut pg_mar = BytesStart::new("w:pgMar");
-    pg_mar.push_attribute(("w:top", "1440"));
-    pg_mar.push_attribute(("w:right", "1440"));
-    pg_mar.push_attribute(("w:bottom", "1440"));
-    pg_mar.push_attribute(("w:left", "1440"));
+    pg_mar.push_attribute(("w:top", margin.as_str()));
+    pg_mar.push_attribute(("w:right", margin.as_str()));
+    pg_mar.push_attribute(("w:bottom", margin.as_str()));
+    pg_mar.push_attribute(("w:left", margin.as_str()));
     pg_mar.push_attribute(("w:header", "720"));
     pg_mar.push_attribute(("w:footer", "720"));
     pg_mar.push_attribute(("w:gutter", "0"));
@@ -213,7 +230,8 @@ fn build_document_xml(
 
     w.write_event(XmlEvent::End(BytesEnd::new("w:body")))?;
     w.write_event(XmlEvent::End(BytesEnd::new("w:document")))?;
-    Ok(w.into_inner())
+    let document_rels_xml = rels.to_xml()?;
+    Ok((w.into_inner(), document_rels_xml))
 }
 
 const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -229,13 +247,6 @@ const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalo
 const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>"#;
-
-const DOCUMENT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
-  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
 </Relationships>"#;
 
 const SETTINGS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -326,6 +337,34 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes
   <w:style w:type="paragraph" w:styleId="ListNumber">
     <w:name w:val="List Number"/>
     <w:basedOn w:val="Normal"/>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="BlockQuote">
+    <w:name w:val="Quote"/>
+    <w:basedOn w:val="Normal"/>
+    <w:qFormat/>
+    <w:pPr>
+      <w:pBdr>
+        <w:left w:val="single" w:sz="12" w:space="8" w:color="CBD5E1"/>
+      </w:pBdr>
+      <w:ind w:left="720"/>
+    </w:pPr>
+    <w:rPr>
+      <w:i/>
+      <w:iCs/>
+      <w:color w:val="475569"/>
+    </w:rPr>
+  </w:style>
+  <w:style w:type="character" w:default="1" w:styleId="DefaultParagraphFont">
+    <w:name w:val="Default Paragraph Font"/>
+    <w:semiHidden/>
+  </w:style>
+  <w:style w:type="character" w:styleId="Hyperlink">
+    <w:name w:val="Hyperlink"/>
+    <w:basedOn w:val="DefaultParagraphFont"/>
+    <w:rPr>
+      <w:color w:val="0563C1"/>
+      <w:u w:val="single"/>
+    </w:rPr>
   </w:style>
   <w:style w:type="table" w:default="1" w:styleId="TableNormal">
     <w:name w:val="Normal Table"/>

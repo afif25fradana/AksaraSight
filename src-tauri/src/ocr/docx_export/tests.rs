@@ -576,9 +576,12 @@ fn test_inline_code_vs_fenced_code_block_distinction() {
     assert_eq!(p_fenced.runs[0].font_name.as_deref(), Some("Consolas"));
 
     let p_quote = &doc.paragraphs[2];
+    assert_eq!(p_quote.style.as_deref(), Some("BlockQuote"));
     assert_eq!(p_quote.left_indent, Some(720));
     assert!(p_quote.text().contains("Supervised by Region Admin."));
-    assert_eq!(p_quote.runs[0].font_name.as_deref(), Some("Consolas"));
+    assert!(p_quote.runs[0].italic);
+    assert_eq!(p_quote.runs[0].color.as_deref(), Some("475569"));
+    assert_ne!(p_quote.runs[0].font_name.as_deref(), Some("Consolas"));
 }
 
 // 8. test_latex_formula_raw_text_preservation
@@ -1938,4 +1941,349 @@ fn html_table_extractor_preserves_nested_cells_attrs_and_spanned_math() {
             .contains("<w:vMerge w:val=\"restart\"/>")
     );
     assert!(doc.raw_document_xml.contains("<m:oMath>"));
+}
+
+fn direct_child_tags(xml: &str, target_parent: &str) -> Vec<Vec<String>> {
+    let mut reader = Reader::from_str(xml);
+    let mut stack: Vec<String> = Vec::new();
+    let mut active: Vec<Vec<String>> = Vec::new();
+    let mut results: Vec<Vec<String>> = Vec::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Start(ref e)) => {
+                let name = e.name().as_ref().to_owned();
+                if stack.last().map(String::as_str) == Some(target_parent)
+                    && let Some(children) = active.last_mut()
+                {
+                    children.push(name.clone());
+                }
+                if name == target_parent {
+                    active.push(Vec::new());
+                }
+                stack.push(name);
+            }
+            Ok(XmlEvent::Empty(ref e)) => {
+                let name = e.name().as_ref().to_owned();
+                if stack.last().map(String::as_str) == Some(target_parent)
+                    && let Some(children) = active.last_mut()
+                {
+                    children.push(name);
+                }
+            }
+            Ok(XmlEvent::End(ref e)) => {
+                let name = e.name().as_ref().to_owned();
+                stack.pop();
+                if name == target_parent
+                    && let Some(children) = active.pop()
+                {
+                    results.push(children);
+                }
+            }
+            Ok(XmlEvent::Eof) => break,
+            Err(err) => panic!("malformed XML: {err}"),
+            _ => {}
+        }
+    }
+    results
+}
+
+fn assert_subsequence_order(actual: &[String], expected_order: &[&str]) {
+    let mut last_pos = None;
+    for &tag in expected_order {
+        let Some(pos) = actual.iter().position(|t| t == tag) else {
+            panic!("missing tag <{tag}> in {actual:?}");
+        };
+        if let Some(prev) = last_pos {
+            assert!(
+                pos > prev,
+                "expected <{tag}> after index {prev}, found at {pos} in {actual:?}"
+            );
+        }
+        last_pos = Some(pos);
+    }
+}
+
+#[test]
+fn a4_page_geometry_and_table_width_ssot() {
+    let bytes =
+        generate_docx_bytes(&[page(1, "| A | B |\n|---|---|\n| 1 | 2 |")], None, None).unwrap();
+    let doc = parse_docx_bytes(&bytes);
+    assert!(
+        doc.raw_document_xml
+            .contains("<w:pgSz w:w=\"11906\" w:h=\"16838\"/>"),
+        "expected A4 pgSz in {}",
+        doc.raw_document_xml
+    );
+    assert!(
+        doc.raw_document_xml
+            .contains("<w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\""),
+        "expected 1440 margins in {}",
+        doc.raw_document_xml
+    );
+    assert!(
+        doc.raw_document_xml
+            .contains("<w:tblW w:w=\"9026\" w:type=\"dxa\"/>"),
+        "expected tblW=9026 in {}",
+        doc.raw_document_xml
+    );
+    let col_sum: u32 = doc.tables[0].grid_cols.iter().sum();
+    assert_eq!(col_sum, 9026);
+}
+
+#[test]
+fn blockquote_style_and_ct_ppr_order() {
+    let md = "> Quoted **bold** and `code_val`.\n\n```rust\nlet x = 1;\n```\n\nInline `ok`.";
+    let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+    let doc = parse_docx_bytes(&bytes);
+
+    assert!(doc.styles_xml.contains("w:styleId=\"BlockQuote\""));
+    assert!(doc.styles_xml.contains("w:color=\"CBD5E1\""));
+    assert!(doc.styles_xml.contains("w:val=\"475569\""));
+
+    let p_quote = &doc.paragraphs[0];
+    assert_eq!(p_quote.style.as_deref(), Some("BlockQuote"));
+    assert_eq!(p_quote.left_indent, Some(720));
+    assert!(p_quote.runs[0].italic);
+    assert_eq!(p_quote.runs[0].color.as_deref(), Some("475569"));
+    assert_ne!(p_quote.runs[0].font_name.as_deref(), Some("Consolas"));
+    assert!(
+        p_quote
+            .runs
+            .iter()
+            .any(|r| r.text.contains("code_val") && r.font_name.as_deref() == Some("Consolas"))
+    );
+
+    let p_fenced = &doc.paragraphs[1];
+    assert_eq!(p_fenced.runs[0].font_name.as_deref(), Some("Consolas"));
+    let p_inline = &doc.paragraphs[2];
+    assert!(
+        p_inline
+            .runs
+            .iter()
+            .any(|r| r.text.contains("ok") && r.font_name.as_deref() == Some("Consolas"))
+    );
+
+    let p_prs = direct_child_tags(&doc.raw_document_xml, "w:pPr");
+    assert_subsequence_order(&p_prs[0], &["w:pStyle", "w:pBdr", "w:spacing", "w:ind"]);
+    assert!(
+        doc.raw_document_xml.contains(
+            "<w:pBdr><w:left w:val=\"single\" w:sz=\"12\" w:space=\"8\" w:color=\"CBD5E1\"/></w:pBdr>"
+        ),
+        "missing blockquote pBdr in {}",
+        doc.raw_document_xml
+    );
+}
+
+#[test]
+fn proportional_fixed_table_widths_and_63_col_sum() {
+    use super::table::compute_col_widths_twips;
+
+    assert!(compute_col_widths_twips(&[]).is_empty());
+    assert_eq!(compute_col_widths_twips(&[5]), vec![9026]);
+
+    let w3 = compute_col_widths_twips(&[2, 16, 48]);
+    assert_eq!(w3.iter().sum::<u32>(), 9026);
+    assert!(w3[0] < w3[1] && w3[1] < w3[2]);
+
+    let w_empty = compute_col_widths_twips(&[0, 0, 0]);
+    assert_eq!(w_empty.iter().sum::<u32>(), 9026);
+
+    for cols in 1..=MAX_WORD_TABLE_COLUMNS {
+        let weights: Vec<u32> = (0..cols).map(|i| ((i * 7) % 47 + 2) as u32).collect();
+        let widths = compute_col_widths_twips(&weights);
+        assert_eq!(widths.len(), cols);
+        let eff_min = 180u32.min(9026 / cols as u32);
+        assert!(
+            widths.iter().all(|&w| w >= eff_min),
+            "cols={cols} eff_min={eff_min} widths={widths:?}"
+        );
+        assert_eq!(widths.iter().sum::<u32>(), 9026, "cols={cols} sum mismatch");
+    }
+
+    let html = "<table>\
+        <tr><th>#</th><th>Very long description column that spans wide content</th><th colspan=\"2\">Merged header summary</th></tr>\
+        <tr><td>1</td><td>Another substantial row of narrative text here</td><td>A</td><td>B</td></tr>\
+        </table>";
+    let bytes = generate_docx_bytes(&[page(1, html)], None, None).unwrap();
+    let doc = parse_docx_bytes(&bytes);
+    let cols = &doc.tables[0].grid_cols;
+    assert_eq!(cols.len(), 4);
+    assert_eq!(cols.iter().sum::<u32>(), 9026);
+    assert!(cols[1] > cols[0], "expected proportional widths: {cols:?}");
+
+    let span_sum: u32 = cols[2] + cols[3];
+    assert!(
+        doc.raw_document_xml
+            .contains(&format!("<w:tcW w:w=\"{span_sum}\" w:type=\"dxa\"/>")),
+        "expected colspan tcW={span_sum} in {}",
+        doc.raw_document_xml
+    );
+}
+
+#[test]
+fn html_cell_inline_tags_and_ct_tblpr_order() {
+    let html = concat!(
+        "<table><tr>",
+        "<td><b>b</b> <strong>s</strong> <i>i</i> <em>e</em> <u>u</u> ",
+        "<s>x</s> <del>d</del> <strike>k</strike> ",
+        "<code>fn()</code> x<sup>2</sup> H<sub>2</sub>O<br/>next</td>",
+        "</tr></table>"
+    );
+    let mut ext = HtmlTableExtractor::new(MAX_HTML_TABLE_ROWS);
+    ext.feed(html);
+    let HtmlSeqItem::Table { rows, .. } = &ext.sequence[0] else {
+        panic!("expected table");
+    };
+    let cell = &rows[0][0];
+    assert!(cell.runs.iter().any(|r| r.bold && r.text.contains('b')));
+    assert!(cell.runs.iter().any(|r| r.bold && r.text.contains('s')));
+    assert!(cell.runs.iter().any(|r| r.italic && r.text.contains('i')));
+    assert!(cell.runs.iter().any(|r| r.italic && r.text.contains('e')));
+    assert!(
+        cell.runs
+            .iter()
+            .any(|r| r.underline && r.text.contains('u'))
+    );
+    assert!(cell.runs.iter().any(|r| r.strike && r.text.contains('x')));
+    assert!(cell.runs.iter().any(|r| r.strike && r.text.contains('d')));
+    assert!(cell.runs.iter().any(|r| r.strike && r.text.contains('k')));
+    assert!(cell.runs.iter().any(|r| r.code && r.text.contains("fn()")));
+    assert!(
+        cell.runs
+            .iter()
+            .any(|r| r.vert_align == Some(xml_writer::VertAlign::Superscript)
+                && r.text.contains('2'))
+    );
+    assert!(
+        cell.runs
+            .iter()
+            .any(|r| r.vert_align == Some(xml_writer::VertAlign::Subscript)
+                && r.text.contains('2'))
+    );
+
+    let bytes = generate_docx_bytes(&[page(1, html)], None, None).unwrap();
+    let doc = parse_docx_bytes(&bytes);
+    let xml = &doc.raw_document_xml;
+    assert!(xml.contains("<w:tblLayout w:type=\"fixed\"/>"));
+    assert!(xml.contains(
+        "<w:tblCellMar><w:top w:w=\"40\" w:type=\"dxa\"/><w:left w:w=\"80\" w:type=\"dxa\"/><w:bottom w:w=\"40\" w:type=\"dxa\"/><w:right w:w=\"80\" w:type=\"dxa\"/></w:tblCellMar>"
+    ));
+    let tbl_prs = direct_child_tags(xml, "w:tblPr");
+    assert_subsequence_order(
+        &tbl_prs[0],
+        &[
+            "w:tblStyle",
+            "w:tblW",
+            "w:tblBorders",
+            "w:tblLayout",
+            "w:tblCellMar",
+        ],
+    );
+    assert!(xml.contains("<w:u w:val=\"single\"/>"));
+    assert!(xml.contains("<w:vertAlign w:val=\"superscript\"/>"));
+    assert!(xml.contains("<w:vertAlign w:val=\"subscript\"/>"));
+    assert!(xml.contains("Consolas"));
+}
+
+#[test]
+fn allowlisted_hyperlinks_rel_dedup_and_blocked_schemes() {
+    use super::xml_writer::is_allowed_hyperlink_url;
+
+    let over_limit = format!("https://example.com/{}", "a".repeat(2040));
+    assert!(is_allowed_hyperlink_url("http://example.com/a?b=1&c=2"));
+    assert!(is_allowed_hyperlink_url("HTTPS://EXAMPLE.ORG/doc"));
+    assert!(is_allowed_hyperlink_url("mailto:user@example.com"));
+    assert!(!is_allowed_hyperlink_url(""));
+    assert!(!is_allowed_hyperlink_url("https://"));
+    assert!(!is_allowed_hyperlink_url("mailto:"));
+    assert!(!is_allowed_hyperlink_url("javascript:alert(1)"));
+    assert!(!is_allowed_hyperlink_url("file:///C:/Windows/win.ini"));
+    assert!(!is_allowed_hyperlink_url("data:text/html,hi"));
+    assert!(!is_allowed_hyperlink_url("vbscript:msgbox(1)"));
+    assert!(!is_allowed_hyperlink_url(r"\\server\share\file"));
+    assert!(!is_allowed_hyperlink_url("https://example.com/a b"));
+    assert!(!is_allowed_hyperlink_url("https://example.com/a\nb"));
+    assert!(!is_allowed_hyperlink_url(&over_limit));
+
+    let md = concat!(
+        "[Query](http://example.com/p?a=1&b=2) ",
+        "[Dup1](https://example.org/x) ",
+        "[Dup2](https://example.org/x) ",
+        "[Mail](mailto:hi@example.org) ",
+        "[BadJS](javascript:alert(1)) ",
+        "[BadFile](file:///etc/passwd) ",
+        "[BadUNC](\\\\host\\share\\a)"
+    );
+    let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+    let doc = parse_docx_bytes(&bytes);
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+    let rels = read_zip_entry(&mut archive, "word/_rels/document.xml.rels");
+
+    assert!(
+        doc.styles_xml
+            .contains("w:styleId=\"DefaultParagraphFont\"")
+    );
+    assert!(doc.styles_xml.contains("w:styleId=\"Hyperlink\""));
+    assert!(doc.styles_xml.contains("0563C1"));
+
+    assert_eq!(doc.raw_document_xml.matches("<w:hyperlink ").count(), 4);
+    assert!(doc.raw_document_xml.contains("r:id=\"rId4\""));
+    assert!(doc.raw_document_xml.contains("r:id=\"rId5\""));
+    assert_eq!(doc.raw_document_xml.matches("r:id=\"rId5\"").count(), 2);
+    assert!(doc.raw_document_xml.contains("r:id=\"rId6\""));
+
+    assert!(rels.contains("Target=\"http://example.com/p?a=1&amp;b=2\" TargetMode=\"External\""));
+    assert_eq!(rels.matches("https://example.org/x").count(), 1);
+    assert!(rels.contains("Target=\"mailto:hi@example.org\" TargetMode=\"External\""));
+    assert!(!rels.contains("javascript:"));
+    assert!(!rels.contains("file:"));
+    assert!(!rels.contains("host"));
+    assert_eq!(rels.matches("TargetMode=\"External\"").count(), 3);
+
+    assert!(doc.raw_document_xml.contains("BadJS"));
+    assert!(doc.raw_document_xml.contains("BadFile"));
+    assert!(doc.raw_document_xml.contains("BadUNC"));
+
+    let r_prs = direct_child_tags(&doc.raw_document_xml, "w:rPr");
+    assert_subsequence_order(&r_prs[0], &["w:rStyle", "w:color", "w:u"]);
+}
+
+#[test]
+fn bare_scripts_emit_native_vert_align_and_preserve_currency() {
+    let md = concat!(
+        "Notes $^{4}$ and ${}_{2}$ and $^2$ and $_i$ and $^{\\text{st}}$ and $_{\\mathrm{eff}}$.\n\n",
+        "Prices: $5-$10, $5.50-$10.00, $1,000-$2,000, $5\u{2013}$10 and ~not_sub~.\n\n",
+        "<table><tr><td>Cell $^{4}$ ${}_{2}$ $^2$ $_i$</td></tr></table>"
+    );
+    let bytes = generate_docx_bytes(&[page(1, md)], None, None).unwrap();
+    let doc = parse_docx_bytes(&bytes);
+    let xml = &doc.raw_document_xml;
+
+    assert!(
+        !xml.contains("<m:oMath>"),
+        "bare scripts must not use OMML: {xml}"
+    );
+    assert_eq!(
+        xml.matches("<w:vertAlign w:val=\"superscript\"/>").count(),
+        5
+    );
+    assert_eq!(xml.matches("<w:vertAlign w:val=\"subscript\"/>").count(), 5);
+    assert_eq!(
+        doc.paragraphs[0].text(),
+        "Notes 4 and 2 and 2 and i and st and eff."
+    );
+    let prices_text = doc.paragraphs[1].text();
+    assert!(prices_text.contains("$5-$10"), "got: {prices_text}");
+    assert!(prices_text.contains("$5.50-$10.00"), "got: {prices_text}");
+    assert!(prices_text.contains("$1,000-$2,000"), "got: {prices_text}");
+    assert!(prices_text.contains("$5\u{2013}$10"), "got: {prices_text}");
+    assert!(prices_text.contains("not_sub"), "got: {prices_text}");
+    assert_eq!(doc.tables[0].rows[0].cells[0].text(), "Cell 4 2 2 i");
+
+    let table_r_pr = direct_child_tags(xml, "w:rPr")
+        .into_iter()
+        .find(|tags| tags.iter().any(|t| t == "w:szCs") && tags.iter().any(|t| t == "w:vertAlign"))
+        .expect("expected table cell run with w:szCs and w:vertAlign");
+    assert_subsequence_order(&table_r_pr, &["w:sz", "w:szCs", "w:vertAlign"]);
 }

@@ -1,12 +1,14 @@
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use quick_xml::Writer;
 
-use super::math_preprocess::{preprocess_latex_delimiters, tokenize_math_spans};
+use super::math_preprocess::{parse_bare_script, preprocess_latex_delimiters, tokenize_math_spans};
 use super::table::{
     CellAlign, GfmCellData, HtmlSeqItem, HtmlTableExtractor, render_gfm_table,
     render_parsed_html_table,
 };
-use super::xml_writer::{InlinePiece, ParaSpec, RunStyle, write_para};
+use super::xml_writer::{
+    DocxRelAllocator, InlinePiece, ParaSpec, RunStyle, is_allowed_hyperlink_url, write_para,
+};
 
 const TABLE_TAG_FRAGMENTS: &[&str] = &[
     "<tr", "</tr", "<td", "</td", "<th", "</th", "</table", "<tbody", "</tbody", "<thead",
@@ -25,13 +27,15 @@ struct ListItemState {
     tight_para_open: bool,
 }
 
-pub(super) struct MdDocxRenderer {
+pub(super) struct MdDocxRenderer<'a> {
     bold_depth: usize,
     italic_depth: usize,
     strike_depth: usize,
     blockquote_depth: usize,
     in_image: bool,
     image_alt: String,
+    active_link_rel_id: Option<String>,
+    active_link_pieces: Vec<InlinePiece>,
     in_code_block: bool,
     code_block_buf: String,
     active_para_spec: Option<ParaSpec>,
@@ -47,10 +51,11 @@ pub(super) struct MdDocxRenderer {
     current_cell_pieces: Vec<InlinePiece>,
     current_cell_col: usize,
     max_html_table_rows: usize,
+    rels: &'a mut DocxRelAllocator,
 }
 
-impl MdDocxRenderer {
-    pub(super) fn new(max_html_table_rows: usize) -> Self {
+impl<'a> MdDocxRenderer<'a> {
+    pub(super) fn new(max_html_table_rows: usize, rels: &'a mut DocxRelAllocator) -> Self {
         Self {
             bold_depth: 0,
             italic_depth: 0,
@@ -58,6 +63,8 @@ impl MdDocxRenderer {
             blockquote_depth: 0,
             in_image: false,
             image_alt: String::new(),
+            active_link_rel_id: None,
+            active_link_pieces: Vec::new(),
             in_code_block: false,
             code_block_buf: String::new(),
             active_para_spec: None,
@@ -73,28 +80,46 @@ impl MdDocxRenderer {
             current_cell_pieces: Vec::new(),
             current_cell_col: 0,
             max_html_table_rows,
+            rels,
         }
     }
 
+    fn apply_link_style(&self, mut style: RunStyle) -> RunStyle {
+        if self.active_link_rel_id.is_some() {
+            style.r_style = Some("Hyperlink");
+            style.color = Some("0563C1");
+            style.underline = true;
+        }
+        style
+    }
+
     fn current_run_style(&self, base_bold: bool) -> RunStyle {
-        if self.blockquote_depth > 0 {
+        let base = if self.blockquote_depth > 0 {
             RunStyle {
                 bold: base_bold || self.bold_depth > 0,
-                italic: self.italic_depth > 0,
+                italic: true,
                 strike: self.strike_depth > 0,
-                font_name: Some("Consolas"),
-                font_size: Some(19),
-                color: None,
+                color: Some("475569"),
+                ..Default::default()
             }
         } else {
             RunStyle {
                 bold: base_bold || self.bold_depth > 0,
                 italic: self.italic_depth > 0,
                 strike: self.strike_depth > 0,
-                font_name: None,
-                font_size: None,
-                color: None,
+                ..Default::default()
             }
+        };
+        self.apply_link_style(base)
+    }
+
+    fn blockquote_para_spec() -> ParaSpec {
+        ParaSpec {
+            style: Some("BlockQuote"),
+            left_border: Some(("CBD5E1", 12, 8)),
+            spacing: Some((80, 80)),
+            indent: Some((720, None)),
+            ..Default::default()
         }
     }
 
@@ -110,7 +135,7 @@ impl MdDocxRenderer {
             num_pr: Some((ilvl, num_id)),
             spacing: Some((0, 40)),
             indent: Some((360 * (depth as u32 + 1), Some(360))),
-            jc: None,
+            ..Default::default()
         }
     }
 
@@ -153,11 +178,7 @@ impl MdDocxRenderer {
             return;
         }
         self.active_para_spec = Some(if self.blockquote_depth > 0 {
-            ParaSpec {
-                spacing: Some((80, 80)),
-                indent: Some((720, None)),
-                ..Default::default()
-            }
+            Self::blockquote_para_spec()
         } else {
             ParaSpec {
                 spacing: Some((0, 120)),
@@ -167,7 +188,9 @@ impl MdDocxRenderer {
     }
 
     fn push_inline_piece(&mut self, piece: InlinePiece) {
-        if self.in_table_cell {
+        if self.active_link_rel_id.is_some() {
+            self.active_link_pieces.push(piece);
+        } else if self.in_table_cell {
             self.current_cell_pieces.push(piece);
         } else {
             self.ensure_inline_target_para();
@@ -293,11 +316,7 @@ impl MdDocxRenderer {
                         top.needs_para = false;
                         self.list_para_spec()
                     } else if self.blockquote_depth > 0 {
-                        ParaSpec {
-                            spacing: Some((80, 80)),
-                            indent: Some((720, None)),
-                            ..Default::default()
-                        }
+                        Self::blockquote_para_spec()
                     } else {
                         ParaSpec {
                             spacing: Some((0, 120)),
@@ -363,8 +382,13 @@ impl MdDocxRenderer {
                     self.in_image = true;
                     self.image_alt.clear();
                 }
-                Tag::Link { .. }
-                | Tag::FootnoteDefinition(_)
+                Tag::Link { dest_url, .. } => {
+                    if self.active_link_rel_id.is_none() && is_allowed_hyperlink_url(dest_url) {
+                        self.active_link_rel_id = Some(self.rels.add_hyperlink(dest_url));
+                        self.active_link_pieces.clear();
+                    }
+                }
+                Tag::FootnoteDefinition(_)
                 | Tag::HtmlBlock
                 | Tag::MetadataBlock(_)
                 | Tag::DefinitionList
@@ -444,6 +468,12 @@ impl MdDocxRenderer {
                 TagEnd::Strong => self.bold_depth = self.bold_depth.saturating_sub(1),
                 TagEnd::Emphasis => self.italic_depth = self.italic_depth.saturating_sub(1),
                 TagEnd::Strikethrough => self.strike_depth = self.strike_depth.saturating_sub(1),
+                TagEnd::Link => {
+                    if let Some(rel_id) = self.active_link_rel_id.take() {
+                        let pieces = std::mem::take(&mut self.active_link_pieces);
+                        self.push_inline_piece(InlinePiece::Hyperlink { rel_id, pieces });
+                    }
+                }
                 TagEnd::Image => {
                     self.in_image = false;
                     let alt = std::mem::take(&mut self.image_alt);
@@ -476,14 +506,14 @@ impl MdDocxRenderer {
                 if self.in_image {
                     self.image_alt.push_str(code);
                 } else {
-                    let style = RunStyle {
+                    let style = self.apply_link_style(RunStyle {
                         bold: self.in_table_head || self.bold_depth > 0,
                         italic: self.italic_depth > 0,
                         strike: self.strike_depth > 0,
                         font_name: Some("Consolas"),
                         font_size: Some(if self.blockquote_depth > 0 { 19 } else { 20 }),
-                        color: None,
-                    };
+                        ..Default::default()
+                    });
                     self.push_inline_piece(InlinePiece::Text {
                         text: code.to_string(),
                         style,
@@ -526,6 +556,10 @@ impl MdDocxRenderer {
             MdEvent::InlineMath(latex) => {
                 if self.in_image {
                     self.image_alt.push_str(latex);
+                } else if let Some((vert_align, text)) = parse_bare_script(latex) {
+                    let mut style = self.current_run_style(self.in_table_head);
+                    style.vert_align = Some(vert_align);
+                    self.push_inline_piece(InlinePiece::Text { text, style });
                 } else {
                     self.push_inline_piece(InlinePiece::Math {
                         latex: latex.to_string(),

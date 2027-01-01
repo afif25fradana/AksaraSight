@@ -233,7 +233,12 @@ impl<'a> Parser<'a> {
                     let node = self.parse_atom_with_scripts(stop)?;
                     nodes.extend(node);
                 }
-                '^' | '_' => return Err(()),
+                '^' | '_' => {
+                    let (sub, sup) = self.parse_scripts()?;
+                    let base = vec![Node::Run("\u{200B}".to_string(), RunStyle::Plain)];
+                    let node = self.build_script_node(base, sub, sup)?;
+                    nodes.extend(node);
+                }
                 _ => {
                     let node = self.parse_atom_with_scripts(stop)?;
                     nodes.extend(node);
@@ -256,18 +261,12 @@ impl<'a> Parser<'a> {
             .is_some_and(|c| c.is_ascii_alphabetic())
     }
 
-    fn parse_atom_with_scripts(&mut self, stop: StopAt) -> Result<Vec<Node>, ()> {
-        let base = self.parse_atom(stop)?;
-        if base.is_empty() {
-            return Ok(base);
-        }
-
-        // N-ary operators consume their own limits and integrand inside `parse_command`.
-        if matches!(base.as_slice(), [Node::Nary { .. }]) {
-            return Ok(base);
-        }
-
-        let (sub, sup) = self.parse_scripts()?;
+    fn build_script_node(
+        &self,
+        base: Vec<Node>,
+        sub: Option<Vec<Node>>,
+        sup: Option<Vec<Node>>,
+    ) -> Result<Vec<Node>, ()> {
         if sub.is_none() && sup.is_none() {
             return Ok(base);
         }
@@ -297,6 +296,27 @@ impl<'a> Parser<'a> {
             _ => return Ok(base),
         };
         Ok(vec![node])
+    }
+
+    fn parse_atom_with_scripts(&mut self, stop: StopAt) -> Result<Vec<Node>, ()> {
+        let base = self.parse_atom(stop)?;
+
+        // N-ary operators consume their own limits and integrand inside `parse_command`.
+        if matches!(base.as_slice(), [Node::Nary { .. }]) {
+            return Ok(base);
+        }
+
+        let (sub, sup) = self.parse_scripts()?;
+        if sub.is_none() && sup.is_none() {
+            return Ok(base);
+        }
+
+        let base = if base.is_empty() {
+            vec![Node::Run("\u{200B}".to_string(), RunStyle::Plain)]
+        } else {
+            base
+        };
+        self.build_script_node(base, sub, sup)
     }
 
     fn parse_scripts(&mut self) -> Result<Scripts, ()> {
@@ -1460,5 +1480,33 @@ mod tests {
         let aligned = render_omml(r"\begin{aligned} a &= b \\ c &= d \\ \end{aligned}", true)
             .expect("aligned with trailing newline should convert");
         assert_eq!(aligned.matches("<m:mr>").count(), 2);
+    }
+
+    #[test]
+    fn compound_empty_base_and_leading_scripts_use_zwsp_base() {
+        let isotope =
+            render_omml(r"{}^{14}\mathrm{C}", false).expect("empty-group isotope should convert");
+        assert!(isotope.contains("<m:sSup>"), "got: {isotope}");
+        assert!(
+            isotope.contains("<m:e><m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\" w:cs=\"Cambria Math\"/></w:rPr><m:t>\u{200B}</m:t></m:r></m:e>")
+                || (isotope.contains("<m:e>") && isotope.contains("\u{200B}")),
+            "expected ZWSP base in <m:e>, got: {isotope}"
+        );
+        assert!(isotope.contains("14"));
+        assert!(isotope.contains('C'));
+
+        let leading_sup =
+            render_omml(r"^{14}\mathrm{C}", false).expect("leading sup should convert");
+        assert!(leading_sup.contains("<m:sSup>"), "got: {leading_sup}");
+        assert!(leading_sup.contains("\u{200B}"), "got: {leading_sup}");
+        assert!(leading_sup.contains("14"));
+
+        let leading_sub = render_omml(r"_{2}x", false).expect("leading sub should convert");
+        assert!(leading_sub.contains("<m:sSub>"), "got: {leading_sub}");
+        assert!(leading_sub.contains("\u{200B}"), "got: {leading_sub}");
+
+        let empty_sub = render_omml(r"{}_{2}x", false).expect("empty-group sub should convert");
+        assert!(empty_sub.contains("<m:sSub>"), "got: {empty_sub}");
+        assert!(empty_sub.contains("\u{200B}"), "got: {empty_sub}");
     }
 }

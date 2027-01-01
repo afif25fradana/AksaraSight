@@ -3,8 +3,10 @@ use std::io::{Cursor, Read};
 use std::path::PathBuf;
 
 use aksarasight_lib::ocr::docx_export::{ExportPage, generate_docx_bytes};
-use aksarasight_lib::ocr::engine::JobStatus;
+use aksarasight_lib::ocr::engine::{BlockAlignment, EmbeddedImageFormat, JobStatus, PageBlock};
 use aksarasight_lib::ocr::formatter::convert_otsl_to_html;
+use aksarasight_lib::ocr::pdf_pipeline::rgb_to_jpeg_bytes;
+use image::{Rgb, RgbImage};
 use quick_xml::Reader;
 use quick_xml::events::Event as XmlEvent;
 use zip::ZipArchive;
@@ -243,6 +245,71 @@ fn generate_word_verification_fixtures() {
         ],
     );
 
+    let mut sample_img = RgbImage::new(16, 16);
+    for (x, y, p) in sample_img.enumerate_pixels_mut() {
+        *p = Rgb([(x * 15) as u8, (y * 15) as u8, 128]);
+    }
+    let sample_jpeg = rgb_to_jpeg_bytes(&sample_img, 85).expect("encode 16x16 JPEG fixture");
+
+    let rich_pages = vec![
+        ExportPage {
+            page_num: 1,
+            markdown: String::new(),
+            status: JobStatus::Success,
+            blocks: vec![
+                PageBlock::Markdown {
+                    text: "# Rich v2.3.0 Verification".to_string(),
+                    alignment: Some(BlockAlignment::Center),
+                },
+                PageBlock::Markdown {
+                    text: "See [AksaraSight Docs](https://example.org/docs?a=1&b=2) with bare scripts $^{4}$ and $_{2}$.\n\n\
+                           <table><tr><th>Item</th><th>Note</th></tr>\
+                           <tr><td><b>Bold</b> <i>Italic</i> <u>Under</u></td><td>X<sup>2</sup> + H<sub>2</sub>O</td></tr></table>\n\n\
+                           Inline substack: $W_i^K \\in \\mathbb{R}^{d_{\\substack{\\text{model}}} \\times d_k}$\n\n\
+                           $$\\sum_{\\substack{0 \\le i \\le m \\\\ 0 < j < n}} P(i, j)$$"
+                        .to_string(),
+                    alignment: None,
+                },
+                PageBlock::Image {
+                    bytes: sample_jpeg.clone(),
+                    format: EmbeddedImageFormat::Jpeg,
+                    width_px: 16,
+                    height_px: 16,
+                    alt: "Figure 1".to_string(),
+                },
+            ],
+        },
+        ExportPage {
+            page_num: 2,
+            markdown: String::new(),
+            status: JobStatus::Success,
+            blocks: vec![PageBlock::Image {
+                bytes: sample_jpeg,
+                format: EmbeddedImageFormat::Jpeg,
+                width_px: 16,
+                height_px: 16,
+                alt: "Figure 2".to_string(),
+            }],
+        },
+    ];
+    let bytes_5 = generate_docx_bytes(&rich_pages, None, None).expect("generate fixture 05");
+    validate_docx_fixture(
+        "05_v230_rich_features.docx",
+        &bytes_5,
+        &[
+            "Rich v2.3.0 Verification",
+            "w:jc w:val=\"center\"",
+            "<w:hyperlink ",
+            "<w:vertAlign w:val=\"superscript\"/>",
+            "<w:vertAlign w:val=\"subscript\"/>",
+            "<w:tbl>",
+            "<m:oMath>",
+            "<m:oMathPara>",
+            "<wp:inline",
+            "<w:br w:type=\"page\"/>",
+        ],
+    );
+
     if let Ok(dir_str) = std::env::var("AKSARASIGHT_WORD_FIXTURES_DIR") {
         let dir = PathBuf::from(dir_str);
         fs::create_dir_all(&dir).expect("create fixtures dir");
@@ -250,5 +317,6 @@ fn generate_word_verification_fixtures() {
         fs::write(dir.join("02_otsl_merged_tables.docx"), &bytes_2).expect("write fixture 02");
         fs::write(dir.join("03_clamped_wide_hostile.docx"), &bytes_3).expect("write fixture 03");
         fs::write(dir.join("04_omml_math_and_currency.docx"), &bytes_4).expect("write fixture 04");
+        fs::write(dir.join("05_v230_rich_features.docx"), &bytes_5).expect("write fixture 05");
     }
 }

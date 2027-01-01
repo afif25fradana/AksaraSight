@@ -74,7 +74,10 @@ pub(super) fn is_allowed_hyperlink_url(url: &str) -> bool {
     if url.is_empty() || url.len() > 2048 {
         return false;
     }
-    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if url
+        .chars()
+        .any(|c| !is_valid_xml_char(c) || c <= '\u{20}' || c == '\u{7f}')
+    {
         return false;
     }
     let lower = url.to_ascii_lowercase();

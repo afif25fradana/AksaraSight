@@ -140,8 +140,7 @@ fn strip_stray_otsl_tags(text: &str) -> String {
     OTSL_CELL_OR_SPAN_RE.replace_all(&with_nl, "").into_owned()
 }
 
-/// Lookahead-free O(n) replacement for legacy `core/formatter.py` L222:
-/// preserves any preceding closed `</table>` block while stripping unclosed leading `<table>` wrappers.
+/// Preserves any preceding closed `</table>` block while stripping unclosed leading `<table>` wrappers in O(n) time.
 fn strip_unclosed_leading_table_wrapper(raw_prefix: &str) -> String {
     let last_close_end = CLOSE_TABLE_RE
         .find_iter(raw_prefix)

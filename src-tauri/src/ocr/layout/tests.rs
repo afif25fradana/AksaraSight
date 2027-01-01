@@ -820,7 +820,7 @@ fn select_regions_for_mode_text_suppresses_contained_formulas_while_formula_mode
         make_box("display_formula", 5, [50, 700, 400, 780], 5),
         // Display formula only slightly overlapping text (50x50 / 200x80 = 0.156 < 0.9)
         make_box("display_formula", 5, [750, 350, 950, 430], 6),
-        // Image containing a display_formula (image is dropped in Text mode, so formula stays)
+        // Image containing a display_formula (image is excluded from OCR regions in Text mode, so formula stays)
         make_box("image", 14, [50, 800, 800, 980], 7),
         make_box("display_formula", 5, [100, 840, 400, 920], 8),
     ];
@@ -990,14 +990,14 @@ fn infer_block_alignment_enforces_all_six_conservative_gates() {
         Some(BlockAlignment::Center)
     );
 
-    // Gate 1: paragraph_title ignored
+    // paragraph_title is ignored
     let para_title = make_box("paragraph_title", 17, [300, 100, 700, 160], 0);
     assert_eq!(
         infer_block_alignment(&para_title, &page_boxes, 1000, None),
         None
     );
 
-    // Gate 2: roll_deg >= 2.0 or NaN rejected
+    // Tilted (roll_deg >= 2.0) or NaN warp is rejected
     assert_eq!(
         infer_block_alignment(&title, &page_boxes, 1000, Some(&warp_tilted)),
         None
@@ -1007,7 +1007,7 @@ fn infer_block_alignment_enforces_all_six_conservative_gates() {
         None
     );
 
-    // Gate 3: formula_number beside centered display_formula must NOT trigger multi-column rejection
+    // formula_number beside centered display_formula must NOT trigger multi-column rejection
     let formula = make_box("display_formula", 5, [300, 380, 700, 440], 4);
     let formula_num = make_box("formula_number", 11, [840, 395, 900, 425], 5);
     let with_eq_num = vec![
@@ -1022,13 +1022,13 @@ fn infer_block_alignment_enforces_all_six_conservative_gates() {
         Some(BlockAlignment::Center)
     );
 
-    // Gate 4: 2-column body layout rejected
+    // 2-column body layout is rejected
     let col_left = make_box("text", 22, [100, 200, 460, 500], 1);
     let col_right = make_box("text", 22, [540, 200, 900, 500], 2);
     let two_col = vec![title.clone(), col_left, col_right];
     assert_eq!(infer_block_alignment(&title, &two_col, 1000, None), None);
 
-    // Gate 6: left-aligned rejected; wide title (>= 75% content width) rejected
+    // Left-aligned or wide title (>= 75% content width) is rejected
     let left_title = make_box("doc_title", 6, [100, 100, 450, 160], 0);
     assert_eq!(
         infer_block_alignment(

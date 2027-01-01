@@ -358,7 +358,6 @@ pub fn safe_extract_zip(zip_path: &Path, target_dir: &Path) -> Result<(), Downlo
     let file = File::open(zip_path)?;
     let mut archive = zip::ZipArchive::new(file)?;
 
-    // Pre-flight validation of all entries
     for idx in 0..archive.len() {
         let entry = archive.by_index(idx)?;
         let raw_name = entry.name()?;
@@ -602,7 +601,13 @@ fn parse_retry_after_header(value: &str, now: SystemTime) -> Option<Duration> {
         return None;
     }
     let parts: Vec<&str> = rest.split(' ').collect();
-    if parts.len() != 5 || parts[4] != "GMT" || parts[0].len() != 2 || parts[2].len() != 4 {
+    if parts.len() != 5
+        || parts[4] != "GMT"
+        || parts[0].len() != 2
+        || !parts[0].bytes().all(|b| b.is_ascii_digit())
+        || parts[2].len() != 4
+        || !parts[2].bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let day: u32 = parts[0].parse().ok()?;
@@ -612,7 +617,11 @@ fn parse_retry_after_header(value: &str, now: SystemTime) -> Option<Duration> {
         return None;
     }
     let time_parts: Vec<&str> = parts[3].split(':').collect();
-    if time_parts.len() != 3 || time_parts.iter().any(|p| p.len() != 2) {
+    if time_parts.len() != 3
+        || time_parts
+            .iter()
+            .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return None;
     }
     let hour: u64 = time_parts[0].parse().ok()?;
@@ -984,11 +993,7 @@ where
                 }
             }
         }
-        if stream_err.is_some() {
-            let _ = async_file.flush().await;
-        } else {
-            async_file.flush().await?;
-        }
+        async_file.flush().await?;
         drop(async_file);
 
         if expected_size > 0 && downloaded == expected_size {
@@ -2829,6 +2834,14 @@ mod tests {
             parse_retry_after_header("Tue, 31 Feb 2023 22:13:00 GMT", now),
             None
         );
+        assert_eq!(
+            parse_retry_after_header("Mon, +1 Jan 2026 +1:+2:+3 GMT", now),
+            None
+        );
+        assert_eq!(
+            parse_retry_after_header("Mon, 01 Jan +202 01:02:03 GMT", now),
+            None
+        );
 
         // IETF RateLimit multi-policy: prefer max t among exhausted (r=0) entries
         let mut headers = HeaderMap::new();
@@ -3175,5 +3188,62 @@ mod tests {
         srv.await.unwrap();
         assert!(matches!(err, DownloaderError::Cancelled));
         assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn resumable_download_bounds_one_byte_trickle_by_max_total_attempts() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempt = hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 50\r\nConnection: close\r\n\r\na"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {attempt}-{attempt}/50\r\nContent-Length: 1\r\nConnection: close\r\n\r\na"
+                    )
+                };
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let opts = DownloadRetryOptions {
+            max_total_attempts: 4,
+            base_backoff: Duration::from_millis(1),
+            ..DownloadRetryOptions::default()
+        };
+
+        let err = download_file_resumable_with_options(
+            &client,
+            &format!("http://{addr}/trickle.bin"),
+            &dir.path().join("trickle.bin"),
+            "trickle.bin",
+            50,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            opts,
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+
+        srv.abort();
+        assert!(matches!(err, DownloaderError::Network(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
     }
 }

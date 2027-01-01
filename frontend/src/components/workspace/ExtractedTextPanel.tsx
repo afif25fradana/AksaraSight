@@ -14,6 +14,7 @@ import {
   Code2,
   Download,
   RefreshCw,
+  Image as ImageIcon,
 } from 'lucide-react';
 import {
   isNonTruncationPartial,
@@ -121,7 +122,9 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
   const hasExtractedContent = Boolean(
     document &&
       ((document.extractedText && document.extractedText.trim().length > 0) ||
-        Object.values(document.pagesData || {}).some((p) => Boolean(p.text && p.text.trim())))
+        Object.values(document.pagesData || {}).some(
+          (p) => Boolean(p.text && p.text.trim()) || (p.embeddedImageCount ?? 0) > 0
+        ))
   );
   const isTotalFailure = Boolean(document && document.status === 'Failed' && !hasExtractedContent);
   const nonTruncationPartial = Boolean(document && isNonTruncationPartial(document));
@@ -139,6 +142,12 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
   const currentPage = document?.currentPage || 1;
   const processedPages = document?.processedPages || 0;
   const currentPageData = document?.pagesData?.[currentPage];
+  const currentPageEmbeddedImageCount = currentPageData?.embeddedImageCount ?? 0;
+  const hasCurrentPageEmbeddedImages = currentPageEmbeddedImageCount > 0;
+  const figureSummaryText =
+    currentPageEmbeddedImageCount === 1
+      ? '1 figure extracted for DOCX export'
+      : `${currentPageEmbeddedImageCount} figures extracted for DOCX export`;
   const isCurrentPageViewedProcessed = Boolean(
     document &&
       (Boolean(currentPageData) ||
@@ -219,7 +228,23 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
         {showBlankPlaceholder &&
         currentPageData &&
         !currentTextContent.trim() &&
-        currentPageData.status === 'SUCCESS' ? (
+        hasCurrentPageEmbeddedImages ? (
+          <div
+            role="status"
+            className="rounded-xl bg-[#121212] border border-white/[0.06] p-6 my-4 flex flex-col items-center justify-center text-center gap-2"
+          >
+            <div className="w-9 h-9 rounded-lg bg-[#2563EB]/10 border border-[#2563EB]/25 flex items-center justify-center">
+              <ImageIcon className="w-4 h-4 text-[#3B82F6]" aria-hidden="true" />
+            </div>
+            <p className="text-[13px] font-medium text-[#F3F3F3]">{figureSummaryText}</p>
+            <p className="text-xs text-white/55">
+              No text detected on this page. Export as Word (DOCX) to include extracted figures.
+            </p>
+          </div>
+        ) : showBlankPlaceholder &&
+          currentPageData &&
+          !currentTextContent.trim() &&
+          currentPageData.status === 'SUCCESS' ? (
           <div className="text-white/55 italic py-12 text-center text-[13px]">
             Blank page — no text detected
           </div>
@@ -636,6 +661,16 @@ export const ExtractedTextPanel: React.FC<ExtractedTextPanelProps> = ({
                         <span>This page was truncated at the token limit.</span>
                       </div>
                     )}
+                    {hasCurrentPageEmbeddedImages &&
+                      (currentTextContent.trim().length > 0 || activePreviewTab === 'raw') && (
+                        <div
+                          role="status"
+                          className="mb-4 px-3 py-2 rounded-lg bg-[#2563EB]/10 border border-[#2563EB]/25 text-[#93C5FD] text-xs flex items-center gap-2 shrink-0"
+                        >
+                          <ImageIcon className="w-3.5 h-3.5 text-[#3B82F6] shrink-0" aria-hidden="true" />
+                          <span>{figureSummaryText}</span>
+                        </div>
+                      )}
                     {renderPreviewTabPanel(true)}
                   </>
                 )}

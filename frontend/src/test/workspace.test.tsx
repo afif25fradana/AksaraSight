@@ -362,6 +362,113 @@ describe('Workspace Components', () => {
     expect(screen.getByRole('button', { name: 'Copy' })).toBeDisabled();
   });
 
+  it('handles image-only, mixed text+image, and true blank pages with proper export and copy gating', () => {
+    const imageOnlyDoc: DocumentItem = {
+      ...sampleDoc,
+      pages: 1,
+      processedPages: 1,
+      currentPage: 1,
+      extractedText: '',
+      pagesData: {
+        1: {
+          pageNumber: 1,
+          text: '',
+          isTruncated: false,
+          error: null,
+          status: 'SUCCESS',
+          latency: 0.3,
+          tokens: 0,
+          embeddedImageCount: 1,
+        },
+      },
+    };
+
+    const { rerender } = render(
+      <ExtractedTextPanel
+        document={imageOnlyDoc}
+        runningJobDocId={null}
+        isEngineOnline={true}
+        selectedDpi={100}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportDocument={vi.fn()}
+        onRunDocumentExtraction={vi.fn()}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+
+    expect(screen.queryByText('Blank page — no text detected')).toBeNull();
+    expect(screen.getByText('1 figure extracted for DOCX export')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Export$/i })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeDisabled();
+
+    const mixedDoc: DocumentItem = {
+      ...imageOnlyDoc,
+      extractedText: '# Diagram Notes\n\nObserved trend.',
+      pagesData: {
+        1: {
+          ...imageOnlyDoc.pagesData[1],
+          text: '# Diagram Notes\n\nObserved trend.',
+          tokens: 18,
+          embeddedImageCount: 2,
+        },
+      },
+    };
+
+    rerender(
+      <ExtractedTextPanel
+        document={mixedDoc}
+        runningJobDocId={null}
+        isEngineOnline={true}
+        selectedDpi={100}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportDocument={vi.fn()}
+        onRunDocumentExtraction={vi.fn()}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('2 figures extracted for DOCX export')).toBeInTheDocument();
+    expect(screen.getByText('Observed trend.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^Export$/i })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeEnabled();
+
+    const trueBlankDoc: DocumentItem = {
+      ...imageOnlyDoc,
+      extractedText: '',
+      pagesData: {
+        1: {
+          ...imageOnlyDoc.pagesData[1],
+          text: '',
+          embeddedImageCount: 0,
+        },
+      },
+    };
+
+    rerender(
+      <ExtractedTextPanel
+        document={trueBlankDoc}
+        runningJobDocId={null}
+        isEngineOnline={true}
+        selectedDpi={100}
+        onDpiChange={vi.fn()}
+        onStartEngine={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onExportDocument={vi.fn()}
+        onRunDocumentExtraction={vi.fn()}
+        onCancelExtraction={vi.fn()}
+      />
+    );
+
+    expect(screen.getByText('Blank page — no text detected')).toBeInTheDocument();
+    expect(screen.queryByText(/extracted for DOCX export/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Export$/i })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Copy' })).toBeDisabled();
+  });
+
   it('displays accurate Not extracted and Processing page copy and handles cached preview images', () => {
     const notExtractedDoc: DocumentItem = {
       ...sampleDoc,

@@ -1526,8 +1526,9 @@ mod tests {
             render_omml(r"{}^{14}\mathrm{C}", false).expect("empty-group isotope should convert");
         assert!(isotope.contains("<m:sSup>"), "got: {isotope}");
         assert!(
-            isotope.contains("<m:e><m:r><m:rPr><m:nor/></m:rPr><w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\" w:cs=\"Cambria Math\"/></w:rPr><m:t>\u{200B}</m:t></m:r></m:e>")
-                || (isotope.contains("<m:e>") && isotope.contains("\u{200B}")),
+            isotope.contains(
+                "<m:e><m:r><m:rPr><m:sty m:val=\"p\"/></m:rPr><w:rPr><w:rFonts w:ascii=\"Cambria Math\" w:hAnsi=\"Cambria Math\"/></w:rPr><m:t xml:space=\"preserve\">\u{200B}</m:t></m:r></m:e>"
+            ),
             "expected ZWSP base in <m:e>, got: {isotope}"
         );
         assert!(isotope.contains("14"));

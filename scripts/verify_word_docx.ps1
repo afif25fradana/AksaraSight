@@ -142,20 +142,28 @@ function Test-MultipageDocx {
 
     Invoke-WithWordDocument -Word $Word -DocPath $DocPath -Action {
         param($doc)
-        $content1 = Get-DocContentText -Doc $doc
-        $dividerChar = [string][char]0x2015
-        foreach ($expected in @(
-            'Main Title',
-            'Sub Section',
-            'Detail Level',
-            'cli.main',
-            '$E = mc^2$',
-            '[image: diagram]',
-            'Supervised by Region Admin.',
-            'Final page paragraph.',
-            $dividerChar
-        )) {
-            Assert-True ($content1.Contains($expected)) "01_multipage_features.docx missing '$expected'"
+        $omaths = $null
+        try {
+            $content1 = Get-DocContentText -Doc $doc
+            $dividerChar = [string][char]0x2015
+            foreach ($expected in @(
+                'Main Title',
+                'Sub Section',
+                'Detail Level',
+                'cli.main',
+                '[image: diagram]',
+                'Supervised by Region Admin.',
+                'Final page paragraph.',
+                $dividerChar
+            )) {
+                Assert-True ($content1.Contains($expected)) "01_multipage_features.docx missing '$expected'"
+            }
+            $omaths = $doc.OMaths
+            Assert-True ($omaths.Count -eq 2) "01_multipage_features.docx expected 2 OMaths, got $($omaths.Count)"
+        }
+        finally {
+            Release-ComObjectSafe $omaths
+            $omaths = $null
         }
     }
 }
@@ -270,6 +278,93 @@ function Test-ClampedWideHostileDocx {
     }
 }
 
+function Test-OmmlMathDocx {
+    param(
+        [Parameter(Mandatory = $true)] $Word,
+        [Parameter(Mandatory = $true)] [string] $DocPath
+    )
+
+    Invoke-WithWordDocument -Word $Word -DocPath $DocPath -Action {
+        param($doc)
+        $omaths = $null
+        $tables = $null
+        try {
+            $omaths = $doc.OMaths
+            Assert-True ($omaths.Count -eq 3) "04_omml_math_and_currency.docx expected 3 OMaths, got $($omaths.Count)"
+
+            $tables = $doc.Tables
+            Assert-True ($tables.Count -eq 1) "04_omml_math_and_currency.docx expected 1 table, got $($tables.Count)"
+
+            $content4 = Get-DocContentText -Doc $doc
+            Assert-True ($content4.Contains('$5.50-$10.00')) '04_omml_math_and_currency.docx missing $5.50-$10.00'
+            Assert-True ($content4.Contains('$1,000-$2,000')) '04_omml_math_and_currency.docx missing $1,000-$2,000'
+        }
+        finally {
+            Release-ComObjectSafe $tables
+            Release-ComObjectSafe $omaths
+            $tables = $null
+            $omaths = $null
+        }
+    }
+}
+
+function Test-V230RichFeaturesDocx {
+    param(
+        [Parameter(Mandatory = $true)] $Word,
+        [Parameter(Mandatory = $true)] [string] $DocPath
+    )
+
+    Invoke-WithWordDocument -Word $Word -DocPath $DocPath -Action {
+        param($doc)
+        $sections = $null
+        $section1 = $null
+        $pageSetup = $null
+        $hyperlinks = $null
+        $inlineShapes = $null
+        $omaths = $null
+        $paragraphs = $null
+        $firstPara = $null
+        try {
+            $sections = $doc.Sections
+            $section1 = $sections.Item(1)
+            $pageSetup = $section1.PageSetup
+            Assert-True ([Math]::Abs([double]$pageSetup.PageWidth - 595.3) -lt 0.2) "05_v230_rich_features.docx expected A4 PageWidth ~595.3pt, got $($pageSetup.PageWidth)"
+            Assert-True ([Math]::Abs([double]$pageSetup.PageHeight - 841.9) -lt 0.2) "05_v230_rich_features.docx expected A4 PageHeight ~841.9pt, got $($pageSetup.PageHeight)"
+
+            $hyperlinks = $doc.Hyperlinks
+            Assert-True ($hyperlinks.Count -eq 1) "05_v230_rich_features.docx expected 1 Hyperlink, got $($hyperlinks.Count)"
+
+            $inlineShapes = $doc.InlineShapes
+            Assert-True ($inlineShapes.Count -eq 2) "05_v230_rich_features.docx expected 2 InlineShapes, got $($inlineShapes.Count)"
+
+            $omaths = $doc.OMaths
+            Assert-True ($omaths.Count -eq 2) "05_v230_rich_features.docx expected 2 OMaths, got $($omaths.Count)"
+
+            $paragraphs = $doc.Paragraphs
+            $firstPara = $paragraphs.Item(1)
+            Assert-True ($firstPara.Alignment -eq 1) "05_v230_rich_features.docx expected centered first paragraph (Alignment=1), got $($firstPara.Alignment)"
+        }
+        finally {
+            Release-ComObjectSafe $firstPara
+            Release-ComObjectSafe $paragraphs
+            Release-ComObjectSafe $omaths
+            Release-ComObjectSafe $inlineShapes
+            Release-ComObjectSafe $hyperlinks
+            Release-ComObjectSafe $pageSetup
+            Release-ComObjectSafe $section1
+            Release-ComObjectSafe $sections
+            $firstPara = $null
+            $paragraphs = $null
+            $omaths = $null
+            $inlineShapes = $null
+            $hyperlinks = $null
+            $pageSetup = $null
+            $section1 = $null
+            $sections = $null
+        }
+    }
+}
+
 $prevFixturesDir = $env:AKSARASIGHT_WORD_FIXTURES_DIR
 $word = $null
 $preWordPids = @()
@@ -305,7 +400,13 @@ try {
     $f3 = (Resolve-Path (Join-Path $TempDir '03_clamped_wide_hostile.docx')).Path
     Test-ClampedWideHostileDocx -Word $word -DocPath $f3
 
-    Write-Output 'PASS: All 3 DOCX fixtures opened cleanly in Word COM without repair dialogs and passed structural checks.'
+    $f4 = (Resolve-Path (Join-Path $TempDir '04_omml_math_and_currency.docx')).Path
+    Test-OmmlMathDocx -Word $word -DocPath $f4
+
+    $f5 = (Resolve-Path (Join-Path $TempDir '05_v230_rich_features.docx')).Path
+    Test-V230RichFeaturesDocx -Word $word -DocPath $f5
+
+    Write-Output 'PASS: All 5 DOCX fixtures opened cleanly in Word COM without repair dialogs and passed structural checks.'
 }
 finally {
     if ($null -ne $word) {

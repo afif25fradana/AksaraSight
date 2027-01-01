@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Download, FileText, Loader2, X } from 'lucide-react';
+import { Check, Copy, Download, FileText, Image as ImageIcon, Loader2, X } from 'lucide-react';
 import type { DocumentItem, ExportFormat, PageExtraction } from '../../types';
 import type { ExportDocumentOptions } from '../../ipc/commands';
 import { useFocusTrap } from '../../hooks/useFocusTrap';
@@ -108,7 +108,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const isMultiPage = Boolean(doc && doc.pages > 1);
   const isPageBreaksDisabled = !isMultiPage || scope === 'current';
 
-  const scopedPages = useMemo<PageExtraction[]>(() => {
+  const scopedDocxPages = useMemo<PageExtraction[]>(() => {
     if (!isOpen || !doc) return [];
     const pagesMap = doc.pagesData || {};
     const rawEntries = Object.values(pagesMap);
@@ -118,7 +118,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       candidates = rawEntries
         .filter(
           (p) =>
-            (p.status === 'SUCCESS' || p.status === 'PARTIAL') && p.text.trim().length > 0
+            (p.status === 'SUCCESS' || p.status === 'PARTIAL') &&
+            (p.text.trim().length > 0 || (p.embeddedImageCount ?? 0) > 0)
         )
         .sort((a, b) => a.pageNumber - b.pageNumber);
     } else if (doc.extractedText && doc.extractedText.trim().length > 0) {
@@ -142,16 +143,28 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return candidates;
   }, [isOpen, doc, scope, currentPage]);
 
+  const scopedTextPages = useMemo<PageExtraction[]>(
+    () => scopedDocxPages.filter((p) => p.text.trim().length > 0),
+    [scopedDocxPages]
+  );
+
+  const scopedPages = format === 'docx' ? scopedDocxPages : scopedTextPages;
+
   const scopedMarkdown = useMemo(() => {
-    if (scopedPages.length === 0) return '';
+    if (scopedTextPages.length === 0) return '';
     const separator = includePageBreaks ? '\n\n---\n\n' : '\n\n';
-    return scopedPages.map((p) => p.text).join(separator);
-  }, [scopedPages, includePageBreaks]);
+    return scopedTextPages.map((p) => p.text).join(separator);
+  }, [scopedTextPages, includePageBreaks]);
 
   const continuousDocxMarkdown = useMemo(() => {
-    if (scopedPages.length === 0) return '';
-    return scopedPages.map((p) => p.text).join('\n\n');
-  }, [scopedPages]);
+    if (scopedTextPages.length === 0) return '';
+    return scopedTextPages.map((p) => p.text).join('\n\n');
+  }, [scopedTextPages]);
+
+  const scopedEmbeddedImageCount = useMemo(
+    () => scopedDocxPages.reduce((sum, p) => sum + (p.embeddedImageCount ?? 0), 0),
+    [scopedDocxPages]
+  );
 
   const wordCount = useMemo(() => {
     const trimmed = continuousDocxMarkdown.trim();
@@ -159,7 +172,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return trimmed.split(/\s+/).length;
   }, [continuousDocxMarkdown]);
 
+  const hasScopedText = scopedTextPages.length > 0;
   const hasScopedContent = scopedPages.length > 0;
+  const formatFigureLabel = (count: number) =>
+    count === 1
+      ? '1 figure extracted for DOCX export'
+      : `${count} figures extracted for DOCX export`;
   const activeFormatConfig =
     FORMAT_CARDS.find((card) => card.format === format) ?? FORMAT_CARDS[0];
 
@@ -178,7 +196,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   };
 
   const handleCopy = async () => {
-    if (!hasScopedContent) return;
+    if (!hasScopedText) return;
     if (!navigator.clipboard?.writeText) {
       toast?.error('Clipboard is unavailable in this environment');
       return;
@@ -397,42 +415,63 @@ export const ExportModal: React.FC<ExportModalProps> = ({
                       : 'No extracted text available'}
                   </p>
                   <p className="text-xs text-white/50 mt-1 max-w-xs">
-                    {scope === 'current'
-                      ? 'Switch scope to All pages or select a processed page with text.'
-                      : 'Extract this document before exporting.'}
+                    {format === 'md' && scopedEmbeddedImageCount > 0
+                      ? 'Markdown export requires text. Switch to Word (DOCX) to export extracted figures.'
+                      : scope === 'current'
+                        ? 'Switch scope to All pages or select a processed page with text.'
+                        : 'Extract this document before exporting.'}
                   </p>
                 </div>
               ) : format === 'docx' ? (
                 includePageBreaks && scopedPages.length > 1 ? (
                   <div className="flex flex-col gap-4">
-                    {scopedPages.map((page, idx) => (
-                      <div
-                        key={page.pageNumber}
-                        style={{ colorScheme: 'light' }}
-                        className={`bg-white text-neutral-900 rounded-xl p-6 shadow-[0_6px_24px_rgba(0,0,0,0.4)]${
-                          idx >= 2
-                            ? ' [content-visibility:auto] [contain-intrinsic-size:auto_none_auto_640px]'
-                            : ''
-                        }`}
-                      >
-                        <MarkdownRenderer
-                          content={page.text}
-                          taskMode={doc.promptMode}
-                          variant="paper"
-                        />
-                      </div>
-                    ))}
+                    {scopedPages.map((page, idx) => {
+                      const pageFigures = page.embeddedImageCount ?? 0;
+                      return (
+                        <div
+                          key={page.pageNumber}
+                          style={{ colorScheme: 'light' }}
+                          className={`bg-white text-neutral-900 rounded-xl p-6 shadow-[0_6px_24px_rgba(0,0,0,0.4)]${
+                            idx >= 2
+                              ? ' [content-visibility:auto] [contain-intrinsic-size:auto_none_auto_640px]'
+                              : ''
+                          }`}
+                        >
+                          {pageFigures > 0 && (
+                            <div className="mb-3 px-2.5 py-1.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-xs flex items-center gap-1.5">
+                              <ImageIcon className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+                              <span>{formatFigureLabel(pageFigures)}</span>
+                            </div>
+                          )}
+                          {page.text.trim().length > 0 && (
+                            <MarkdownRenderer
+                              content={page.text}
+                              taskMode={doc.promptMode}
+                              variant="paper"
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 ) : (
                   <div
                     style={{ colorScheme: 'light' }}
                     className="bg-white text-neutral-900 rounded-xl p-6 shadow-[0_6px_24px_rgba(0,0,0,0.4)]"
                   >
-                    <MarkdownRenderer
-                      content={continuousDocxMarkdown}
-                      taskMode={doc.promptMode}
-                      variant="paper"
-                    />
+                    {scopedEmbeddedImageCount > 0 && (
+                      <div className="mb-3 px-2.5 py-1.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-xs flex items-center gap-1.5">
+                        <ImageIcon className="w-3.5 h-3.5 text-blue-600 shrink-0" aria-hidden="true" />
+                        <span>{formatFigureLabel(scopedEmbeddedImageCount)}</span>
+                      </div>
+                    )}
+                    {continuousDocxMarkdown.trim().length > 0 && (
+                      <MarkdownRenderer
+                        content={continuousDocxMarkdown}
+                        taskMode={doc.promptMode}
+                        variant="paper"
+                      />
+                    )}
                   </div>
                 )
               ) : (
@@ -447,7 +486,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         <div className="px-6 py-4 border-t border-white/[0.06] bg-[#1E1E1E] flex items-center justify-end gap-2.5 shrink-0">
           <button
             type="button"
-            disabled={!hasScopedContent}
+            disabled={!hasScopedText}
             onClick={handleCopy}
             className="h-9 px-4 rounded-lg bg-[#1E1E1E] border border-white/[0.08] text-[#E5E5E5] hover:bg-white/[0.06] text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#3B82F6]/60 transition-colors"
           >

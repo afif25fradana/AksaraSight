@@ -496,4 +496,106 @@ describe('ExportModal', () => {
     expect(screen.getByRole('dialog')).toBeInTheDocument();
     expect(pagesDataSpy).toHaveBeenCalled();
   });
+
+  it('enables DOCX export for image-only pages in All pages and Current page scopes while keeping Markdown disabled', async () => {
+    const onExport = vi.fn().mockResolvedValue(true);
+    const onClose = vi.fn();
+
+    const imageOnlyDoc: DocumentItem = {
+      ...multiPageDoc,
+      id: 'doc-img-only',
+      name: 'diagrams.pdf',
+      pages: 2,
+      processedPages: 2,
+      currentPage: 2,
+      extractedText: '',
+      pagesData: {
+        1: {
+          pageNumber: 1,
+          text: '',
+          isTruncated: false,
+          error: null,
+          status: 'SUCCESS',
+          latency: 0.3,
+          tokens: 0,
+          embeddedImageCount: 2,
+        },
+        2: {
+          pageNumber: 2,
+          text: '',
+          isTruncated: false,
+          error: null,
+          status: 'SUCCESS',
+          latency: 0.3,
+          tokens: 0,
+          embeddedImageCount: 1,
+        },
+      },
+    };
+
+    const { rerender } = render(
+      <ExportModal isOpen={true} doc={imageOnlyDoc} onClose={onClose} onExport={onExport} />
+    );
+
+    const dialog = screen.getByRole('dialog');
+
+    // All pages + DOCX -> Save enabled, Copy disabled (no text)
+    expect(within(dialog).getByText('2 figures extracted for DOCX export')).toBeInTheDocument();
+    expect(within(dialog).getByText('1 figure extracted for DOCX export')).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeEnabled();
+    expect(within(dialog).getByRole('button', { name: 'Copy' })).toBeDisabled();
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(onExport).toHaveBeenCalledWith(imageOnlyDoc, 'docx', undefined);
+    });
+
+    // All pages + Markdown -> Save disabled, Copy disabled
+    fireEvent.click(within(dialog).getByRole('radio', { name: /Markdown/i }));
+    expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Copy' })).toBeDisabled();
+    expect(
+      within(dialog).getByText(/Switch to Word \(DOCX\) to export extracted figures/i)
+    ).toBeInTheDocument();
+
+    // Mixed doc: Page 1 text, Page 2 image-only -> Current page (Page 2)
+    const mixedMultiPageDoc: DocumentItem = {
+      ...multiPageDoc,
+      id: 'doc-mixed-multi',
+      currentPage: 2,
+      pagesData: {
+        1: multiPageDoc.pagesData[1],
+        2: {
+          pageNumber: 2,
+          text: '',
+          isTruncated: false,
+          error: null,
+          status: 'SUCCESS',
+          latency: 0.2,
+          tokens: 0,
+          embeddedImageCount: 1,
+        },
+      },
+    };
+
+    rerender(
+      <ExportModal isOpen={true} doc={mixedMultiPageDoc} onClose={onClose} onExport={onExport} />
+    );
+
+    const mixedDialog = screen.getByRole('dialog');
+    fireEvent.click(within(mixedDialog).getByRole('button', { name: 'Page 2' }));
+
+    // Current page (Page 2) + DOCX -> Save enabled, Copy disabled
+    expect(within(mixedDialog).getByRole('button', { name: 'Save' })).toBeEnabled();
+    expect(within(mixedDialog).getByRole('button', { name: 'Copy' })).toBeDisabled();
+    fireEvent.click(within(mixedDialog).getByRole('button', { name: 'Save' }));
+    await waitFor(() => {
+      expect(onExport).toHaveBeenLastCalledWith(mixedMultiPageDoc, 'docx', { pageNumber: 2 });
+    });
+
+    // Current page (Page 2) + Markdown -> Save disabled, Copy disabled
+    fireEvent.click(within(mixedDialog).getByRole('radio', { name: /Markdown/i }));
+    expect(within(mixedDialog).getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(within(mixedDialog).getByRole('button', { name: 'Copy' })).toBeDisabled();
+  });
 });

@@ -351,7 +351,6 @@ impl ServerManager {
             active: true,
         };
 
-        // Pre-flight exclusive TCP bind check on 127.0.0.1:<port>
         if TcpListener::bind(("127.0.0.1", settings.port)).is_err() {
             let mut guard = lock_or_recover(&self.inner);
             guard.status = ServerStatus::Error;

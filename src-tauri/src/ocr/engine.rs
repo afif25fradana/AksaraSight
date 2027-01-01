@@ -186,8 +186,8 @@ fn accept_crop_within_budget(
     true
 }
 
-fn encode_embedded_image_crop(
-    rgb: &image::RgbImage,
+async fn encode_embedded_image_crop(
+    rgb: Arc<image::RgbImage>,
     rbox: &LayoutBox,
     figure_num: usize,
     doc_bytes_used: &mut usize,
@@ -201,32 +201,29 @@ fn encode_embedded_image_crop(
         );
         return None;
     }
-    let cropped = match crop_region(rgb, rbox.bbox, 0) {
-        Ok(c) => c,
-        Err(err) => {
+    let bbox = rbox.bbox;
+    let (bytes, width_px, height_px) = match tokio::task::spawn_blocking(move || {
+        let cropped = crop_region(&rgb, bbox, 0).map_err(|err| format!("{err}"))?;
+        let scaled = downscale_if_needed(cropped, MAX_EMBED_CROP_EDGE)
+            .map_err(|err| format!("resize: {err}"))?;
+        let (width_px, height_px) = scaled.dimensions();
+        let bytes = rgb_to_jpeg_bytes(&scaled, EMBED_JPEG_QUALITY)
+            .map_err(|err| format!("encode: {err}"))?;
+        Ok::<_, String>((bytes, width_px, height_px))
+    })
+    .await
+    {
+        Ok(Ok(encoded)) => encoded,
+        Ok(Err(err)) => {
             tracing::warn!(
                 "Skipping embedded image crop (figure {}): {err}",
                 figure_num
             );
             return None;
         }
-    };
-    let scaled = match downscale_if_needed(cropped, MAX_EMBED_CROP_EDGE) {
-        Ok(s) => s,
         Err(err) => {
             tracing::warn!(
-                "Skipping embedded image crop resize (figure {}): {err}",
-                figure_num
-            );
-            return None;
-        }
-    };
-    let (width_px, height_px) = scaled.dimensions();
-    let bytes = match rgb_to_jpeg_bytes(&scaled, EMBED_JPEG_QUALITY) {
-        Ok(b) => b,
-        Err(err) => {
-            tracing::warn!(
-                "Skipping embedded image crop encode (figure {}): {err}",
+                "Skipping embedded image crop task (figure {}): {err}",
                 figure_num
             );
             return None;
@@ -616,7 +613,6 @@ impl OcrEngine {
         let max_retries = settings.max_retries;
         let max_tokens = settings.max_tokens;
 
-        // Resolve Stage 1 layout detector when two-stage is enabled
         let mut detector: Option<Arc<dyn LayoutBackend>> = None;
         if config.two_stage_layout {
             if let Some(ref injected) = self.layout_override {
@@ -819,13 +815,15 @@ impl OcrEngine {
                                         ordered_imgs.into_iter().enumerate()
                                     {
                                         if let Some(block) = encode_embedded_image_crop(
-                                            &rgb,
+                                            Arc::clone(&rgb),
                                             &img_box,
                                             img_idx + 1,
                                             &mut doc_crop_bytes_used,
                                             MAX_SINGLE_CROP_BYTES,
                                             MAX_DOC_IMAGE_BYTES,
-                                        ) {
+                                        )
+                                        .await
+                                        {
                                             blocks.push(block);
                                         }
                                     }
@@ -1092,12 +1090,17 @@ impl OcrEngine {
                                                     if let Some(text) =
                                                         format_region_markdown(r, idx)
                                                     {
-                                                        let alignment = infer_block_alignment(
-                                                            &r.box_info,
-                                                            &page_layout.boxes,
-                                                            rgb.width(),
-                                                            page_layout.warp.as_ref(),
-                                                        );
+                                                        let alignment = (r.status
+                                                            != RegionStatus::Failed)
+                                                            .then(|| {
+                                                                infer_block_alignment(
+                                                                    &r.box_info,
+                                                                    &page_layout.boxes,
+                                                                    rgb.width(),
+                                                                    page_layout.warp.as_ref(),
+                                                                )
+                                                            })
+                                                            .flatten();
                                                         blocks.push(PageBlock::Markdown {
                                                             text,
                                                             alignment,
@@ -1107,13 +1110,15 @@ impl OcrEngine {
                                                 PendingBlock::Img(img_box) => {
                                                     figure_num += 1;
                                                     if let Some(block) = encode_embedded_image_crop(
-                                                        &rgb,
+                                                        Arc::clone(&rgb),
                                                         img_box,
                                                         figure_num,
                                                         &mut doc_crop_bytes_used,
                                                         MAX_SINGLE_CROP_BYTES,
                                                         MAX_DOC_IMAGE_BYTES,
-                                                    ) {
+                                                    )
+                                                    .await
+                                                    {
                                                         blocks.push(block);
                                                     }
                                                 }
@@ -1675,7 +1680,7 @@ mod tests {
         assert_eq!(verify_calls.load(Ordering::SeqCst), 2);
         assert!(!Arc::ptr_eq(&first, &third));
 
-        // 4. File change invalidates cache and preserves AC-11 fail-loud
+        // 4. File change invalidates cache and fails loud on corrupt SHA-256
         fs::write(&model_path, b"corrupt-model-v2-changed-len").unwrap();
         let fourth = engine
             .resolve_layout_detector_with(fast_ok, run_prep(&verify_calls, true))
@@ -2511,12 +2516,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn crop_budget_exhaustion_skips_crop_gracefully_without_failing_page() {
+    #[tokio::test]
+    async fn crop_budget_exhaustion_skips_crop_gracefully_without_failing_page() {
         let mut img = RgbImage::new(200, 200);
         for (x, y, p) in img.enumerate_pixels_mut() {
             *p = Rgb([(x % 255) as u8, (y % 255) as u8, ((x * 3) % 255) as u8]);
         }
+        let img = Arc::new(img);
         let img_box = LayoutBox {
             label: "image".into(),
             class_id: 14,
@@ -2526,7 +2532,8 @@ mod tests {
             reading_order: 0,
         };
         let mut used = 100usize;
-        let encoded = encode_embedded_image_crop(&img, &img_box, 1, &mut used, 10, 100);
+        let encoded =
+            encode_embedded_image_crop(Arc::clone(&img), &img_box, 1, &mut used, 10, 100).await;
         assert!(
             encoded.is_none(),
             "crop exceeding tight doc budget must skip"
@@ -2534,11 +2541,177 @@ mod tests {
         assert_eq!(used, 100);
 
         let mut used2 = 0usize;
-        let encoded_single = encode_embedded_image_crop(&img, &img_box, 1, &mut used2, 10, 10_000);
+        let encoded_single =
+            encode_embedded_image_crop(Arc::clone(&img), &img_box, 1, &mut used2, 10, 10_000).await;
         assert!(
             encoded_single.is_none(),
             "crop exceeding tight single-crop cap must skip"
         );
         assert_eq!(used2, 0);
+    }
+
+    #[tokio::test]
+    async fn mixed_text_and_image_interleaving_tie_breaks_aligns_and_guards_failed_region() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("mixed_page.png");
+        let mut img = RgbImage::new(1000, 1000);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgb([(x % 255) as u8, (y % 255) as u8, ((x + y) % 255) as u8]);
+        }
+        img.save(&img_path).unwrap();
+
+        let make_box = |label: &str, class_id: usize, bbox: [i32; 4], reading_order: usize| {
+            let [x1, y1, x2, y2] = bbox;
+            LayoutBox {
+                label: label.into(),
+                class_id,
+                score: 0.92,
+                bbox,
+                quad: [
+                    [x1 as f32, y1 as f32],
+                    [x2 as f32, y1 as f32],
+                    [x2 as f32, y2 as f32],
+                    [x1 as f32, y2 as f32],
+                ],
+                reading_order,
+            }
+        };
+
+        // Centered doc_title (ro=0, orig_idx=0), qualifying image with tied ro=1 (orig_idx=1),
+        // body text with tied ro=1 (orig_idx=2), second body text (ro=2, orig_idx=3),
+        // and centered doc_title (ro=3, orig_idx=4) whose VLM request returns 500 (RegionStatus::Failed).
+        let boxes = vec![
+            make_box("doc_title", 6, [300, 50, 700, 120], 0),
+            make_box("image", 14, [200, 150, 800, 350], 1),
+            make_box("text", 22, [100, 380, 900, 520], 1),
+            make_box("text", 22, [100, 550, 900, 700], 2),
+            make_box("doc_title", 6, [300, 750, 700, 820], 3),
+        ];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let responses = [
+                (200, "# Centered Title"),
+                (200, "First body paragraph."),
+                (200, "Second body paragraph."),
+                (500, ""),
+            ];
+            for (status, content) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let resp = if status == 200 {
+                    let body = format!(
+                        r#"{{"choices":[{{"finish_reason":"stop","message":{{"role":"assistant","content":"{content}"}}}}],"usage":{{"completion_tokens":5}}}}"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let settings = AppSettings {
+            port,
+            two_stage_layout: true,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cfg = JobConfig::from_settings(&settings);
+        let cancel = CancellationToken::new();
+        let engine = OcrEngine::with_overrides(
+            VlmClient::new(0.01),
+            Some(Arc::new(MockLayout(boxes))),
+            None,
+            None,
+        );
+        let res = engine
+            .process_document(&img_path, &settings, &cfg, &cancel, |_, _, _| {})
+            .await;
+        srv.await.unwrap();
+
+        assert_eq!(res.status, JobStatus::Partial);
+        let p = &res.pages[0];
+        assert_eq!(p.blocks.len(), 5);
+
+        match &p.blocks[0] {
+            PageBlock::Markdown { text, alignment } => {
+                assert_eq!(text, "# Centered Title");
+                assert_eq!(*alignment, Some(BlockAlignment::Center));
+            }
+            other => panic!("expected centered title at blocks[0], got {other:?}"),
+        }
+        // Tie-breaker: image (orig_idx=1) precedes text (orig_idx=2) when both have reading_order=1
+        match &p.blocks[1] {
+            PageBlock::Image {
+                bytes, format, alt, ..
+            } => {
+                assert_eq!(*format, EmbeddedImageFormat::Jpeg);
+                assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+                assert_eq!(alt, "Figure 1");
+            }
+            other => panic!("expected Figure 1 at blocks[1], got {other:?}"),
+        }
+        match &p.blocks[2] {
+            PageBlock::Markdown { text, alignment } => {
+                assert_eq!(text, "First body paragraph.");
+                assert_eq!(*alignment, None);
+            }
+            other => panic!("expected first body at blocks[2], got {other:?}"),
+        }
+        match &p.blocks[3] {
+            PageBlock::Markdown { text, alignment } => {
+                assert_eq!(text, "Second body paragraph.");
+                assert_eq!(*alignment, None);
+            }
+            other => panic!("expected second body at blocks[3], got {other:?}"),
+        }
+        // Failed centered doc_title must NOT receive BlockAlignment::Center
+        match &p.blocks[4] {
+            PageBlock::Markdown { text, alignment } => {
+                assert!(text.contains("failed:"), "got: {text}");
+                assert_eq!(*alignment, None);
+            }
+            other => panic!("expected failed-region banner at blocks[4], got {other:?}"),
+        }
+
+        // PromptMode::Table leaves blocks empty even when table + image boxes exist
+        let (table_port, table_srv) = spawn_mock_vlm(1, "<table><tr><td>A</td></tr></table>").await;
+        let table_boxes = vec![
+            make_box("table", 21, [100, 100, 300, 200], 0),
+            make_box("image", 14, [200, 450, 800, 700], 1),
+        ];
+        let table_settings = AppSettings {
+            port: table_port,
+            two_stage_layout: true,
+            prompt_mode: PromptMode::Table,
+            ..Default::default()
+        };
+        let table_cfg = JobConfig::from_settings(&table_settings);
+        let table_engine = OcrEngine::with_overrides(
+            VlmClient::new(0.01),
+            Some(Arc::new(MockLayout(table_boxes))),
+            None,
+            None,
+        );
+        let table_res = table_engine
+            .process_document(
+                &img_path,
+                &table_settings,
+                &table_cfg,
+                &cancel,
+                |_, _, _| {},
+            )
+            .await;
+        table_srv.await.unwrap();
+        assert_eq!(table_res.status, JobStatus::Success);
+        assert!(table_res.pages[0].blocks.is_empty());
     }
 }

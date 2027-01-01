@@ -73,6 +73,7 @@ export interface PageExtraction {
   status: 'SUCCESS' | 'PARTIAL' | 'FAILED' | 'CANCELLED';
   latency: number;
   tokens: number;
+  embeddedImageCount?: number;
 }
 
 export interface DocumentItem {

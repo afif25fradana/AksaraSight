@@ -2209,6 +2209,8 @@ fn allowlisted_hyperlinks_rel_dedup_and_blocked_schemes() {
     assert!(!is_allowed_hyperlink_url(r"\\server\share\file"));
     assert!(!is_allowed_hyperlink_url("https://example.com/a b"));
     assert!(!is_allowed_hyperlink_url("https://example.com/a\nb"));
+    assert!(!is_allowed_hyperlink_url("https://example.com/\u{FFFE}"));
+    assert!(!is_allowed_hyperlink_url("https://example.com/\u{FFFF}"));
     assert!(!is_allowed_hyperlink_url(&over_limit));
 
     let md = concat!(
@@ -2319,7 +2321,7 @@ fn drawingml_images_embed_stored_media_strict_inline_order_and_shared_ids() {
                     format: EmbeddedImageFormat::Jpeg,
                     width_px: 2000, // base 19_050_000 > MAX_IMG_WIDTH_EMU (5_731_510)
                     height_px: 1000,
-                    alt: "Wide \"Figure\" & <1>".into(),
+                    alt: "Wide \"Figure\" & <1>\x01".into(),
                 },
                 PageBlock::Image {
                     bytes: fake_png.clone(),
@@ -2422,6 +2424,8 @@ fn drawingml_images_embed_stored_media_strict_inline_order_and_shared_ids() {
     // Check docPr ids are unique and >= 1, and EMU clamping matches a:ext == wp:extent
     let mut reader = Reader::from_str(xml);
     let mut docpr_ids = Vec::new();
+    let mut docpr_descrs = Vec::new();
+    let mut cnvpr_descrs = Vec::new();
     let mut wp_extents = Vec::new();
     let mut a_exts = Vec::new();
     loop {
@@ -2438,6 +2442,26 @@ fn drawingml_images_embed_stored_media_strict_inline_order_and_shared_ids() {
                         .parse()
                         .unwrap();
                     docpr_ids.push(id);
+                    let descr = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "descr")
+                        .unwrap()
+                        .normalized_value(quick_xml::XmlVersion::default())
+                        .unwrap()
+                        .into_owned();
+                    docpr_descrs.push(descr);
+                }
+                "pic:cNvPr" => {
+                    let descr = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "descr")
+                        .unwrap()
+                        .normalized_value(quick_xml::XmlVersion::default())
+                        .unwrap()
+                        .into_owned();
+                    cnvpr_descrs.push(descr);
                 }
                 "wp:extent" | "a:ext" => {
                     let cx: u64 = e
@@ -2472,6 +2496,13 @@ fn drawingml_images_embed_stored_media_strict_inline_order_and_shared_ids() {
         }
     }
     assert_eq!(docpr_ids, vec![1, 2, 3]);
+    let expected_descrs = vec![
+        "Wide \"Figure\" & <1>".to_string(),
+        "Tiny".to_string(),
+        "Page 2 Figure".to_string(),
+    ];
+    assert_eq!(docpr_descrs, expected_descrs);
+    assert_eq!(cnvpr_descrs, expected_descrs);
     assert_eq!(wp_extents, a_exts);
     assert_eq!(wp_extents[0], (MAX_IMG_WIDTH_EMU, 2_865_755));
     assert_eq!(wp_extents[1], (1, 1));

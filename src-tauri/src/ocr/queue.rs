@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::ocr::docx_export::ExportPage;
-use crate::ocr::engine::{JobStatus, OcrResult, PageResult};
+use crate::ocr::engine::{JobStatus, OcrResult, PageBlock, PageResult};
 use crate::settings::PromptMode;
 
 pub const MAX_STORED_JOBS: usize = 50;
@@ -42,6 +42,7 @@ pub struct PageExtractionDto {
     pub status: String,
     pub latency: f64,
     pub tokens: u64,
+    pub embedded_image_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +93,11 @@ pub fn page_result_to_dto(p: &PageResult) -> PageExtractionDto {
         .to_string(),
         latency: p.latency,
         tokens: p.tokens.unwrap_or(0),
+        embedded_image_count: p
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, PageBlock::Image { .. }))
+            .count(),
     }
 }
 
@@ -1130,5 +1136,68 @@ mod tests {
         let (_, docx_pages) = reg.get_export_pages_scoped("doc-img", None).unwrap();
         assert_eq!(docx_pages.len(), 1);
         assert_eq!(docx_pages[0].blocks.len(), 1);
+    }
+
+    #[test]
+    fn page_extraction_dto_serializes_embedded_image_count() {
+        use crate::ocr::engine::{EmbeddedImageFormat, PageBlock};
+
+        let make_img = |alt: &str| PageBlock::Image {
+            bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            format: EmbeddedImageFormat::Jpeg,
+            width_px: 16,
+            height_px: 16,
+            alt: alt.into(),
+        };
+
+        let text_only = PageResult {
+            page_num: 1,
+            markdown: "Plain text".into(),
+            latency: 0.1,
+            status: JobStatus::Success,
+            error: None,
+            truncated: false,
+            tokens: Some(5),
+            blocks: vec![PageBlock::Markdown {
+                text: "Plain text".into(),
+                alignment: None,
+            }],
+        };
+        let image_only = PageResult {
+            page_num: 2,
+            markdown: String::new(),
+            latency: 0.05,
+            status: JobStatus::Success,
+            error: None,
+            truncated: false,
+            tokens: Some(0),
+            blocks: vec![make_img("Figure 1")],
+        };
+        let mixed = PageResult {
+            page_num: 3,
+            markdown: "Caption".into(),
+            latency: 0.2,
+            status: JobStatus::Success,
+            error: None,
+            truncated: false,
+            tokens: Some(12),
+            blocks: vec![
+                PageBlock::Markdown {
+                    text: "Caption".into(),
+                    alignment: None,
+                },
+                make_img("Figure 1"),
+                make_img("Figure 2"),
+            ],
+        };
+
+        let text_json = serde_json::to_value(page_result_to_dto(&text_only)).unwrap();
+        let img_json = serde_json::to_value(page_result_to_dto(&image_only)).unwrap();
+        let mixed_json = serde_json::to_value(page_result_to_dto(&mixed)).unwrap();
+
+        assert_eq!(text_json["embeddedImageCount"], 0);
+        assert_eq!(img_json["embeddedImageCount"], 1);
+        assert_eq!(mixed_json["embeddedImageCount"], 2);
+        assert!(img_json.get("blocks").is_none());
     }
 }

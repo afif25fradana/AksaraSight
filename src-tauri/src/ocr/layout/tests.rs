@@ -881,3 +881,170 @@ fn select_regions_for_mode_text_uses_quad_ioa_for_skewed_boxes() {
     assert_eq!(selected.len(), 2);
     assert_eq!(selected[1].label, "display_formula");
 }
+
+#[test]
+fn is_qualifying_embedded_image_enforces_label_score_and_min_size_bounds() {
+    use crate::ocr::layout::is_qualifying_embedded_image;
+
+    let img_box = |label: &str, score: f32, bbox: [i32; 4]| LayoutBox {
+        label: label.to_string(),
+        class_id: 14,
+        score,
+        bbox,
+        quad: [
+            [bbox[0] as f32, bbox[1] as f32],
+            [bbox[2] as f32, bbox[1] as f32],
+            [bbox[2] as f32, bbox[3] as f32],
+            [bbox[0] as f32, bbox[3] as f32],
+        ],
+        reading_order: 0,
+    };
+
+    assert!(!is_qualifying_embedded_image(&img_box(
+        "image",
+        0.49,
+        [0, 0, 100, 100]
+    )));
+    assert!(is_qualifying_embedded_image(&img_box(
+        "image",
+        0.50,
+        [0, 0, 48, 48]
+    )));
+    assert!(!is_qualifying_embedded_image(&img_box(
+        "image",
+        0.95,
+        [0, 0, 47, 48]
+    )));
+    assert!(!is_qualifying_embedded_image(&img_box(
+        "image",
+        0.95,
+        [0, 0, 48, 47]
+    )));
+    assert!(!is_qualifying_embedded_image(&img_box(
+        "image",
+        f32::NAN,
+        [0, 0, 100, 100]
+    )));
+    assert!(!is_qualifying_embedded_image(&img_box(
+        "image",
+        0.95,
+        [100, 100, 20, 20]
+    )));
+    assert!(!is_qualifying_embedded_image(&img_box(
+        "image",
+        0.95,
+        [i32::MIN, 0, i32::MAX, 10]
+    )));
+    assert!(is_qualifying_embedded_image(&img_box(
+        "image",
+        0.95,
+        [-20, -20, 28, 28]
+    )));
+    for excluded in ["header_image", "footer_image", "chart", "seal", "text"] {
+        assert!(
+            !is_qualifying_embedded_image(&img_box(excluded, 0.99, [0, 0, 200, 200])),
+            "{excluded} must be excluded"
+        );
+    }
+}
+
+#[test]
+fn infer_block_alignment_enforces_all_six_conservative_gates() {
+    use crate::ocr::engine::BlockAlignment;
+    use crate::ocr::layout::infer_block_alignment;
+
+    let warp_ok = PageWarpParams {
+        roll_deg: 1.9,
+        quadrant_conf: 0.9,
+        shear_deg: 0.0,
+        kx: 0.0,
+        ky: 0.0,
+    };
+    let warp_tilted = PageWarpParams {
+        roll_deg: 2.0,
+        ..warp_ok
+    };
+    let warp_nan = PageWarpParams {
+        roll_deg: f32::NAN,
+        ..warp_ok
+    };
+
+    // Centered doc_title and figure_title on single-column page (frame [100, 900], center 500, w 800)
+    let title = make_box("doc_title", 6, [300, 100, 700, 160], 0);
+    let fig_title = make_box("figure_title", 7, [350, 500, 650, 530], 1);
+    let body1 = make_box("text", 22, [100, 200, 900, 350], 2);
+    let body2 = make_box("text", 22, [100, 600, 900, 750], 3);
+    let page_boxes = vec![
+        title.clone(),
+        fig_title.clone(),
+        body1.clone(),
+        body2.clone(),
+    ];
+
+    assert_eq!(
+        infer_block_alignment(&title, &page_boxes, 1000, Some(&warp_ok)),
+        Some(BlockAlignment::Center)
+    );
+    assert_eq!(
+        infer_block_alignment(&fig_title, &page_boxes, 1000, None),
+        Some(BlockAlignment::Center)
+    );
+
+    // Gate 1: paragraph_title ignored
+    let para_title = make_box("paragraph_title", 17, [300, 100, 700, 160], 0);
+    assert_eq!(
+        infer_block_alignment(&para_title, &page_boxes, 1000, None),
+        None
+    );
+
+    // Gate 2: roll_deg >= 2.0 or NaN rejected
+    assert_eq!(
+        infer_block_alignment(&title, &page_boxes, 1000, Some(&warp_tilted)),
+        None
+    );
+    assert_eq!(
+        infer_block_alignment(&title, &page_boxes, 1000, Some(&warp_nan)),
+        None
+    );
+
+    // Gate 3: formula_number beside centered display_formula must NOT trigger multi-column rejection
+    let formula = make_box("display_formula", 5, [300, 380, 700, 440], 4);
+    let formula_num = make_box("formula_number", 11, [840, 395, 900, 425], 5);
+    let with_eq_num = vec![
+        title.clone(),
+        body1.clone(),
+        body2.clone(),
+        formula,
+        formula_num,
+    ];
+    assert_eq!(
+        infer_block_alignment(&title, &with_eq_num, 1000, None),
+        Some(BlockAlignment::Center)
+    );
+
+    // Gate 4: 2-column body layout rejected
+    let col_left = make_box("text", 22, [100, 200, 460, 500], 1);
+    let col_right = make_box("text", 22, [540, 200, 900, 500], 2);
+    let two_col = vec![title.clone(), col_left, col_right];
+    assert_eq!(infer_block_alignment(&title, &two_col, 1000, None), None);
+
+    // Gate 6: left-aligned rejected; wide title (>= 75% content width) rejected
+    let left_title = make_box("doc_title", 6, [100, 100, 450, 160], 0);
+    assert_eq!(
+        infer_block_alignment(
+            &left_title,
+            &[left_title.clone(), body1.clone(), body2.clone()],
+            1000,
+            None
+        ),
+        None
+    );
+    let wide_title = make_box("doc_title", 6, [180, 100, 820, 160], 0); // 640 >= 0.75 * 800 = 600
+    assert_eq!(
+        infer_block_alignment(&wide_title, &[wide_title.clone(), body1, body2], 1000, None),
+        None
+    );
+
+    // Degenerate page width
+    assert_eq!(infer_block_alignment(&title, &page_boxes, 0, None), None);
+}

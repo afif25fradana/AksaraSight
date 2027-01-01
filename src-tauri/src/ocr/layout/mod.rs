@@ -17,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
 use crate::constants::resolve_bundled_dll;
+use crate::ocr::engine::BlockAlignment;
 use crate::settings::PromptMode;
 
 pub use crop::{crop_layout_region, crop_region, is_blank_page};
@@ -128,6 +129,108 @@ pub fn prompt_for_label(label: &str) -> &'static str {
 
 fn is_formula_label(label: &str) -> bool {
     matches!(label, "display_formula" | "inline_formula")
+}
+
+pub fn is_qualifying_embedded_image(b: &LayoutBox) -> bool {
+    if b.label != "image" || !b.score.is_finite() || b.score < 0.5 {
+        return false;
+    }
+    let [x1, y1, x2, y2] = b.bbox;
+    let width = i64::from(x2).saturating_sub(i64::from(x1));
+    let height = i64::from(y2).saturating_sub(i64::from(y1));
+    width >= 48 && height >= 48
+}
+
+pub fn infer_block_alignment(
+    target: &LayoutBox,
+    all_boxes: &[LayoutBox],
+    page_w: u32,
+    warp: Option<&PageWarpParams>,
+) -> Option<BlockAlignment> {
+    if !matches!(target.label.as_str(), "doc_title" | "figure_title") {
+        return None;
+    }
+    if !warp.is_none_or(|w| w.roll_deg.is_finite() && w.roll_deg.abs() < 2.0) || page_w == 0 {
+        return None;
+    }
+    let page_wf = f64::from(page_w);
+    let box_bounds = |b: &LayoutBox| -> Option<(f64, f64, f64, f64)> {
+        let [x1, y1, x2, y2] = b.bbox;
+        let (x1, y1, x2, y2) = (f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2));
+        (x2 > x1 && y2 > y1).then_some((x1, y1, x2, y2))
+    };
+
+    let (tx1, _ty1, tx2, _ty2) = box_bounds(target)?;
+    let target_w = tx2 - tx1;
+    if target_w <= 0.0 || !target_w.is_finite() {
+        return None;
+    }
+
+    let body_bounds: Vec<(f64, f64, f64, f64)> = all_boxes
+        .iter()
+        .filter(|b| {
+            !matches!(
+                b.label.as_str(),
+                "header"
+                    | "footer"
+                    | "header_image"
+                    | "footer_image"
+                    | "number"
+                    | "aside_text"
+                    | "formula_number"
+            )
+        })
+        .filter_map(box_bounds)
+        .collect();
+
+    for i in 0..body_bounds.len() {
+        let (ax1, ay1, ax2, ay2) = body_bounds[i];
+        let wa = ax2 - ax1;
+        let ha = ay2 - ay1;
+        if wa >= 0.60 * page_wf {
+            continue;
+        }
+        for &(bx1, by1, bx2, by2) in &body_bounds[i + 1..] {
+            let wb = bx2 - bx1;
+            let hb = by2 - by1;
+            if wb >= 0.60 * page_wf {
+                continue;
+            }
+            let v_overlap = ay2.min(by2) - ay1.max(by1);
+            let h_gap = (ax1.max(bx1) - ax2.min(bx2)).max(0.0);
+            if v_overlap >= 0.30 * ha.min(hb) && h_gap > 0.02 * page_wf {
+                return None;
+            }
+        }
+    }
+
+    let (frame_x1, frame_x2) = if body_bounds.len() >= 2 {
+        let min_x1 = body_bounds
+            .iter()
+            .map(|b| b.0)
+            .fold(f64::INFINITY, f64::min);
+        let max_x2 = body_bounds
+            .iter()
+            .map(|b| b.2)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let cw = max_x2 - min_x1;
+        if cw.is_finite() && cw >= 0.30 * page_wf {
+            (min_x1, max_x2)
+        } else {
+            (0.0, page_wf)
+        }
+    } else {
+        (0.0, page_wf)
+    };
+
+    let content_w = frame_x2 - frame_x1;
+    if content_w <= 0.0 || !content_w.is_finite() {
+        return None;
+    }
+    let content_center = (frame_x1 + frame_x2) * 0.5;
+    let target_center = (tx1 + tx2) * 0.5;
+    (target_w < 0.75 * content_w && (target_center - content_center).abs() <= 0.04 * content_w)
+        .then_some(BlockAlignment::Center)
 }
 
 pub fn select_regions_for_mode(boxes: &[LayoutBox], mode: PromptMode) -> Vec<LayoutBox> {
@@ -259,35 +362,44 @@ fn format_formula_region(label: &str, trimmed: &str) -> String {
     }
 }
 
-pub fn stitch_regions(regions: &[RegionResult]) -> String {
-    let mut parts = Vec::new();
-    for (idx, r) in regions.iter().enumerate() {
-        let trimmed = r.markdown.trim();
-        if r.status == RegionStatus::Failed {
-            if !trimmed.is_empty() {
-                parts.push(trimmed.to_string());
-            } else if let Some(ref err) = r.error {
-                parts.push(format!(
+pub fn format_region_markdown(region: &RegionResult, idx: usize) -> Option<String> {
+    let trimmed = region.markdown.trim();
+    if region.status == RegionStatus::Failed {
+        if !trimmed.is_empty() {
+            Some(trimmed.to_string())
+        } else {
+            region.error.as_ref().map(|err| {
+                format!(
                     "[Region {} ({}) failed: {}]",
                     idx + 1,
-                    r.box_info.label,
+                    region.box_info.label,
                     err
-                ));
-            }
-        } else if !trimmed.is_empty() {
-            let text = match r.box_info.label.as_str() {
-                "doc_title" | "paragraph_title" => {
-                    format_heading_region(&r.box_info.label, trimmed)
-                }
-                "display_formula" | "inline_formula" => {
-                    format_formula_region(&r.box_info.label, trimmed)
-                }
-                _ => trimmed.to_string(),
-            };
-            parts.push(text);
+                )
+            })
         }
+    } else if !trimmed.is_empty() {
+        let text = match region.box_info.label.as_str() {
+            "doc_title" | "paragraph_title" => {
+                format_heading_region(&region.box_info.label, trimmed)
+            }
+            "display_formula" | "inline_formula" => {
+                format_formula_region(&region.box_info.label, trimmed)
+            }
+            _ => trimmed.to_string(),
+        };
+        Some(text)
+    } else {
+        None
     }
-    parts.join("\n\n")
+}
+
+pub fn stitch_regions(regions: &[RegionResult]) -> String {
+    regions
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| format_region_markdown(r, idx))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 pub type PreprocessedTensors = (Array4<f32>, Array2<f32>, Array2<f32>);

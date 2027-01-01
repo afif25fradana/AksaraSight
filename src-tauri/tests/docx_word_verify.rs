@@ -119,6 +119,7 @@ fn generate_word_verification_fixtures() {
                        Inline formula: $E = mc^2$ and ![diagram](flow.png)."
                 .to_string(),
             status: JobStatus::Success,
+            blocks: Vec::new(),
         },
         ExportPage {
             page_num: 2,
@@ -128,11 +129,13 @@ fn generate_word_verification_fixtures() {
                        > Supervised by Region Admin."
                 .to_string(),
             status: JobStatus::Success,
+            blocks: Vec::new(),
         },
         ExportPage {
             page_num: 3,
             markdown: "Final page paragraph.\n\n$$\\sum_{i=1}^n x_i = X$$".to_string(),
             status: JobStatus::Success,
+            blocks: Vec::new(),
         },
     ];
     let bytes_1 = generate_docx_bytes(&multipage, None, None).expect("generate fixture 01");
@@ -168,11 +171,13 @@ fn generate_word_verification_fixtures() {
             page_num: 1,
             markdown: convert_otsl_to_html(peserta_otsl),
             status: JobStatus::Success,
+            blocks: Vec::new(),
         },
         ExportPage {
             page_num: 2,
             markdown: convert_otsl_to_html(&komponen_otsl),
             status: JobStatus::Success,
+            blocks: Vec::new(),
         },
     ];
     let bytes_2 = generate_docx_bytes(&otsl_pages, None, None).expect("generate fixture 02");
@@ -199,6 +204,7 @@ fn generate_word_verification_fixtures() {
         page_num: 1,
         markdown: format!("{wide_html}\n\n{hostile_html}"),
         status: JobStatus::Success,
+        blocks: Vec::new(),
     }];
     let bytes_3 = generate_docx_bytes(&clamped_pages, None, None).expect("generate fixture 03");
     validate_docx_fixture(
@@ -221,6 +227,7 @@ fn generate_word_verification_fixtures() {
                    <tr><td>\\(d_k\\)</td><td>$1,000-$2,000</td></tr></table>"
             .to_string(),
         status: JobStatus::Success,
+        blocks: Vec::new(),
     }];
     let bytes_4 = generate_docx_bytes(&omml_pages, None, None).expect("generate fixture 04");
     validate_docx_fixture(

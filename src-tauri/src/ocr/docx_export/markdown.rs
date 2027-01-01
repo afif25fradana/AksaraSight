@@ -1,6 +1,8 @@
 use pulldown_cmark::{Event as MdEvent, HeadingLevel, Options, Parser, Tag, TagEnd};
 use quick_xml::Writer;
 
+use crate::ocr::engine::BlockAlignment;
+
 use super::math_preprocess::{parse_bare_script, preprocess_latex_delimiters, tokenize_math_spans};
 use super::table::{
     CellAlign, GfmCellData, HtmlSeqItem, HtmlTableExtractor, render_gfm_table,
@@ -51,6 +53,7 @@ pub(super) struct MdDocxRenderer<'a> {
     current_cell_pieces: Vec<InlinePiece>,
     current_cell_col: usize,
     max_html_table_rows: usize,
+    forced_jc: Option<&'static str>,
     rels: &'a mut DocxRelAllocator,
 }
 
@@ -80,8 +83,23 @@ impl<'a> MdDocxRenderer<'a> {
             current_cell_pieces: Vec::new(),
             current_cell_col: 0,
             max_html_table_rows,
+            forced_jc: None,
             rels,
         }
+    }
+
+    pub(super) fn render_markdown_with_alignment(
+        &mut self,
+        w: &mut Writer<Vec<u8>>,
+        md: &str,
+        alignment: Option<BlockAlignment>,
+    ) -> Result<(), std::io::Error> {
+        self.forced_jc = alignment.map(|a| match a {
+            BlockAlignment::Center => "center",
+        });
+        let res = self.render_markdown(w, md);
+        self.forced_jc = None;
+        res
     }
 
     fn apply_link_style(&self, mut style: RunStyle) -> RunStyle {
@@ -182,6 +200,7 @@ impl<'a> MdDocxRenderer<'a> {
         } else {
             ParaSpec {
                 spacing: Some((0, 120)),
+                jc: self.forced_jc,
                 ..Default::default()
             }
         });
@@ -276,6 +295,7 @@ impl<'a> MdDocxRenderer<'a> {
                         if !stripped.is_empty() {
                             let spec = ParaSpec {
                                 spacing: Some((0, 120)),
+                                jc: self.forced_jc,
                                 ..Default::default()
                             };
                             let pieces = tokenize_math_spans(stripped, &RunStyle::default(), true);
@@ -306,6 +326,7 @@ impl<'a> MdDocxRenderer<'a> {
                     self.active_para_spec = Some(ParaSpec {
                         style: Some(style),
                         spacing: Some(spacing),
+                        jc: self.forced_jc,
                         ..Default::default()
                     });
                 }
@@ -320,6 +341,7 @@ impl<'a> MdDocxRenderer<'a> {
                     } else {
                         ParaSpec {
                             spacing: Some((0, 120)),
+                            jc: self.forced_jc,
                             ..Default::default()
                         }
                     };

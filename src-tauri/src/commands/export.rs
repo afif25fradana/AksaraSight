@@ -184,6 +184,7 @@ mod tests {
                     error: None,
                     truncated: false,
                     tokens: Some(12),
+                    blocks: Vec::new(),
                 },
             );
         }
@@ -379,6 +380,7 @@ mod tests {
                 error: None,
                 truncated: false,
                 tokens: Some(10),
+                blocks: Vec::new(),
             },
         );
         pages_data.insert(
@@ -391,6 +393,7 @@ mod tests {
                 error: None,
                 truncated: false,
                 tokens: Some(10),
+                blocks: Vec::new(),
             },
         );
         pages_data.insert(
@@ -403,6 +406,7 @@ mod tests {
                 error: Some("ocr error".to_string()),
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         registry.insert(StoredDocument {

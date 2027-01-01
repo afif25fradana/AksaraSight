@@ -7,10 +7,15 @@ use tokio_util::sync::CancellationToken;
 use crate::constants::DEFAULT_JPEG_QUALITY;
 use crate::ocr::formatter::{convert_otsl_to_html, has_otsl_tags, trim_repetition_loop};
 use crate::ocr::layout::{
-    LayoutBackend, LayoutDetector, LayoutError, MAX_REGIONS_PER_PAGE, RegionResult, RegionStatus,
-    crop_layout_region, is_blank_page, prompt_for_label, select_regions_for_mode, stitch_regions,
+    LayoutBackend, LayoutBox, LayoutDetector, LayoutError, MAX_REGIONS_PER_PAGE, RegionResult,
+    RegionStatus, crop_layout_region, crop_region, format_region_markdown, infer_block_alignment,
+    is_blank_page, is_qualifying_embedded_image, prompt_for_label, select_regions_for_mode,
+    stitch_regions,
 };
-use crate::ocr::pdf_pipeline::{PipelineError, rgb_to_jpeg_data_url, spawn_document_stream};
+use crate::ocr::pdf_pipeline::{
+    PipelineError, downscale_if_needed, rgb_to_jpeg_bytes, rgb_to_jpeg_data_url,
+    spawn_document_stream,
+};
 use crate::ocr::vlm_client::{SamplingOptions, VlmClient, VlmError};
 use crate::runtime::downloader::{DownloaderError, get_local_layout_model_path};
 use crate::settings::{AppSettings, PromptMode};
@@ -24,6 +29,32 @@ pub enum JobStatus {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockAlignment {
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddedImageFormat {
+    Jpeg,
+    Png,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageBlock {
+    Markdown {
+        text: String,
+        alignment: Option<BlockAlignment>,
+    },
+    Image {
+        bytes: Vec<u8>,
+        format: EmbeddedImageFormat,
+        width_px: u32,
+        height_px: u32,
+        alt: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageResult {
     pub page_num: u32,
@@ -33,6 +64,8 @@ pub struct PageResult {
     pub error: Option<String>,
     pub truncated: bool,
     pub tokens: Option<u64>,
+    #[serde(skip)]
+    pub blocks: Vec<PageBlock>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +165,92 @@ impl JobConfig {
 
 const MIN_RETRY_HEADROOM_SECS: f64 = 10.0;
 const TRUNCATION_BANNER: &str = "\n\n[...output truncated at token limit...]";
+const MAX_DOC_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+const MAX_SINGLE_CROP_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EMBED_CROP_EDGE: u32 = 1200;
+const EMBED_JPEG_QUALITY: u8 = 85;
+
+fn accept_crop_within_budget(
+    doc_bytes_used: &mut usize,
+    crop_len: usize,
+    max_single_bytes: usize,
+    max_doc_bytes: usize,
+) -> bool {
+    if *doc_bytes_used >= max_doc_bytes
+        || crop_len > max_single_bytes
+        || doc_bytes_used.saturating_add(crop_len) > max_doc_bytes
+    {
+        return false;
+    }
+    *doc_bytes_used = doc_bytes_used.saturating_add(crop_len);
+    true
+}
+
+fn encode_embedded_image_crop(
+    rgb: &image::RgbImage,
+    rbox: &LayoutBox,
+    figure_num: usize,
+    doc_bytes_used: &mut usize,
+    max_single_bytes: usize,
+    max_doc_bytes: usize,
+) -> Option<PageBlock> {
+    if *doc_bytes_used >= max_doc_bytes {
+        tracing::warn!(
+            "Skipping embedded image crop (figure {}): document image budget ({max_doc_bytes} bytes) exhausted",
+            figure_num
+        );
+        return None;
+    }
+    let cropped = match crop_region(rgb, rbox.bbox, 0) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::warn!(
+                "Skipping embedded image crop (figure {}): {err}",
+                figure_num
+            );
+            return None;
+        }
+    };
+    let scaled = match downscale_if_needed(cropped, MAX_EMBED_CROP_EDGE) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                "Skipping embedded image crop resize (figure {}): {err}",
+                figure_num
+            );
+            return None;
+        }
+    };
+    let (width_px, height_px) = scaled.dimensions();
+    let bytes = match rgb_to_jpeg_bytes(&scaled, EMBED_JPEG_QUALITY) {
+        Ok(b) => b,
+        Err(err) => {
+            tracing::warn!(
+                "Skipping embedded image crop encode (figure {}): {err}",
+                figure_num
+            );
+            return None;
+        }
+    };
+    if !accept_crop_within_budget(doc_bytes_used, bytes.len(), max_single_bytes, max_doc_bytes) {
+        tracing::warn!(
+            "Skipping embedded image crop (figure {}): {} bytes exceeds remaining budget (used {}/{}, single cap {})",
+            figure_num,
+            bytes.len(),
+            *doc_bytes_used,
+            max_doc_bytes,
+            max_single_bytes
+        );
+        return None;
+    }
+    Some(PageBlock::Image {
+        bytes,
+        format: EmbeddedImageFormat::Jpeg,
+        width_px,
+        height_px,
+        alt: format!("Figure {figure_num}"),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PostprocessedText {
@@ -570,6 +689,8 @@ impl OcrEngine {
             cancel.clone(),
         );
 
+        let mut doc_crop_bytes_used = 0usize;
+
         while let Some(item) = page_rx.recv().await {
             if cancel.is_cancelled() {
                 result.cancelled = true;
@@ -617,6 +738,7 @@ impl OcrEngine {
                         .or_else(|| Some("Unknown rasterization failure".to_string())),
                     truncated: false,
                     tokens: None,
+                    blocks: Vec::new(),
                 });
             } else if let Some(rgb_raw) = page.rgb_image.take() {
                 let rgb = Arc::new(rgb_raw);
@@ -665,6 +787,7 @@ impl OcrEngine {
                                         error: None,
                                         truncated: false,
                                         tokens: None,
+                                        blocks: Vec::new(),
                                     });
                                 } else {
                                     tracing::warn!(
@@ -675,7 +798,50 @@ impl OcrEngine {
                             } else {
                                 let mut matching =
                                     select_regions_for_mode(&page_layout.boxes, config.prompt_mode);
-                                if matching.is_empty() && config.prompt_mode != PromptMode::Text {
+                                let qualifying_images: Vec<(usize, LayoutBox)> =
+                                    if config.prompt_mode == PromptMode::Text {
+                                        page_layout
+                                            .boxes
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(_, b)| is_qualifying_embedded_image(b))
+                                            .map(|(orig_idx, b)| (orig_idx, b.clone()))
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                if matching.is_empty() && !qualifying_images.is_empty() {
+                                    let mut ordered_imgs = qualifying_images;
+                                    ordered_imgs
+                                        .sort_by_key(|(orig_idx, b)| (b.reading_order, *orig_idx));
+                                    let mut blocks = Vec::with_capacity(ordered_imgs.len());
+                                    for (img_idx, (_, img_box)) in
+                                        ordered_imgs.into_iter().enumerate()
+                                    {
+                                        if let Some(block) = encode_embedded_image_crop(
+                                            &rgb,
+                                            &img_box,
+                                            img_idx + 1,
+                                            &mut doc_crop_bytes_used,
+                                            MAX_SINGLE_CROP_BYTES,
+                                            MAX_DOC_IMAGE_BYTES,
+                                        ) {
+                                            blocks.push(block);
+                                        }
+                                    }
+                                    page_res = Some(PageResult {
+                                        page_num: page.page_num,
+                                        markdown: String::new(),
+                                        latency: layout_latency,
+                                        status: JobStatus::Success,
+                                        error: None,
+                                        truncated: false,
+                                        tokens: Some(0),
+                                        blocks,
+                                    });
+                                } else if matching.is_empty()
+                                    && config.prompt_mode != PromptMode::Text
+                                {
                                     page_res = Some(PageResult {
                                         page_num: page.page_num,
                                         markdown: String::new(),
@@ -684,6 +850,7 @@ impl OcrEngine {
                                         error: None,
                                         truncated: false,
                                         tokens: None,
+                                        blocks: Vec::new(),
                                     });
                                 } else if !matching.is_empty() {
                                     let mut omitted_regions = 0usize;
@@ -841,6 +1008,7 @@ impl OcrEngine {
                                                     error: result.error.clone(),
                                                     truncated: false,
                                                     tokens: None,
+                                                    blocks: Vec::new(),
                                                 });
                                                 break;
                                             }
@@ -874,14 +1042,88 @@ impl OcrEngine {
                                     }
 
                                     let mut stitched = stitch_regions(&region_results);
-                                    if omitted_regions > 0 {
+                                    let omitted_note = if omitted_regions > 0 {
                                         let note = format!(
                                             "> [Layout warning: omitted {omitted_regions} additional region(s) beyond MAX_REGIONS_PER_PAGE={MAX_REGIONS_PER_PAGE}]"
                                         );
                                         if stitched.is_empty() {
-                                            stitched = note;
+                                            stitched = note.clone();
                                         } else {
                                             stitched = format!("{stitched}\n\n{note}");
+                                        }
+                                        Some(note)
+                                    } else {
+                                        None
+                                    };
+                                    let mut blocks = Vec::new();
+                                    if config.prompt_mode == PromptMode::Text {
+                                        enum PendingBlock<'a> {
+                                            Text(usize, &'a RegionResult),
+                                            Img(&'a LayoutBox),
+                                        }
+                                        let mut pending: Vec<(usize, usize, PendingBlock<'_>)> =
+                                            Vec::with_capacity(
+                                                region_results.len() + qualifying_images.len(),
+                                            );
+                                        for (idx, r) in region_results.iter().enumerate() {
+                                            let orig_idx = page_layout
+                                                .boxes
+                                                .iter()
+                                                .position(|b| b == &r.box_info)
+                                                .unwrap_or(idx);
+                                            pending.push((
+                                                r.box_info.reading_order,
+                                                orig_idx,
+                                                PendingBlock::Text(idx, r),
+                                            ));
+                                        }
+                                        for (orig_idx, img_box) in &qualifying_images {
+                                            pending.push((
+                                                img_box.reading_order,
+                                                *orig_idx,
+                                                PendingBlock::Img(img_box),
+                                            ));
+                                        }
+                                        pending.sort_by_key(|(ro, orig_idx, _)| (*ro, *orig_idx));
+                                        let mut figure_num = 0usize;
+                                        for (_, _, item) in pending {
+                                            match item {
+                                                PendingBlock::Text(idx, r) => {
+                                                    if let Some(text) =
+                                                        format_region_markdown(r, idx)
+                                                    {
+                                                        let alignment = infer_block_alignment(
+                                                            &r.box_info,
+                                                            &page_layout.boxes,
+                                                            rgb.width(),
+                                                            page_layout.warp.as_ref(),
+                                                        );
+                                                        blocks.push(PageBlock::Markdown {
+                                                            text,
+                                                            alignment,
+                                                        });
+                                                    }
+                                                }
+                                                PendingBlock::Img(img_box) => {
+                                                    figure_num += 1;
+                                                    if let Some(block) = encode_embedded_image_crop(
+                                                        &rgb,
+                                                        img_box,
+                                                        figure_num,
+                                                        &mut doc_crop_bytes_used,
+                                                        MAX_SINGLE_CROP_BYTES,
+                                                        MAX_DOC_IMAGE_BYTES,
+                                                    ) {
+                                                        blocks.push(block);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let Some(note) = omitted_note {
+                                            blocks.push(PageBlock::Markdown {
+                                                text: note,
+                                                alignment: None,
+                                            });
                                         }
                                     }
                                     let failed_count = region_results
@@ -919,6 +1161,7 @@ impl OcrEngine {
                                         error: page_error,
                                         truncated: any_trunc,
                                         tokens: Some(total_tokens),
+                                        blocks,
                                     });
                                 }
                             }
@@ -935,6 +1178,7 @@ impl OcrEngine {
                                 error: result.error.clone(),
                                 truncated: false,
                                 tokens: None,
+                                blocks: Vec::new(),
                             });
                         }
                         Err(err) => {
@@ -977,6 +1221,7 @@ impl OcrEngine {
                                 error: Some(err.to_string()),
                                 truncated: false,
                                 tokens: None,
+                                blocks: Vec::new(),
                             });
                             None
                         }
@@ -991,6 +1236,7 @@ impl OcrEngine {
                                 )),
                                 truncated: false,
                                 tokens: None,
+                                blocks: Vec::new(),
                             });
                             None
                         }
@@ -1028,6 +1274,7 @@ impl OcrEngine {
                                     error: None,
                                     truncated: pp.truncated,
                                     tokens,
+                                    blocks: Vec::new(),
                                 });
                             }
                             Err(VlmError::Cancelled) => {
@@ -1052,6 +1299,7 @@ impl OcrEngine {
                                     error: result.error.clone(),
                                     truncated: false,
                                     tokens: None,
+                                    blocks: Vec::new(),
                                 };
                                 result.pages.push(pr);
                                 on_page(
@@ -1070,6 +1318,7 @@ impl OcrEngine {
                                     error: Some(err.to_string()),
                                     truncated: false,
                                     tokens: None,
+                                    blocks: Vec::new(),
                                 });
                             }
                         }
@@ -1566,6 +1815,7 @@ mod tests {
             error: None,
             truncated: false,
             tokens: None,
+            blocks: Vec::new(),
         });
         mixed.pages.push(PageResult {
             page_num: 2,
@@ -1575,6 +1825,7 @@ mod tests {
             error: Some("err".into()),
             truncated: false,
             tokens: None,
+            blocks: Vec::new(),
         });
         assert_eq!(mixed.resolve_status(), JobStatus::Partial);
     }
@@ -2120,5 +2371,174 @@ mod tests {
         assert_eq!(reqs2.len(), 2);
         assert_eq!(res2.status, JobStatus::Partial);
         assert!(res2.markdown().starts_with("Keep me."));
+    }
+
+    #[test]
+    fn page_result_json_omits_blocks_field() {
+        let pr = PageResult {
+            page_num: 1,
+            markdown: "hello".into(),
+            latency: 0.1,
+            status: JobStatus::Success,
+            error: None,
+            truncated: false,
+            tokens: Some(5),
+            blocks: vec![PageBlock::Markdown {
+                text: "hello".into(),
+                alignment: Some(BlockAlignment::Center),
+            }],
+        };
+        let json = serde_json::to_value(&pr).expect("serialize PageResult");
+        assert!(
+            json.get("blocks").is_none(),
+            "PageResult JSON must omit blocks: {json}"
+        );
+    }
+
+    #[test]
+    fn crop_budget_enforces_4mb_single_and_15mb_doc_limits() {
+        assert_eq!(MAX_DOC_IMAGE_BYTES, 15 * 1024 * 1024);
+        assert_eq!(MAX_SINGLE_CROP_BYTES, 4 * 1024 * 1024);
+
+        let mut used = 0usize;
+        assert!(!accept_crop_within_budget(
+            &mut used,
+            MAX_SINGLE_CROP_BYTES + 1,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_DOC_IMAGE_BYTES
+        ));
+        assert_eq!(used, 0);
+
+        assert!(accept_crop_within_budget(
+            &mut used,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_DOC_IMAGE_BYTES
+        ));
+        assert!(accept_crop_within_budget(
+            &mut used,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_DOC_IMAGE_BYTES
+        ));
+        assert!(accept_crop_within_budget(
+            &mut used,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_DOC_IMAGE_BYTES
+        ));
+        assert_eq!(used, 12 * 1024 * 1024);
+
+        // 3 MB fits; 3 MB + 1 does not
+        assert!(!accept_crop_within_budget(
+            &mut used,
+            3 * 1024 * 1024 + 1,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_DOC_IMAGE_BYTES
+        ));
+        assert_eq!(used, 12 * 1024 * 1024);
+        assert!(accept_crop_within_budget(
+            &mut used,
+            3 * 1024 * 1024,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_DOC_IMAGE_BYTES
+        ));
+        assert_eq!(used, MAX_DOC_IMAGE_BYTES);
+        assert!(!accept_crop_within_budget(
+            &mut used,
+            1,
+            MAX_SINGLE_CROP_BYTES,
+            MAX_DOC_IMAGE_BYTES
+        ));
+    }
+
+    #[tokio::test]
+    async fn image_only_page_skips_vlm_and_emits_image_block() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("figure_only.png");
+        let mut img = RgbImage::new(200, 200);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgb([(x % 255) as u8, (y % 255) as u8, ((x + y) % 255) as u8]);
+        }
+        img.save(&img_path).unwrap();
+
+        let fig_box = LayoutBox {
+            label: "image".into(),
+            class_id: 14,
+            score: 0.92,
+            bbox: [20, 20, 140, 120],
+            quad: [[20.0, 20.0], [140.0, 20.0], [140.0, 120.0], [20.0, 120.0]],
+            reading_order: 0,
+        };
+        let settings = AppSettings {
+            port: 1, // unreachable: any VLM call fails loudly
+            two_stage_layout: true,
+            ..Default::default()
+        };
+        let cfg = JobConfig::from_settings(&settings);
+        let cancel = CancellationToken::new();
+        let engine = OcrEngine::with_overrides(
+            VlmClient::new(0.01),
+            Some(Arc::new(MockLayout(vec![fig_box]))),
+            None,
+            None,
+        );
+        let res = engine
+            .process_document(&img_path, &settings, &cfg, &cancel, |_, _, _| {})
+            .await;
+
+        assert_eq!(res.status, JobStatus::Success);
+        assert_eq!(res.pages.len(), 1);
+        let p = &res.pages[0];
+        assert_eq!(p.status, JobStatus::Success);
+        assert_eq!(p.markdown, "");
+        assert_eq!(p.tokens, Some(0));
+        assert_eq!(p.blocks.len(), 1);
+        match &p.blocks[0] {
+            PageBlock::Image {
+                bytes,
+                format,
+                width_px,
+                height_px,
+                ..
+            } => {
+                assert_eq!(*format, EmbeddedImageFormat::Jpeg);
+                assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+                assert_eq!(*width_px, 120);
+                assert_eq!(*height_px, 100);
+            }
+            other => panic!("expected PageBlock::Image, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn crop_budget_exhaustion_skips_crop_gracefully_without_failing_page() {
+        let mut img = RgbImage::new(200, 200);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgb([(x % 255) as u8, (y % 255) as u8, ((x * 3) % 255) as u8]);
+        }
+        let img_box = LayoutBox {
+            label: "image".into(),
+            class_id: 14,
+            score: 0.9,
+            bbox: [10, 10, 150, 150],
+            quad: [[10.0, 10.0], [150.0, 10.0], [150.0, 150.0], [10.0, 150.0]],
+            reading_order: 0,
+        };
+        let mut used = 100usize;
+        let encoded = encode_embedded_image_crop(&img, &img_box, 1, &mut used, 10, 100);
+        assert!(
+            encoded.is_none(),
+            "crop exceeding tight doc budget must skip"
+        );
+        assert_eq!(used, 100);
+
+        let mut used2 = 0usize;
+        let encoded_single = encode_embedded_image_crop(&img, &img_box, 1, &mut used2, 10, 10_000);
+        assert!(
+            encoded_single.is_none(),
+            "crop exceeding tight single-crop cap must skip"
+        );
+        assert_eq!(used2, 0);
     }
 }

@@ -12,10 +12,12 @@ use quick_xml::events::{BytesDecl, BytesEnd, BytesStart, Event as XmlEvent};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-use crate::ocr::engine::JobStatus;
+use crate::ocr::engine::{JobStatus, PageBlock};
 
 use markdown::MdDocxRenderer;
-use xml_writer::{DocxRelAllocator, InlinePiece, ParaSpec, RunStyle, write_para};
+use xml_writer::{
+    DocxMediaPart, DocxRelAllocator, InlinePiece, ParaSpec, RunStyle, write_image_para, write_para,
+};
 
 pub const MAX_WORD_TABLE_COLUMNS: usize = 63;
 pub const MAX_HTML_TABLE_ROWS: usize = 1000;
@@ -24,13 +26,9 @@ pub(super) const PAGE_WIDTH_TWIPS: u32 = 11_906;
 pub(super) const PAGE_HEIGHT_TWIPS: u32 = 16_838;
 pub(super) const PAGE_MARGIN_TWIPS: u32 = 1_440;
 pub(super) const CONTENT_WIDTH_TWIPS: u32 = PAGE_WIDTH_TWIPS - 2 * PAGE_MARGIN_TWIPS; // 9_026
-#[allow(dead_code)]
 pub(super) const CONTENT_HEIGHT_TWIPS: u32 = PAGE_HEIGHT_TWIPS - 2 * PAGE_MARGIN_TWIPS; // 13_958
-#[allow(dead_code)]
 pub(super) const EMU_PER_TWIP: u64 = 635;
-#[allow(dead_code)]
 pub(super) const MAX_IMG_WIDTH_EMU: u64 = (CONTENT_WIDTH_TWIPS as u64) * EMU_PER_TWIP; // 5_731_510
-#[allow(dead_code)]
 pub(super) const MAX_IMG_HEIGHT_EMU: u64 = (CONTENT_HEIGHT_TWIPS as u64) * EMU_PER_TWIP; // 8_863_330
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +36,7 @@ pub struct ExportPage {
     pub page_num: u32,
     pub markdown: String,
     pub status: JobStatus,
+    pub blocks: Vec<PageBlock>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +70,13 @@ pub fn generate_docx_bytes_with_options(
     )
 }
 
+struct BuiltDocument {
+    document_xml: Vec<u8>,
+    document_rels_xml: Vec<u8>,
+    content_types_xml: String,
+    media_parts: Vec<DocxMediaPart>,
+}
+
 fn generate_docx_bytes_with_limits(
     pages: &[ExportPage],
     notice: Option<&str>,
@@ -78,7 +84,7 @@ fn generate_docx_bytes_with_limits(
     max_html_table_rows: usize,
     include_page_breaks: bool,
 ) -> Result<Vec<u8>, DocxExportError> {
-    let (document_xml, document_rels_xml) = build_document_xml(
+    let built = build_document_xml(
         pages,
         notice,
         doc_error,
@@ -92,20 +98,74 @@ fn generate_docx_bytes_with_limits(
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
 
         for (name, content) in [
-            ("[Content_Types].xml", CONTENT_TYPES_XML.as_bytes()),
+            ("[Content_Types].xml", built.content_types_xml.as_bytes()),
             ("_rels/.rels", ROOT_RELS_XML.as_bytes()),
-            ("word/_rels/document.xml.rels", document_rels_xml.as_slice()),
+            (
+                "word/_rels/document.xml.rels",
+                built.document_rels_xml.as_slice(),
+            ),
             ("word/styles.xml", STYLES_XML.as_bytes()),
             ("word/numbering.xml", NUMBERING_XML.as_bytes()),
             ("word/settings.xml", SETTINGS_XML.as_bytes()),
-            ("word/document.xml", document_xml.as_slice()),
+            ("word/document.xml", built.document_xml.as_slice()),
         ] {
             zip.start_file(name, opts)?;
             zip.write_all(content)?;
         }
+
+        let stored_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for part in built.media_parts {
+            zip.start_file(&part.zip_path, stored_opts)?;
+            zip.write_all(&part.bytes)?;
+        }
         zip.finish()?;
     }
     Ok(buf.into_inner())
+}
+
+fn clamp_image_emu(width_px: u32, height_px: u32) -> (u64, u64) {
+    let raw_w = (width_px as u64).saturating_mul(9525).max(1);
+    let raw_h = (height_px as u64).saturating_mul(9525).max(1);
+    let scale_w = if raw_w > MAX_IMG_WIDTH_EMU {
+        MAX_IMG_WIDTH_EMU as f64 / raw_w as f64
+    } else {
+        1.0
+    };
+    let scale_h = if raw_h > MAX_IMG_HEIGHT_EMU {
+        MAX_IMG_HEIGHT_EMU as f64 / raw_h as f64
+    } else {
+        1.0
+    };
+    let scale = scale_w.min(scale_h);
+    if scale >= 1.0 {
+        (raw_w, raw_h)
+    } else {
+        let cx = ((raw_w as f64 * scale).round() as u64).clamp(1, MAX_IMG_WIDTH_EMU);
+        let cy = ((raw_h as f64 * scale).round() as u64).clamp(1, MAX_IMG_HEIGHT_EMU);
+        (cx, cy)
+    }
+}
+
+fn build_content_types_xml(has_jpg: bool, has_png: bool) -> String {
+    let mut media_defaults = String::new();
+    if has_jpg {
+        media_defaults.push_str("\n  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>");
+    }
+    if has_png {
+        media_defaults.push_str("\n  <Default Extension=\"png\" ContentType=\"image/png\"/>");
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>{media_defaults}
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+</Types>"#
+    )
 }
 
 fn build_document_xml(
@@ -114,7 +174,7 @@ fn build_document_xml(
     doc_error: Option<&str>,
     max_html_table_rows: usize,
     include_page_breaks: bool,
-) -> Result<(Vec<u8>, Vec<u8>), std::io::Error> {
+) -> Result<BuiltDocument, std::io::Error> {
     let mut rels = DocxRelAllocator::new();
     let mut w = Writer::new(Vec::new());
     w.write_event(XmlEvent::Decl(BytesDecl::new(
@@ -136,6 +196,18 @@ fn build_document_xml(
         "xmlns:m",
         "http://schemas.openxmlformats.org/officeDocument/2006/math",
     ));
+    doc_el.push_attribute((
+        "xmlns:wp",
+        "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+    ));
+    doc_el.push_attribute((
+        "xmlns:a",
+        "http://schemas.openxmlformats.org/drawingml/2006/main",
+    ));
+    doc_el.push_attribute((
+        "xmlns:pic",
+        "http://schemas.openxmlformats.org/drawingml/2006/picture",
+    ));
     w.write_event(XmlEvent::Start(doc_el))?;
     w.write_event(XmlEvent::Start(BytesStart::new("w:body")))?;
     let body_start_len = w.get_ref().len();
@@ -144,7 +216,7 @@ fn build_document_xml(
         .iter()
         .filter(|p| {
             matches!(p.status, JobStatus::Success | JobStatus::Partial)
-                && !p.markdown.trim().is_empty()
+                && (!p.markdown.trim().is_empty() || !p.blocks.is_empty())
         })
         .collect();
 
@@ -195,8 +267,41 @@ fn build_document_xml(
 
         let total = valid_pages.len();
         for (page_idx, page) in valid_pages.iter().enumerate() {
-            let mut renderer = MdDocxRenderer::new(max_html_table_rows, &mut rels);
-            renderer.render_markdown(&mut w, &page.markdown)?;
+            if page.blocks.is_empty() {
+                let mut renderer = MdDocxRenderer::new(max_html_table_rows, &mut rels);
+                renderer.render_markdown(&mut w, &page.markdown)?;
+            } else {
+                for block in &page.blocks {
+                    match block {
+                        PageBlock::Markdown { text, alignment } => {
+                            let mut renderer = MdDocxRenderer::new(max_html_table_rows, &mut rels);
+                            renderer.render_markdown_with_alignment(&mut w, text, *alignment)?;
+                        }
+                        PageBlock::Image {
+                            bytes,
+                            format,
+                            width_px,
+                            height_px,
+                            alt,
+                        } => {
+                            let (rel_id, docpr_id) = rels.add_image(bytes.clone(), *format);
+                            let (cx, cy) = clamp_image_emu(*width_px, *height_px);
+                            write_image_para(
+                                &mut w,
+                                &ParaSpec {
+                                    spacing: Some((120, 120)),
+                                    ..Default::default()
+                                },
+                                &rel_id,
+                                docpr_id,
+                                cx,
+                                cy,
+                                alt,
+                            )?;
+                        }
+                    }
+                }
+            }
             if include_page_breaks && page_idx + 1 < total {
                 write_para(&mut w, &ParaSpec::default(), &[InlinePiece::PageBreak])?;
             }
@@ -231,18 +336,14 @@ fn build_document_xml(
     w.write_event(XmlEvent::End(BytesEnd::new("w:body")))?;
     w.write_event(XmlEvent::End(BytesEnd::new("w:document")))?;
     let document_rels_xml = rels.to_xml()?;
-    Ok((w.into_inner(), document_rels_xml))
+    let content_types_xml = build_content_types_xml(rels.has_jpg, rels.has_png);
+    Ok(BuiltDocument {
+        document_xml: w.into_inner(),
+        document_rels_xml,
+        content_types_xml,
+        media_parts: rels.media_parts,
+    })
 }
-
-const CONTENT_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-  <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
-  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
-</Types>"#;
 
 const ROOT_RELS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">

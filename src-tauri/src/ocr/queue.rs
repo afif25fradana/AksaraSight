@@ -100,7 +100,7 @@ impl StoredDocument {
         self.to_dto_with_position(None)
     }
 
-    fn valid_sorted_pages(&self, page_number: Option<u32>) -> Vec<&PageResult> {
+    fn valid_sorted_markdown_pages(&self, page_number: Option<u32>) -> Vec<&PageResult> {
         let mut sorted: Vec<&PageResult> = self
             .pages_data
             .values()
@@ -114,9 +114,23 @@ impl StoredDocument {
         sorted
     }
 
+    fn valid_sorted_docx_pages(&self, page_number: Option<u32>) -> Vec<&PageResult> {
+        let mut sorted: Vec<&PageResult> = self
+            .pages_data
+            .values()
+            .filter(|p| {
+                matches!(p.status, JobStatus::Success | JobStatus::Partial)
+                    && (!p.markdown.trim().is_empty() || !p.blocks.is_empty())
+                    && page_number.is_none_or(|n| p.page_num == n)
+            })
+            .collect();
+        sorted.sort_by_key(|p| p.page_num);
+        sorted
+    }
+
     pub fn to_dto_with_position(&self, queue_position: Option<usize>) -> DocumentItemDto {
         let extracted_text = self
-            .valid_sorted_pages(None)
+            .valid_sorted_markdown_pages(None)
             .into_iter()
             .map(|p| p.markdown.as_str())
             .collect::<Vec<_>>()
@@ -360,7 +374,7 @@ impl DocumentRegistry {
     ) -> Option<(String, String)> {
         let inner = self.inner.lock().expect("queue lock");
         let d = inner.docs.iter().find(|d| d.id == doc_id)?;
-        let sorted = d.valid_sorted_pages(page_number);
+        let sorted = d.valid_sorted_markdown_pages(page_number);
 
         let separator = if include_page_breaks {
             "\n\n---\n\n"
@@ -377,8 +391,8 @@ impl DocumentRegistry {
     }
 
     /// Returns `(doc_name, sorted_valid_pages)` for `.docx` export.
-    /// Filters to `JobStatus::Success | JobStatus::Partial` with non-whitespace markdown,
-    /// sorted ascending by `page_num`.
+    /// Filters to `JobStatus::Success | JobStatus::Partial` with non-whitespace markdown
+    /// or non-empty blocks (image-only pages), sorted ascending by `page_num`.
     #[cfg(test)]
     pub fn get_export_pages(&self, doc_id: &str) -> Option<(String, Vec<ExportPage>)> {
         self.get_export_pages_scoped(doc_id, None)
@@ -391,7 +405,7 @@ impl DocumentRegistry {
     ) -> Option<(String, Vec<ExportPage>)> {
         let inner = self.inner.lock().expect("queue lock");
         let d = inner.docs.iter().find(|d| d.id == doc_id)?;
-        let sorted = d.valid_sorted_pages(page_number);
+        let sorted = d.valid_sorted_docx_pages(page_number);
 
         let pages = sorted
             .into_iter()
@@ -399,6 +413,7 @@ impl DocumentRegistry {
                 page_num: p.page_num,
                 markdown: p.markdown.clone(),
                 status: p.status,
+                blocks: p.blocks.clone(),
             })
             .collect();
 
@@ -638,6 +653,7 @@ mod tests {
             error: None,
             truncated: true,
             tokens: Some(100),
+            blocks: Vec::new(),
         });
         let (st1, note1) = reg.finish_document("doc-trunc", trunc_res).unwrap();
         assert_eq!(st1, QueueDocStatus::Truncated);
@@ -657,6 +673,7 @@ mod tests {
             error: None,
             truncated: false,
             tokens: Some(10),
+            blocks: Vec::new(),
         });
         fail_res.pages.push(PageResult {
             page_num: 2,
@@ -666,6 +683,7 @@ mod tests {
             error: Some("region err".into()),
             truncated: false,
             tokens: None,
+            blocks: Vec::new(),
         });
         let (st2, note2) = reg.finish_document("doc-fail", fail_res).unwrap();
         assert_eq!(st2, QueueDocStatus::Truncated);
@@ -704,6 +722,7 @@ mod tests {
             error: None,
             truncated: true,
             tokens: Some(100),
+            blocks: Vec::new(),
         });
         let (st_trunc, note_trunc) = reg.finish_document("doc-partial-trunc", trunc_res).unwrap();
         assert_eq!(st_trunc, QueueDocStatus::Truncated);
@@ -724,6 +743,7 @@ mod tests {
             error: Some("err".into()),
             truncated: false,
             tokens: None,
+            blocks: Vec::new(),
         });
         let (st_fail, note_fail) = reg.finish_document("doc-partial-fail", fail_res).unwrap();
         assert_eq!(st_fail, QueueDocStatus::Truncated);
@@ -757,6 +777,7 @@ mod tests {
                 error: None,
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages_done.insert(
@@ -769,6 +790,7 @@ mod tests {
                 error: None,
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages_done.insert(
@@ -781,6 +803,7 @@ mod tests {
                 error: None,
                 truncated: true,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages_done.insert(
@@ -793,6 +816,7 @@ mod tests {
                 error: Some("err".into()),
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
 
@@ -819,11 +843,13 @@ mod tests {
                     page_num: 1,
                     markdown: "Page 1".into(),
                     status: JobStatus::Partial,
+                    blocks: Vec::new(),
                 },
                 ExportPage {
                     page_num: 3,
                     markdown: "Page 3".into(),
                     status: JobStatus::Success,
+                    blocks: Vec::new(),
                 },
             ]
         );
@@ -882,6 +908,7 @@ mod tests {
                 error: None,
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages.insert(
@@ -894,6 +921,7 @@ mod tests {
                 error: None,
                 truncated: true,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages.insert(
@@ -906,6 +934,7 @@ mod tests {
                 error: Some("err".into()),
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages.insert(
@@ -918,6 +947,7 @@ mod tests {
                 error: None,
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
 
@@ -973,6 +1003,7 @@ mod tests {
                 error: None,
                 truncated: true,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages.insert(
@@ -985,6 +1016,7 @@ mod tests {
                 error: None,
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages.insert(
@@ -997,6 +1029,7 @@ mod tests {
                 error: Some("err".into()),
                 truncated: false,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
         pages.insert(
@@ -1009,6 +1042,7 @@ mod tests {
                 error: None,
                 truncated: true,
                 tokens: None,
+                blocks: Vec::new(),
             },
         );
 
@@ -1033,6 +1067,7 @@ mod tests {
                 page_num: 2,
                 markdown: "Page 2 clean".into(),
                 status: JobStatus::Success,
+                blocks: Vec::new(),
             }]
         );
 
@@ -1045,5 +1080,55 @@ mod tests {
 
         let (_, failed_pages) = reg.get_export_pages_scoped("doc-trunc", Some(3)).unwrap();
         assert!(failed_pages.is_empty());
+    }
+
+    #[test]
+    fn queue_split_excludes_image_only_from_markdown_and_retains_for_docx() {
+        use crate::ocr::engine::{EmbeddedImageFormat, PageBlock};
+
+        let reg = DocumentRegistry::new();
+        let mut pages = HashMap::new();
+        pages.insert(
+            1,
+            PageResult {
+                page_num: 1,
+                markdown: String::new(),
+                latency: 0.05,
+                status: JobStatus::Success,
+                error: None,
+                truncated: false,
+                tokens: Some(0),
+                blocks: vec![PageBlock::Image {
+                    bytes: vec![0xFF, 0xD8, 0xFF, 0xD9],
+                    format: EmbeddedImageFormat::Jpeg,
+                    width_px: 100,
+                    height_px: 80,
+                    alt: "Figure 1".into(),
+                }],
+            },
+        );
+        reg.insert(StoredDocument {
+            id: "doc-img".into(),
+            name: "fig.pdf".into(),
+            path: PathBuf::from(r"C:\docs\fig.pdf"),
+            page_count: 1,
+            size_label: "0.2 MB".into(),
+            status: QueueDocStatus::Done,
+            status_note: None,
+            prompt_mode: PromptMode::Text,
+            dpi: 100,
+            pages_data: pages,
+            cancel_token: CancellationToken::new(),
+        });
+
+        let (_, md) = reg
+            .get_export_markdown_scoped("doc-img", None, true)
+            .unwrap();
+        assert_eq!(md, "");
+        assert_eq!(reg.get_dto("doc-img").unwrap().extracted_text, "");
+
+        let (_, docx_pages) = reg.get_export_pages_scoped("doc-img", None).unwrap();
+        assert_eq!(docx_pages.len(), 1);
+        assert_eq!(docx_pages[0].blocks.len(), 1);
     }
 }

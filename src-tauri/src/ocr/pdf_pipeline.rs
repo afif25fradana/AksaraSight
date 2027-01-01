@@ -152,7 +152,7 @@ pub fn downscale_if_needed(img: RgbImage, max_dim: u32) -> Result<RgbImage, Pipe
     downscale_rgb_buffer(w, h, img.into_raw(), max_dim)
 }
 
-pub fn rgb_to_jpeg_data_url(img: &RgbImage, quality: u8) -> Result<String, PipelineError> {
+pub fn rgb_to_jpeg_bytes(img: &RgbImage, quality: u8) -> Result<Vec<u8>, PipelineError> {
     let mut buf = Cursor::new(Vec::new());
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
     encoder
@@ -163,10 +163,12 @@ pub fn rgb_to_jpeg_data_url(img: &RgbImage, quality: u8) -> Result<String, Pipel
             image::ExtendedColorType::Rgb8,
         )
         .map_err(|e| PipelineError::CorruptDocument(format!("JPEG encode failed: {e}")))?;
-    Ok(format!(
-        "data:image/jpeg;base64,{}",
-        B64.encode(buf.into_inner())
-    ))
+    Ok(buf.into_inner())
+}
+
+pub fn rgb_to_jpeg_data_url(img: &RgbImage, quality: u8) -> Result<String, PipelineError> {
+    let bytes = rgb_to_jpeg_bytes(img, quality)?;
+    Ok(format!("data:image/jpeg;base64,{}", B64.encode(bytes)))
 }
 
 pub fn rgb_to_png_bytes(img: &RgbImage) -> Result<Vec<u8>, PipelineError> {

@@ -382,6 +382,7 @@ fn page(page_num: u32, markdown: &str) -> ExportPage {
         page_num,
         markdown: markdown.to_string(),
         status: JobStatus::Success,
+        blocks: Vec::new(),
     }
 }
 
@@ -763,21 +764,25 @@ fn test_multipage_with_failed_or_empty_pages_page_break_fidelity() {
             page_num: 1,
             markdown: "# Page 1 Valid\nContent.".to_string(),
             status: JobStatus::Success,
+            blocks: Vec::new(),
         },
         ExportPage {
             page_num: 2,
             markdown: String::new(),
             status: JobStatus::Failed,
+            blocks: Vec::new(),
         },
         ExportPage {
             page_num: 3,
             markdown: "   \n  ".to_string(),
             status: JobStatus::Success,
+            blocks: Vec::new(),
         },
         ExportPage {
             page_num: 4,
             markdown: "# Page 4 Valid\nFinal content.".to_string(),
             status: JobStatus::Success,
+            blocks: Vec::new(),
         },
     ];
     let bytes = generate_docx_bytes(&pages, None, None).unwrap();
@@ -2286,4 +2291,189 @@ fn bare_scripts_emit_native_vert_align_and_preserve_currency() {
         .find(|tags| tags.iter().any(|t| t == "w:szCs") && tags.iter().any(|t| t == "w:vertAlign"))
         .expect("expected table cell run with w:szCs and w:vertAlign");
     assert_subsequence_order(&table_r_pr, &["w:sz", "w:szCs", "w:vertAlign"]);
+}
+
+#[test]
+fn drawingml_images_embed_stored_media_strict_inline_order_and_shared_ids() {
+    use crate::ocr::engine::{BlockAlignment, EmbeddedImageFormat, PageBlock};
+
+    let fake_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0xFF, 0xD9];
+    let fake_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    let pages = vec![
+        ExportPage {
+            page_num: 1,
+            markdown: "# Centered Title".into(),
+            status: JobStatus::Success,
+            blocks: vec![
+                PageBlock::Markdown {
+                    text: "# Centered Title".into(),
+                    alignment: Some(BlockAlignment::Center),
+                },
+                PageBlock::Markdown {
+                    text: "[Link](https://example.com)".into(),
+                    alignment: None,
+                },
+                PageBlock::Image {
+                    bytes: fake_jpg.clone(),
+                    format: EmbeddedImageFormat::Jpeg,
+                    width_px: 2000, // base 19_050_000 > MAX_IMG_WIDTH_EMU (5_731_510)
+                    height_px: 1000,
+                    alt: "Wide \"Figure\" & <1>".into(),
+                },
+                PageBlock::Image {
+                    bytes: fake_png.clone(),
+                    format: EmbeddedImageFormat::Png,
+                    width_px: 0, // degenerate clamps to 1 EMU
+                    height_px: 0,
+                    alt: "Tiny".into(),
+                },
+            ],
+        },
+        // Image-only page (empty markdown, non-empty blocks) must NOT be skipped
+        ExportPage {
+            page_num: 2,
+            markdown: String::new(),
+            status: JobStatus::Success,
+            blocks: vec![PageBlock::Image {
+                bytes: fake_jpg.clone(),
+                format: EmbeddedImageFormat::Jpeg,
+                width_px: 100,
+                height_px: 50,
+                alt: "Page 2 Figure".into(),
+            }],
+        },
+    ];
+
+    let bytes = generate_docx_bytes(&pages, None, None).unwrap();
+    let doc = parse_docx_bytes(&bytes);
+    let mut archive = ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+
+    // Media stored uncompressed with exact bytes
+    {
+        let mut f1 = archive
+            .by_name("word/media/image1.jpg")
+            .expect("image1.jpg");
+        assert_eq!(f1.compression(), zip::CompressionMethod::Stored);
+        let mut out = Vec::new();
+        f1.read_to_end(&mut out).unwrap();
+        assert_eq!(out, fake_jpg);
+    }
+    {
+        let mut f2 = archive
+            .by_name("word/media/image2.png")
+            .expect("image2.png");
+        assert_eq!(f2.compression(), zip::CompressionMethod::Stored);
+        let mut out = Vec::new();
+        f2.read_to_end(&mut out).unwrap();
+        assert_eq!(out, fake_png);
+    }
+    assert!(archive.by_name("word/media/image3.jpg").is_ok());
+
+    let content_types = read_zip_entry(&mut archive, "[Content_Types].xml");
+    assert!(content_types.contains("Extension=\"jpg\" ContentType=\"image/jpeg\""));
+    assert!(content_types.contains("Extension=\"png\" ContentType=\"image/png\""));
+
+    let rels = read_zip_entry(&mut archive, "word/_rels/document.xml.rels");
+    assert!(rels.contains(
+        "Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/image1.jpg\"/>"
+    ));
+    assert!(rels.contains("Target=\"media/image2.png\"/>"));
+    assert!(rels.contains("Target=\"media/image3.jpg\"/>"));
+    assert_eq!(rels.matches("TargetMode=\"External\"").count(), 1);
+    // Shared rId allocator: hyperlink rId4, images rId5/rId6/rId7
+    assert!(rels.contains("Id=\"rId4\""));
+    assert!(rels.contains("Id=\"rId5\""));
+    assert!(rels.contains("Id=\"rId6\""));
+    assert!(rels.contains("Id=\"rId7\""));
+
+    let xml = &doc.raw_document_xml;
+    assert!(xml.contains(
+        "xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\""
+    ));
+    assert!(xml.contains("xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\""));
+    assert!(xml.contains("xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\""));
+
+    // Page break between page 1 and image-only page 2
+    assert_eq!(xml.matches("<w:br w:type=\"page\"/>").count(), 1);
+
+    // Centered heading emits w:jc center in CT_PPr
+    assert_eq!(doc.paragraphs[0].jc.as_deref(), Some("center"));
+    assert_eq!(doc.paragraphs[0].text(), "Centered Title");
+    let first_p_pr = direct_child_tags(xml, "w:pPr")[0].clone();
+    assert_subsequence_order(&first_p_pr, &["w:pStyle", "w:spacing", "w:jc"]);
+
+    // Strict CT_Inline child sequence
+    let inlines = direct_child_tags(xml, "wp:inline");
+    assert_eq!(inlines.len(), 3);
+    for inline_children in &inlines {
+        assert_eq!(
+            inline_children,
+            &vec![
+                "wp:extent",
+                "wp:effectExtent",
+                "wp:docPr",
+                "wp:cNvGraphicFramePr",
+                "a:graphic",
+            ]
+        );
+    }
+
+    // Check docPr ids are unique and >= 1, and EMU clamping matches a:ext == wp:extent
+    let mut reader = Reader::from_str(xml);
+    let mut docpr_ids = Vec::new();
+    let mut wp_extents = Vec::new();
+    let mut a_exts = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(XmlEvent::Empty(ref e)) => match e.name().as_ref() {
+                "wp:docPr" => {
+                    let id: u32 = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "id")
+                        .unwrap()
+                        .value
+                        .as_ref()
+                        .parse()
+                        .unwrap();
+                    docpr_ids.push(id);
+                }
+                "wp:extent" | "a:ext" => {
+                    let cx: u64 = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "cx")
+                        .unwrap()
+                        .value
+                        .as_ref()
+                        .parse()
+                        .unwrap();
+                    let cy: u64 = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.as_ref() == "cy")
+                        .unwrap()
+                        .value
+                        .as_ref()
+                        .parse()
+                        .unwrap();
+                    if e.name().as_ref() == "wp:extent" {
+                        wp_extents.push((cx, cy));
+                    } else {
+                        a_exts.push((cx, cy));
+                    }
+                }
+                _ => {}
+            },
+            Ok(XmlEvent::Eof) => break,
+            Err(e) => panic!("malformed xml: {e}"),
+            _ => {}
+        }
+    }
+    assert_eq!(docpr_ids, vec![1, 2, 3]);
+    assert_eq!(wp_extents, a_exts);
+    assert_eq!(wp_extents[0], (MAX_IMG_WIDTH_EMU, 2_865_755));
+    assert_eq!(wp_extents[1], (1, 1));
+    assert_eq!(wp_extents[2], (952_500, 476_250));
 }

@@ -1,6 +1,6 @@
 <h1><img src="src-tauri/icons/icon.png" alt="" width="36" align="absmiddle" /> AksaraSight</h1>
 
-AksaraSight is an offline-first Windows 11 x64 desktop app for document OCR. It extracts text, tables, and math formulas from PDFs and images into Markdown (`.md`) and Microsoft Word (`.docx`) using a local vision-language model (`PaddleOCR-VL-1.8-GGUF`) and optional ONNX layout detection (`PP-DocLayoutV4`).
+AksaraSight is an offline-first Windows 11 x64 desktop app for document OCR. It extracts text, tables, math formulas, and figures from PDFs and images into Markdown (`.md`) and Microsoft Word (`.docx`) using a local vision-language model (`PaddleOCR-VL-1.8-GGUF`) and optional ONNX layout detection (`PP-DocLayoutV4`).
 
 > [!NOTE]
 > Looking for the original Python + FastAPI version? The legacy v1.x codebase is archived at [afif25fradana/AksaraSight-py](https://github.com/afif25fradana/AksaraSight-py). Version 2.0 rewrites the app for Windows in Rust and Tauri v2.
@@ -22,13 +22,13 @@ I built AksaraSight to convert scanned PDFs, tables, and math-heavy pages into e
 
 ### Install
 
-1. Download `AksaraSight_2.2.0_x64-setup.exe` from the [GitHub Releases](https://github.com/afif25fradana/AksaraSight/releases) page.
+1. Download `AksaraSight_2.3.0_x64-setup.exe` from the [GitHub Releases](https://github.com/afif25fradana/AksaraSight/releases) page.
 2. Run the installer. It installs per-user (no admin rights required) and checks for the x64 Visual C++ Redistributable (`14.52+`).
 
 The NSIS uninstaller includes an optional checkbox to remove cached models, runtimes, logs, and settings (see [local data locations](docs/technical.md#local-data-locations)).
 
 > [!NOTE]
-> `AksaraSight_2.2.0_x64-setup.exe` is an unsigned personal-project binary. Windows Defender SmartScreen may show an "Unknown publisher" prompt on first launch; select **More info** and **Run anyway** if you trust the release checksum, or [build from source](docs/technical.md#build-from-source).
+> `AksaraSight_2.3.0_x64-setup.exe` is an unsigned personal-project binary. Windows Defender SmartScreen may show an "Unknown publisher" prompt on first launch; select **More info** and **Run anyway** if you trust the release checksum, or [build from source](docs/technical.md#build-from-source).
 
 ### First-run setup
 
@@ -59,8 +59,8 @@ AksaraSight checks `nvidia-smi.exe` on startup:
 
 - **Input formats**: `.pdf`, `.png`, `.jpg`, `.jpeg`, `.tiff`, `.tif`, `.bmp`, `.webp` via native drag-and-drop or the Windows file dialog.
 - **Two-stage layout OCR**: An optional CPU ONNX pass (`PP-DocLayoutV4`) detects text blocks, tables, formulas, charts, and seals in reading order, skips blank pages, and sends cropped regions to `PaddleOCR-VL-1.8-GGUF` with task-specific prompts. It falls back to single-stage full-page OCR when the layout model is not installed or disabled.
-- **Side-by-side review**: Compare the source page against formatted Markdown, HTML tables, inline and block KaTeX math, or raw Markdown.
-- **Native exports**: Save to **Markdown (`.md`)** or **Microsoft Word (`.docx`)** from an export dialog with live preview, full-document or single-page scope, and optional page breaks. Rust generates `.docx` files directly as OOXML with native Word OMML equations, stepped heading styles, repeating table headers, merged cells, and Word's 63-column limit.
+- **Side-by-side review**: Compare the source page against formatted Markdown, HTML tables, inline and block KaTeX math, extracted-figure counts, or raw Markdown.
+- **Native exports**: Save to **Markdown (`.md`)** or **Microsoft Word (`.docx`)** from an export dialog with live preview, full-document or single-page scope, and optional page breaks. Rust generates A4 (`210 × 297 mm`) `.docx` files directly as OOXML with embedded cropped layout figures, native Word OMML equations (including `\substack`), stepped heading styles, conservative title centering, proportional tables with inline HTML formatting (`<b>`, `<i>`, `<u>`, `<sup>`, `<sub>`), repeating table headers, merged cells, allowlisted hyperlinks, and Word's 63-column limit. Pages containing only extracted figures can also be exported to `.docx`.
 - **Isolated local server**: `llama-server.exe` binds only to `127.0.0.1` with proxy variables stripped, and runs inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`) so no background process stays behind if the app exits or crashes.
 
 ## Scope limits
@@ -82,7 +82,7 @@ AksaraSight provides three PDF OCR DPI presets in **Settings** for `PaddleOCR-VL
 
 ### Math formulas in `.docx` export
 
-Math formulas render with KaTeX in AksaraSight's formatted view and export to `.docx` as native Microsoft Word OMML equations (Cambria Math), including inline formulas inside HTML tables. Expressions that exceed the converter's safety bounds (`8,192` bytes or `32` nesting levels) or use unsupported LaTeX commands fall back to raw LaTeX text without dropping content.
+Math formulas render with KaTeX in AksaraSight's formatted view and export to `.docx` as native Microsoft Word OMML equations (Cambria Math), including `\substack` stacked expressions and inline formulas inside HTML tables. Expressions that exceed the converter's safety bounds (`8,192` bytes or `32` nesting levels) or use unsupported LaTeX commands fall back to raw LaTeX text without dropping content.
 
 ## Developer docs
 

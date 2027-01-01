@@ -60,12 +60,36 @@ jobs:
           $pkgJson = Get-Content -Path 'frontend/package.json' -Raw | ConvertFrom-Json
           $pkgVersion = [string]$pkgJson.version
 
-          if ([string]::IsNullOrWhiteSpace($tauriVersion) -or [string]::IsNullOrWhiteSpace($cargoVersion) -or [string]::IsNullOrWhiteSpace($pkgVersion)) {
-            Write-Error "Missing version in one or more manifests: tauri.conf.json='$tauriVersion', Cargo.toml='$cargoVersion', package.json='$pkgVersion'."
+          $cargoLockVersion = ''
+          $inLockPackage = $false
+          $isRootLockPackage = $false
+          foreach ($line in Get-Content -Path 'src-tauri/Cargo.lock') {
+            if ($line -match '^\s*\[\[package\]\]\s*$') {
+              $inLockPackage = $true
+              $isRootLockPackage = $false
+              continue
+            }
+            if ($line -match '^\s*\[') {
+              $inLockPackage = $false
+              $isRootLockPackage = $false
+              continue
+            }
+            if ($inLockPackage -and $line -match '^\s*name\s*=\s*"([^"]+)"\s*(?:#.*)?$') {
+              $isRootLockPackage = ($Matches[1] -eq 'aksarasight')
+              continue
+            }
+            if ($isRootLockPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"\s*(?:#.*)?$') {
+              $cargoLockVersion = $Matches[1]
+              break
+            }
+          }
+
+          if ([string]::IsNullOrWhiteSpace($tauriVersion) -or [string]::IsNullOrWhiteSpace($cargoVersion) -or [string]::IsNullOrWhiteSpace($pkgVersion) -or [string]::IsNullOrWhiteSpace($cargoLockVersion)) {
+            Write-Error "Missing version in one or more manifests: tauri.conf.json='$tauriVersion', Cargo.toml='$cargoVersion', Cargo.lock='$cargoLockVersion', package.json='$pkgVersion'."
             exit 1
           }
-          if ($tauriVersion -ne $cargoVersion -or $tauriVersion -ne $pkgVersion) {
-            Write-Error "Version mismatch: tauri.conf.json='$tauriVersion', Cargo.toml='$cargoVersion', package.json='$pkgVersion'."
+          if ($tauriVersion -ne $cargoVersion -or $tauriVersion -ne $pkgVersion -or $tauriVersion -ne $cargoLockVersion) {
+            Write-Error "Version mismatch: tauri.conf.json='$tauriVersion', Cargo.toml='$cargoVersion', Cargo.lock='$cargoLockVersion', package.json='$pkgVersion'."
             exit 1
           }
           $version = $tauriVersion

@@ -4,6 +4,29 @@ All notable changes to AksaraSight are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] - 2027-01-01
+
+### Added
+
+- Embedded cropped layout figures in `.docx` exports (`word/media/` DrawingML JPEG images) with per-crop (`4 MB`) and per-document (`15 MB`) byte budgets and figure alt text (`@descr`).
+- Native OMML `\substack` rendering for single- and multi-row stacked math expressions in `.docx` equations.
+- Inline HTML formatting inside `.docx` table cells (`<b>`, `<i>`, `<u>`, `<sup>`, `<sub>`), allowlisted external hyperlinks, and bare superscript/subscript rendering (`<w:vertAlign>`).
+- Extracted-figure count badge in the workspace result view (for both mixed and image-only pages) and `.docx` export support for image-only pages in both `All pages` and `Current page` scopes, while keeping Markdown export and Copy Text gated on extracted text.
+- Automatic single-retry OCR pass with adjusted sampling temperature when VLM output triggers repetition-loop trimming.
+
+### Changed
+
+- Standardized `.docx` page layout to A4 (`210 × 297 mm`), added proportional fixed table column widths (`1`–`63` columns) and `BlockQuote` styling, and enabled conservative title centering for `doc_title` and `figure_title` layout regions.
+- Replaced GitHub API release-metadata fetches with direct canonical release download URLs and added bounded retry/auto-resume handling with `Retry-After` and rate-limit header parsing in the runtime downloader.
+- Offloaded embedded image cropping and JPEG encoding to Tokio blocking threads during OCR layout processing.
+- Updated the Windows NSIS installer package version to `2.3.0` (`AksaraSight_2.3.0_x64-setup.exe`).
+
+### Fixed
+
+- Flushed downloaded bytes to disk unconditionally before `.part` resume and enforced strict RFC 9110 ASCII-digit validation when parsing `Retry-After` IMF-fixdate timestamps.
+- Rejected XML 1.0 disallowed characters (`\u{FFFE}`, `\u{FFFF}`) in `.docx` hyperlink URLs and fixed empty-base OMML script rendering (`\u{200B}`).
+- Expanded automated Microsoft Word COM verification fixtures for `.docx` export regressions.
+
 ## [2.2.0] - 2026-12-26
 
 ### Changed

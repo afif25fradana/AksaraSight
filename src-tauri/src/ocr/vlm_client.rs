@@ -30,6 +30,7 @@ pub enum VlmError {
 
 #[derive(Debug, Clone, Default)]
 pub struct SamplingOptions {
+    pub temperature: Option<f64>,
     pub repeat_penalty: Option<f64>,
     pub dry_multiplier: Option<f64>,
     pub dry_base: Option<f64>,
@@ -171,6 +172,11 @@ impl VlmClient {
         cancel: &CancellationToken,
     ) -> Result<VlmCompletion, VlmError> {
         let url = resolve_chat_endpoint(endpoint);
+        let temperature = sampling
+            .temperature
+            .filter(|t| t.is_finite())
+            .map(|t| t.clamp(0.0, 2.0))
+            .unwrap_or(0.0);
         let payload = ChatPayload {
             model: VLM_MODEL_ALIAS,
             messages: [ChatMessage {
@@ -185,7 +191,7 @@ impl VlmClient {
                 ],
             }],
             max_tokens,
-            temperature: 0.0,
+            temperature,
             stream: false,
             repeat_penalty: sampling.repeat_penalty,
             dry_multiplier: sampling.dry_multiplier,
@@ -669,5 +675,68 @@ mod tests {
             .await
             .expect("probe should retry 503 warmup");
         assert_eq!(srv.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn complete_serializes_custom_temperature_and_defaults_to_zero() {
+        let ok_body = r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}"#;
+        let (ep, srv) = serve_sequence(vec![(200, ok_body), (200, ok_body), (200, ok_body)]).await;
+        let client = VlmClient::new(0.01);
+        let cancel = CancellationToken::new();
+
+        client
+            .complete(
+                &ep,
+                "data:image/jpeg;base64,abc",
+                "OCR:",
+                64,
+                5.0,
+                0,
+                &SamplingOptions::default(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        let custom = SamplingOptions {
+            temperature: Some(0.2),
+            ..Default::default()
+        };
+        client
+            .complete(
+                &ep,
+                "data:image/jpeg;base64,abc",
+                "OCR:",
+                64,
+                5.0,
+                0,
+                &custom,
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        let clamped = SamplingOptions {
+            temperature: Some(5.0),
+            ..Default::default()
+        };
+        client
+            .complete(
+                &ep,
+                "data:image/jpeg;base64,abc",
+                "OCR:",
+                64,
+                5.0,
+                0,
+                &clamped,
+                &cancel,
+            )
+            .await
+            .unwrap();
+
+        let reqs = srv.await.unwrap();
+        assert!(reqs[0].contains("\"temperature\":0.0"));
+        assert!(reqs[1].contains("\"temperature\":0.2"));
+        assert!(reqs[2].contains("\"temperature\":2.0"));
     }
 }

@@ -1,13 +1,12 @@
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT, CONTENT_RANGE, RANGE, USER_AGENT};
+use reqwest::header::{CONTENT_RANGE, HeaderMap, RANGE, RETRY_AFTER, USER_AGENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
@@ -18,12 +17,38 @@ use crate::constants::{
     PINNED_RUNTIME_SIZES, PINNED_VLM_REPO, PINNED_VLM_REVISION, REQUIRED_EXTRA_DISK_BYTES,
     RUNTIME_MIN_DISK_BYTES, VLM_DISPLAY_NAME, VLM_MMPROJ_FILENAME, VLM_MMPROJ_SHA256,
     VLM_MMPROJ_SIZE_BYTES, VLM_MODEL_FILENAME, VLM_MODEL_SHA256, VLM_MODEL_SIZE_BYTES,
-    huggingface_resolve_url, layout_models_dir, llama_github_api_tag_url, runtimes_base_dir,
-    vlm_models_dir,
+    huggingface_resolve_url, layout_models_dir, llama_github_release_download_url,
+    runtimes_base_dir, vlm_models_dir,
 };
 use crate::settings::BackendKind;
 
 const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+const DOWNLOAD_RETRYABLE_STATUS_CODES: &[u16] = &[429, 500, 502, 503, 504];
+const MAX_DOWNLOAD_CONSECUTIVE_RETRIES: usize = 3;
+const MAX_DOWNLOAD_TOTAL_ATTEMPTS: usize = 12;
+const DOWNLOAD_MAX_RETRY_SLEEP_SECS: u64 = 60;
+const DOWNLOAD_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy)]
+struct DownloadRetryOptions {
+    stall_timeout: Duration,
+    base_backoff: Duration,
+    max_consecutive_retries: usize,
+    max_total_attempts: usize,
+    max_retry_sleep_secs: u64,
+}
+
+impl Default for DownloadRetryOptions {
+    fn default() -> Self {
+        Self {
+            stall_timeout: DOWNLOAD_STALL_TIMEOUT,
+            base_backoff: DOWNLOAD_RETRY_BASE_BACKOFF,
+            max_consecutive_retries: MAX_DOWNLOAD_CONSECUTIVE_RETRIES,
+            max_total_attempts: MAX_DOWNLOAD_TOTAL_ATTEMPTS,
+            max_retry_sleep_secs: DOWNLOAD_MAX_RETRY_SLEEP_SECS,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DownloaderError {
@@ -69,14 +94,6 @@ pub struct DownloadProgress {
     pub bytes_downloaded: u64,
     pub total_bytes: u64,
     pub percent: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ReleaseAssetInfo {
-    pub name: String,
-    pub download_url: String,
-    pub size: u64,
-    pub digest: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -509,7 +526,6 @@ pub fn validate_runtime_binary(exe_path: &Path) -> Result<bool, DownloaderError>
 pub fn verify_digest_contract(
     asset_name: &str,
     computed_hex: &str,
-    api_digest: Option<&str>,
     pinned_hex: Option<&str>,
 ) -> Result<(), DownloaderError> {
     let pin_h = pinned_hex
@@ -520,26 +536,6 @@ pub fn verify_digest_contract(
             reason: "No pinned SHA-256 digest available (fail-closed)".to_string(),
         })?;
 
-    if let Some(raw_api) = api_digest {
-        let api_h = raw_api
-            .trim()
-            .strip_prefix("sha256:")
-            .ok_or_else(|| DownloaderError::Integrity {
-                file: asset_name.to_string(),
-                reason: format!("API digest missing required 'sha256:' prefix: {raw_api}"),
-            })?
-            .trim()
-            .to_ascii_lowercase();
-        if api_h != pin_h {
-            return Err(DownloaderError::Integrity {
-                file: asset_name.to_string(),
-                reason: format!(
-                    "Digest mismatch between API digest ({api_h}) and pinned hash ({pin_h})"
-                ),
-            });
-        }
-    }
-
     if !computed_hex.eq_ignore_ascii_case(&pin_h) {
         return Err(DownloaderError::Integrity {
             file: asset_name.to_string(),
@@ -549,81 +545,143 @@ pub fn verify_digest_contract(
     Ok(())
 }
 
-pub async fn fetch_release_assets_metadata(
-    client: &reqwest::Client,
-    api_url: Option<&str>,
-    cancel: &CancellationToken,
-) -> Result<HashMap<String, ReleaseAssetInfo>, DownloaderError> {
-    let default_url = llama_github_api_tag_url();
-    let url = api_url.unwrap_or(default_url.as_str());
-    let req = client
-        .get(url)
-        .header(USER_AGENT, "AksaraSight-Local-Desktop")
-        .header(ACCEPT, "application/vnd.github.v3+json");
+// Howard Hinnant's days_from_civil: days since Unix epoch (1970-01-01).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
 
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(DownloaderError::Cancelled),
-        r = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, req.send()) => {
-            r.map_err(|_| DownloaderError::Network("GitHub release metadata request timed out".into()))?
-                .map_err(|e| DownloaderError::Network(e.to_string()))?
-        }
-    };
-
-    let status = resp.status();
-    if status.as_u16() == 404 {
-        return Err(DownloaderError::Network(format!(
-            "Target release not found at {url}"
-        )));
+fn days_in_month(y: i64, m: u32) -> u32 {
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 0,
     }
-    if status.as_u16() == 403 {
-        return Err(DownloaderError::Network(
-            "GitHub API rate limit exceeded".to_string(),
-        ));
-    }
-    if !status.is_success() {
-        return Err(DownloaderError::Network(format!(
-            "GitHub API returned HTTP {status}"
-        )));
-    }
+}
 
-    let body: serde_json::Value = tokio::select! {
-        _ = cancel.cancelled() => return Err(DownloaderError::Cancelled),
-        r = tokio::time::timeout(DOWNLOAD_STALL_TIMEOUT, resp.json::<serde_json::Value>()) => {
-            r.map_err(|_| DownloaderError::Network("GitHub release metadata body timed out".into()))?
-                .map_err(|e| DownloaderError::Network(e.to_string()))?
-        }
-    };
-    let assets_arr = body
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| DownloaderError::Network("Missing 'assets' array in release JSON".into()))?;
+fn parse_http_month(mon: &str) -> Option<u32> {
+    match mon {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
 
-    let mut map = HashMap::new();
-    for item in assets_arr {
-        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+fn parse_retry_after_header(value: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed.parse::<u64>().ok().map(Duration::from_secs);
+    }
+    let (weekday, rest) = trimmed.split_once(", ")?;
+    if !matches!(
+        weekday,
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) {
+        return None;
+    }
+    let parts: Vec<&str> = rest.split(' ').collect();
+    if parts.len() != 5 || parts[4] != "GMT" || parts[0].len() != 2 || parts[2].len() != 4 {
+        return None;
+    }
+    let day: u32 = parts[0].parse().ok()?;
+    let month = parse_http_month(parts[1])?;
+    let year: i64 = parts[2].parse().ok()?;
+    if year < 1970 || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let time_parts: Vec<&str> = parts[3].split(':').collect();
+    if time_parts.len() != 3 || time_parts.iter().any(|p| p.len() != 2) {
+        return None;
+    }
+    let hour: u64 = time_parts[0].parse().ok()?;
+    let minute: u64 = time_parts[1].parse().ok()?;
+    let second: u64 = time_parts[2].parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?;
+    let target = UNIX_EPOCH.checked_add(Duration::from_secs(secs))?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn parse_ietf_ratelimit_reset(headers: &HeaderMap) -> Option<Duration> {
+    let mut max_exhausted: Option<u64> = None;
+    let mut max_any: Option<u64> = None;
+    for value in headers.get_all("ratelimit") {
+        let Ok(raw) = value.to_str() else {
             continue;
         };
-        let Some(download_url) = item.get("browser_download_url").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-        let digest = item
-            .get("digest")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| pinned_runtime_hash(name).map(|h| format!("sha256:{h}")));
-
-        map.insert(
-            name.to_string(),
-            ReleaseAssetInfo {
-                name: name.to_string(),
-                download_url: download_url.to_string(),
-                size,
-                digest,
-            },
-        );
+        for entry in raw.split(',') {
+            let mut remaining: Option<u64> = None;
+            let mut reset_secs: Option<u64> = None;
+            for param in entry.split(';') {
+                let p = param.trim();
+                if let Some(r_str) = p.strip_prefix("r=") {
+                    remaining = r_str.trim().parse::<u64>().ok();
+                } else if let Some(t_str) = p.strip_prefix("t=") {
+                    reset_secs = t_str.trim().parse::<u64>().ok();
+                }
+            }
+            if let Some(t) = reset_secs {
+                max_any = Some(max_any.map_or(t, |cur| cur.max(t)));
+                if remaining == Some(0) {
+                    max_exhausted = Some(max_exhausted.map_or(t, |cur| cur.max(t)));
+                }
+            }
+        }
     }
-    Ok(map)
+    max_exhausted.or(max_any).map(Duration::from_secs)
+}
+
+fn extract_server_retry_delay(headers: &HeaderMap, now: SystemTime) -> Option<Duration> {
+    headers
+        .get(RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| parse_retry_after_header(s, now))
+        .or_else(|| parse_ietf_ratelimit_reset(headers))
+}
+
+fn retry_backoff_delay(base: Duration, retry_index: usize) -> Duration {
+    let mult = 1u32
+        .checked_shl(retry_index.min(10) as u32)
+        .unwrap_or(u32::MAX);
+    let max_sleep = base
+        .saturating_mul(mult)
+        .min(Duration::from_secs(DOWNLOAD_MAX_RETRY_SLEEP_SECS));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(1337);
+    let unit = f64::from(nanos % 10_000) / 10_000.0;
+    Duration::from_secs_f64((max_sleep.as_secs_f64() * unit).max(0.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -634,22 +692,20 @@ pub async fn download_file_resumable<F>(
     filename: &str,
     expected_size: u64,
     expected_sha256: Option<&str>,
-    api_digest: Option<&str>,
     cancel: &CancellationToken,
     on_progress: F,
 ) -> Result<PathBuf, DownloaderError>
 where
     F: FnMut(DownloadPhase, u64, u64),
 {
-    download_file_resumable_with_stall_timeout(
+    download_file_resumable_with_options(
         client,
         url,
         dest_file,
         filename,
         expected_size,
         expected_sha256,
-        api_digest,
-        DOWNLOAD_STALL_TIMEOUT,
+        DownloadRetryOptions::default(),
         cancel,
         on_progress,
     )
@@ -679,6 +735,7 @@ fn valid_part_bytes(dest_file: &Path, filename: &str, expected_size: u64) -> u64
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn download_file_resumable_with_stall_timeout<F>(
     client: &reqwest::Client,
@@ -687,8 +744,39 @@ async fn download_file_resumable_with_stall_timeout<F>(
     filename: &str,
     expected_size: u64,
     expected_sha256: Option<&str>,
-    api_digest: Option<&str>,
     stall_timeout: Duration,
+    cancel: &CancellationToken,
+    on_progress: F,
+) -> Result<PathBuf, DownloaderError>
+where
+    F: FnMut(DownloadPhase, u64, u64),
+{
+    download_file_resumable_with_options(
+        client,
+        url,
+        dest_file,
+        filename,
+        expected_size,
+        expected_sha256,
+        DownloadRetryOptions {
+            stall_timeout,
+            ..DownloadRetryOptions::default()
+        },
+        cancel,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_resumable_with_options<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest_file: &Path,
+    filename: &str,
+    expected_size: u64,
+    expected_sha256: Option<&str>,
+    options: DownloadRetryOptions,
     cancel: &CancellationToken,
     mut on_progress: F,
 ) -> Result<PathBuf, DownloaderError>
@@ -705,7 +793,7 @@ where
             on_progress(DownloadPhase::Verifying, len, len);
             let computed =
                 compute_sha256_cancellable(dest_file.to_path_buf(), cancel.clone()).await?;
-            if verify_digest_contract(filename, &computed, api_digest, expected_sha256).is_ok() {
+            if verify_digest_contract(filename, &computed, expected_sha256).is_ok() {
                 on_progress(DownloadPhase::Downloading, len, len);
                 return Ok(dest_file.to_path_buf());
             }
@@ -723,7 +811,7 @@ where
             on_progress(DownloadPhase::Verifying, expected_size, expected_size);
             let computed =
                 compute_sha256_cancellable(part_file.to_path_buf(), cancel.clone()).await?;
-            if verify_digest_contract(filename, &computed, api_digest, expected_sha256).is_ok() {
+            if verify_digest_contract(filename, &computed, expected_sha256).is_ok() {
                 fs::rename(&part_file, dest_file)?;
                 on_progress(DownloadPhase::Downloading, expected_size, expected_size);
                 return Ok(dest_file.to_path_buf());
@@ -734,141 +822,222 @@ where
         }
     }
 
-    let mut req = client
-        .get(url)
-        .header(USER_AGENT, "AksaraSight-Local-Desktop");
-    if existing_bytes > 0 {
-        req = req.header(RANGE, format!("bytes={existing_bytes}-"));
-    }
+    let mut high_water_bytes = existing_bytes;
+    let mut consecutive_no_progress = 0usize;
+    let mut total_attempts = 0usize;
+    let mut reset_416_used = false;
+    let mut downloaded: u64;
 
-    let mut resp = tokio::select! {
-        _ = cancel.cancelled() => return Err(DownloaderError::Cancelled),
-        r = tokio::time::timeout(stall_timeout, req.send()) => {
-            r.map_err(|_| DownloaderError::Network(format!("Download request timed out for {filename}")))?
-                .map_err(|e| DownloaderError::Network(e.to_string()))?
+    loop {
+        if cancel.is_cancelled() {
+            return Err(DownloaderError::Cancelled);
         }
-    };
 
-    if resp.status().as_u16() == 416 {
-        let _ = fs::remove_file(&part_file);
-        existing_bytes = 0;
-        let retry_req = client
+        // Always target the canonical URL so expired signed redirect URLs are never reused.
+        let mut req = client
             .get(url)
             .header(USER_AGENT, "AksaraSight-Local-Desktop");
-        resp = tokio::select! {
+        if existing_bytes > 0 {
+            req = req.header(RANGE, format!("bytes={existing_bytes}-"));
+        }
+
+        let resp = tokio::select! {
             _ = cancel.cancelled() => return Err(DownloaderError::Cancelled),
-            r = tokio::time::timeout(stall_timeout, retry_req.send()) => {
+            r = tokio::time::timeout(options.stall_timeout, req.send()) => {
                 r.map_err(|_| DownloaderError::Network(format!("Download request timed out for {filename}")))?
                     .map_err(|e| DownloaderError::Network(e.to_string()))?
             }
         };
-    }
 
-    let status = resp.status();
-    let append_mode = if status.as_u16() == 206 {
-        let range_hdr = resp
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok());
-        let Some(range_start) = range_hdr.and_then(parse_content_range_start) else {
+        let status = resp.status();
+        let code = status.as_u16();
+        if code == 416 && !reset_416_used {
+            let _ = fs::remove_file(&part_file);
+            existing_bytes = 0;
+            high_water_bytes = 0;
+            reset_416_used = true;
+            continue;
+        }
+
+        if DOWNLOAD_RETRYABLE_STATUS_CODES.contains(&code) {
+            total_attempts += 1;
+            consecutive_no_progress += 1;
+            let hint = extract_server_retry_delay(resp.headers(), SystemTime::now());
+            if let Some(d) = hint
+                && d > Duration::from_secs(options.max_retry_sleep_secs)
+            {
+                return Err(DownloaderError::Network(format!(
+                    "Rate limited; retry in {}s",
+                    d.as_secs()
+                )));
+            }
+            if consecutive_no_progress > options.max_consecutive_retries
+                || total_attempts >= options.max_total_attempts
+            {
+                return Err(DownloaderError::Network(format!(
+                    "Download HTTP error {status} for {filename}"
+                )));
+            }
+            let delay = hint.unwrap_or_else(|| {
+                retry_backoff_delay(
+                    options.base_backoff,
+                    consecutive_no_progress.saturating_sub(1),
+                )
+            });
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(DownloaderError::Cancelled),
+                _ = tokio::time::sleep(delay) => continue,
+            }
+        }
+
+        let append_mode = if code == 206 {
+            let range_hdr = resp
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok());
+            let Some(range_start) = range_hdr.and_then(parse_content_range_start) else {
+                return Err(DownloaderError::Network(format!(
+                    "HTTP 206 missing or invalid Content-Range header for {filename}"
+                )));
+            };
+            if existing_bytes == 0 || range_start != existing_bytes {
+                return Err(DownloaderError::Network(format!(
+                    "HTTP 206 Content-Range start ({range_start}) does not match requested offset ({existing_bytes}) for {filename}"
+                )));
+            }
+            true
+        } else if status.is_success() {
+            existing_bytes = 0;
+            false
+        } else {
             return Err(DownloaderError::Network(format!(
-                "HTTP 206 missing or invalid Content-Range header for {filename}"
+                "Download HTTP error {status} for {filename}"
             )));
         };
-        if existing_bytes == 0 || range_start != existing_bytes {
-            return Err(DownloaderError::Network(format!(
-                "HTTP 206 Content-Range start ({range_start}) does not match requested offset ({existing_bytes}) for {filename}"
-            )));
-        }
-        true
-    } else if status.is_success() {
-        existing_bytes = 0;
-        false
-    } else {
-        return Err(DownloaderError::Network(format!(
-            "Download HTTP error {status} for {filename}"
-        )));
-    };
 
-    let total_bytes = if expected_size > 0 {
-        expected_size
-    } else {
-        resp.content_length()
-            .unwrap_or(0)
-            .saturating_add(existing_bytes)
-    };
+        let total_bytes = if expected_size > 0 {
+            expected_size
+        } else {
+            resp.content_length()
+                .unwrap_or(0)
+                .saturating_add(existing_bytes)
+        };
 
-    let std_file = if append_mode {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&part_file)?
-    } else {
-        OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&part_file)?
-    };
-    let mut async_file = tokio::fs::File::from_std(std_file);
-    let mut downloaded = existing_bytes;
-    on_progress(DownloadPhase::Downloading, downloaded, total_bytes);
+        let std_file = if append_mode {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part_file)?
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&part_file)?
+        };
+        let mut async_file = tokio::fs::File::from_std(std_file);
+        downloaded = existing_bytes;
+        on_progress(DownloadPhase::Downloading, downloaded, total_bytes);
 
-    let mut stream = resp.bytes_stream();
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => {
-                let _ = async_file.flush().await;
-                return Err(DownloaderError::Cancelled);
-            }
-            chunk_res = tokio::time::timeout(stall_timeout, stream.next()) => {
-                let chunk = match chunk_res {
-                    Ok(item) => item,
-                    Err(_) => {
-                        let _ = async_file.flush().await;
-                        return Err(DownloaderError::Network(format!(
-                            "Download stalled for {filename} (no data for {}s)",
-                            stall_timeout.as_secs()
-                        )));
-                    }
-                };
-                match chunk {
-                    Some(Ok(bytes)) => {
-                        let next_downloaded = downloaded.saturating_add(bytes.len() as u64);
-                        if expected_size > 0 && next_downloaded > expected_size {
-                            drop(async_file);
-                            let _ = fs::remove_file(&part_file);
-                            return Err(DownloaderError::Integrity {
-                                file: filename.to_string(),
-                                reason: format!(
-                                    "Download exceeded expected size ({expected_size} bytes)"
-                                ),
-                            });
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<DownloaderError> = None;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = async_file.flush().await;
+                    return Err(DownloaderError::Cancelled);
+                }
+                chunk_res = tokio::time::timeout(options.stall_timeout, stream.next()) => {
+                    let chunk = match chunk_res {
+                        Ok(item) => item,
+                        Err(_) => {
+                            let _ = async_file.flush().await;
+                            return Err(DownloaderError::Network(format!(
+                                "Download stalled for {filename} (no data for {}s)",
+                                options.stall_timeout.as_secs()
+                            )));
                         }
-                        async_file.write_all(&bytes).await?;
-                        downloaded = next_downloaded;
-                        on_progress(DownloadPhase::Downloading, downloaded, total_bytes);
+                    };
+                    match chunk {
+                        Some(Ok(bytes)) => {
+                            let next_downloaded = downloaded.saturating_add(bytes.len() as u64);
+                            if expected_size > 0 && next_downloaded > expected_size {
+                                drop(async_file);
+                                let _ = fs::remove_file(&part_file);
+                                return Err(DownloaderError::Integrity {
+                                    file: filename.to_string(),
+                                    reason: format!(
+                                        "Download exceeded expected size ({expected_size} bytes)"
+                                    ),
+                                });
+                            }
+                            async_file.write_all(&bytes).await?;
+                            downloaded = next_downloaded;
+                            on_progress(DownloadPhase::Downloading, downloaded, total_bytes);
+                        }
+                        Some(Err(e)) => {
+                            stream_err = Some(DownloaderError::Network(e.to_string()));
+                            break;
+                        }
+                        None => break,
                     }
-                    Some(Err(e)) => {
-                        return Err(DownloaderError::Network(e.to_string()));
-                    }
-                    None => break,
                 }
             }
         }
-    }
-    async_file.flush().await?;
-    drop(async_file);
+        if stream_err.is_some() {
+            let _ = async_file.flush().await;
+        } else {
+            async_file.flush().await?;
+        }
+        drop(async_file);
 
-    if expected_size > 0 && downloaded < expected_size {
-        return Err(DownloaderError::Network(format!(
-            "Download ended early for {filename}: received {downloaded} of {expected_size} bytes"
-        )));
+        if expected_size > 0 && downloaded == expected_size {
+            break;
+        }
+        let attempt_err = if let Some(err) = stream_err {
+            Some(err)
+        } else if expected_size > 0 && downloaded < expected_size {
+            Some(DownloaderError::Network(format!(
+                "Download ended early for {filename}: received {downloaded} of {expected_size} bytes"
+            )))
+        } else {
+            None
+        };
+        let Some(err) = attempt_err else {
+            break;
+        };
+
+        total_attempts += 1;
+        existing_bytes = downloaded;
+        if downloaded > high_water_bytes {
+            high_water_bytes = downloaded;
+            consecutive_no_progress = 0;
+        } else {
+            consecutive_no_progress += 1;
+        }
+        if consecutive_no_progress > options.max_consecutive_retries
+            || total_attempts >= options.max_total_attempts
+        {
+            return Err(err);
+        }
+        let delay = retry_backoff_delay(
+            options.base_backoff,
+            consecutive_no_progress.saturating_sub(1),
+        );
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(DownloaderError::Cancelled),
+            _ = tokio::time::sleep(delay) => continue,
+        }
     }
 
-    on_progress(DownloadPhase::Verifying, downloaded, total_bytes);
+    let final_total = if expected_size > 0 {
+        expected_size
+    } else {
+        downloaded
+    };
+    on_progress(DownloadPhase::Verifying, downloaded, final_total);
     let computed = compute_sha256_cancellable(part_file.to_path_buf(), cancel.clone()).await?;
-    if let Err(err) = verify_digest_contract(filename, &computed, api_digest, expected_sha256) {
+    if let Err(err) = verify_digest_contract(filename, &computed, expected_sha256) {
         let _ = fs::remove_file(&part_file);
         return Err(err);
     }
@@ -985,7 +1154,7 @@ where
                 percent: (pct * 100.0).round() / 100.0,
             });
             let computed = compute_sha256_cancellable(dest.clone(), cancel.clone()).await?;
-            if verify_digest_contract(name, &computed, None, Some(sha)).is_ok() {
+            if verify_digest_contract(name, &computed, Some(sha)).is_ok() {
                 verified_bytes += size;
                 already_verified = true;
             } else {
@@ -1026,7 +1195,6 @@ where
             name,
             size,
             Some(sha),
-            None,
             cancel,
             |phase, done, _| {
                 let agg = completed_base + done;
@@ -1084,7 +1252,7 @@ where
             percent: 0.0,
         });
         let computed = compute_sha256_cancellable(dest.clone(), cancel.clone()).await?;
-        if verify_digest_contract(filename, &computed, None, Some(expected_sha)).is_ok() {
+        if verify_digest_contract(filename, &computed, Some(expected_sha)).is_ok() {
             on_progress(DownloadProgress {
                 target: DownloadTarget::LayoutModel,
                 stage: format!("Verified {filename}"),
@@ -1111,7 +1279,6 @@ where
         filename,
         expected_size,
         Some(expected_sha),
-        None,
         cancel,
         |phase, done, total| {
             let pct = if total > 0 {
@@ -1299,7 +1466,8 @@ where
         backend,
         force,
         &runtimes_base_dir(),
-        None,
+        |name| llama_github_release_download_url(PINNED_LLAMA_BUILD, name),
+        pinned_runtime_size,
         |name| pinned_runtime_hash(name).map(str::to_string),
         validate_runtime_binary,
         cancel,
@@ -1309,12 +1477,13 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn ensure_runtime_in_dir<F, FHash>(
+pub(crate) async fn ensure_runtime_in_dir<F, FUrl, FSize, FHash>(
     client: &reqwest::Client,
     backend: BackendKind,
     force: bool,
     base_dir: &Path,
-    api_url: Option<&str>,
+    url_lookup: FUrl,
+    size_lookup: FSize,
     hash_lookup: FHash,
     validator: fn(&Path) -> Result<bool, DownloaderError>,
     cancel: &CancellationToken,
@@ -1322,6 +1491,8 @@ pub(crate) async fn ensure_runtime_in_dir<F, FHash>(
 ) -> Result<PathBuf, DownloaderError>
 where
     F: FnMut(DownloadProgress),
+    FUrl: Fn(&str) -> String,
+    FSize: Fn(&str) -> Option<u64>,
     FHash: Fn(&str) -> Option<String>,
 {
     let tag = PINNED_LLAMA_BUILD;
@@ -1362,32 +1533,21 @@ where
     }
 
     let required_names = resolve_asset_names(backend, tag);
-    let assets = fetch_release_assets_metadata(client, api_url, cancel).await?;
     let downloads_dir = base_dir.join("downloads");
     let mut selected = Vec::with_capacity(required_names.len());
     let mut total_bytes = 0u64;
     let mut existing_part_bytes = 0u64;
     for name in &required_names {
-        let info = assets.get(name).ok_or_else(|| {
-            DownloaderError::Network(format!(
-                "Required asset '{name}' missing from release {tag}"
-            ))
-        })?;
-        let effective_size = if info.size > 0 {
-            info.size
-        } else {
-            pinned_runtime_size(name).unwrap_or(0)
-        };
+        let url = url_lookup(name);
+        let effective_size = size_lookup(name).unwrap_or(0);
         total_bytes = total_bytes.saturating_add(effective_size);
-        let dest_archive = downloads_dir.join(&info.name);
+        let dest_archive = downloads_dir.join(name);
         existing_part_bytes = existing_part_bytes.saturating_add(valid_part_bytes(
             &dest_archive,
-            &info.name,
+            name,
             effective_size,
         ));
-        let mut asset_info = info.clone();
-        asset_info.size = effective_size;
-        selected.push(asset_info);
+        selected.push((name.clone(), url, effective_size));
     }
 
     let staging_dir = base_dir.join(format!(
@@ -1403,17 +1563,16 @@ where
 
     let mut downloaded_archives = Vec::new();
     let mut done_base = 0u64;
-    for asset in &selected {
-        let dest_archive = downloads_dir.join(&asset.name);
-        let pinned = hash_lookup(&asset.name);
+    for (asset_name, asset_url, asset_size) in &selected {
+        let dest_archive = downloads_dir.join(asset_name);
+        let pinned = hash_lookup(asset_name);
         let placed = download_file_resumable(
             client,
-            &asset.download_url,
+            asset_url,
             &dest_archive,
-            &asset.name,
-            asset.size,
+            asset_name,
+            *asset_size,
             pinned.as_deref(),
-            asset.digest.as_deref(),
             cancel,
             |phase, done, _| {
                 let agg = done_base + done;
@@ -1423,13 +1582,13 @@ where
                     0.0
                 };
                 let stage = match phase {
-                    DownloadPhase::Downloading => format!("Downloading {}", asset.name),
-                    DownloadPhase::Verifying => format!("Verifying {} (SHA-256)...", asset.name),
+                    DownloadPhase::Downloading => format!("Downloading {asset_name}"),
+                    DownloadPhase::Verifying => format!("Verifying {asset_name} (SHA-256)..."),
                 };
                 on_progress(DownloadProgress {
                     target: DownloadTarget::Runtime,
                     stage,
-                    current_file: asset.name.clone(),
+                    current_file: asset_name.clone(),
                     bytes_downloaded: agg,
                     total_bytes,
                     percent: (pct * 100.0).round() / 100.0,
@@ -1437,7 +1596,7 @@ where
             },
         )
         .await?;
-        done_base += asset.size;
+        done_base += *asset_size;
         downloaded_archives.push(placed);
     }
 
@@ -1540,20 +1699,13 @@ mod tests {
 
     #[test]
     fn fail_closed_digest_verification_catches_missing_and_mismatch() {
-        let missing = verify_digest_contract("foo.zip", "abc", None, None);
+        let missing = verify_digest_contract("foo.zip", "abc", None);
         assert!(matches!(missing, Err(DownloaderError::Integrity { .. })));
 
-        let mismatch = verify_digest_contract("foo.zip", "abc", Some("sha256:def"), None);
+        let mismatch = verify_digest_contract("foo.zip", "abc", Some("def"));
         assert!(matches!(mismatch, Err(DownloaderError::Integrity { .. })));
 
-        let cross_mismatch =
-            verify_digest_contract("foo.zip", "aaa", Some("sha256:aaa"), Some("bbb"));
-        assert!(matches!(
-            cross_mismatch,
-            Err(DownloaderError::Integrity { .. })
-        ));
-
-        let ok = verify_digest_contract("foo.zip", "AAA", Some("sha256:aaa"), Some("aaa"));
+        let ok = verify_digest_contract("foo.zip", "AAA", Some("aaa"));
         assert!(ok.is_ok());
     }
 
@@ -1624,7 +1776,6 @@ mod tests {
             "artifact.bin",
             payload.len() as u64,
             Some(&expected_sha),
-            None,
             &cancel,
             |_, _, _| {},
         )
@@ -1664,7 +1815,6 @@ mod tests {
             &dest,
             "stalled.bin",
             20,
-            None,
             None,
             Duration::from_millis(150),
             &cancel,
@@ -1965,57 +2115,39 @@ mod tests {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let asset_name = resolve_asset_names(backend, tag).remove(0);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let api_hits = Arc::new(AtomicUsize::new(0));
-        let api_hits_srv = Arc::clone(&api_hits);
+        let dl_hits = Arc::new(AtomicUsize::new(0));
+        let dl_hits_srv = Arc::clone(&dl_hits);
         let zip_bytes_srv = zip_buf.clone();
-        let asset_name_srv = asset_name.clone();
-        let sha_srv = zip_sha.clone();
 
         let srv = tokio::spawn(async move {
-            for _ in 0..2 {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("GET /release") {
-                    api_hits_srv.fetch_add(1, Ordering::SeqCst);
-                    let body = serde_json::json!({
-                        "assets": [{
-                            "name": asset_name_srv,
-                            "browser_download_url": format!("http://{addr}/dl.zip"),
-                            "size": zip_bytes_srv.len(),
-                            "digest": format!("sha256:{sha_srv}"),
-                        }]
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    sock.write_all(resp.as_bytes()).await.unwrap();
-                } else if req.starts_with("GET /dl.zip") {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        zip_bytes_srv.len()
-                    );
-                    sock.write_all(hdr.as_bytes()).await.unwrap();
-                    sock.write_all(&zip_bytes_srv).await.unwrap();
-                }
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /dl.zip") {
+                dl_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    zip_bytes_srv.len()
+                );
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(&zip_bytes_srv).await.unwrap();
             }
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let cancel = CancellationToken::new();
-        let api_url = format!("http://{addr}/release");
+        let dl_url = format!("http://{addr}/dl.zip");
+        let zip_len = zip_buf.len() as u64;
         let always_ok = |_: &Path| Ok(true);
 
+        let url_lookup = move |_: &str| dl_url.clone();
+        let size_lookup = move |_: &str| Some(zip_len);
         let pin_lookup = move |_: &str| Some(zip_sha.clone());
 
         // force = false uses installed fast-path without hitting HTTP
@@ -2024,7 +2156,8 @@ mod tests {
             backend,
             false,
             base_dir,
-            Some(&api_url),
+            &url_lookup,
+            &size_lookup,
             &pin_lookup,
             always_ok,
             &cancel,
@@ -2032,7 +2165,7 @@ mod tests {
         )
         .await
         .expect("fast path");
-        assert_eq!(api_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(dl_hits.load(Ordering::SeqCst), 0);
         assert_eq!(fs::read(&p_fast).unwrap(), b"old");
 
         // force = true bypasses fast-path and installs new runtime
@@ -2041,7 +2174,8 @@ mod tests {
             backend,
             true,
             base_dir,
-            Some(&api_url),
+            &url_lookup,
+            &size_lookup,
             &pin_lookup,
             always_ok,
             &cancel,
@@ -2049,7 +2183,7 @@ mod tests {
         )
         .await
         .expect("forced reinstall");
-        assert_eq!(api_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(dl_hits.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read(&p_forced).unwrap(), b"new-runtime-binary");
         srv.abort();
     }
@@ -2098,7 +2232,7 @@ mod tests {
             cancel_trigger.cancel();
         });
 
-        let api_url = format!("http://{addr}/release");
+        let dl_url = format!("http://{addr}/cpu.zip");
         let start = std::time::Instant::now();
         let res = tokio::time::timeout(
             Duration::from_secs(1),
@@ -2107,7 +2241,8 @@ mod tests {
                 BackendKind::Cpu,
                 true,
                 dir.path(),
-                Some(&api_url),
+                move |_| dl_url.clone(),
+                |_| Some(1024),
                 |_| None,
                 |_| Ok(true),
                 &cancel,
@@ -2120,7 +2255,7 @@ mod tests {
         let _ = canceller.await;
         srv.abort();
 
-        let inner = res.expect("metadata fetch did not abort within 1s on cancel");
+        let inner = res.expect("stalled download did not abort within 1s on cancel");
         assert!(
             matches!(inner, Err(DownloaderError::Cancelled)),
             "expected Cancelled, got {inner:?}"
@@ -2153,17 +2288,11 @@ mod tests {
     }
 
     #[test]
-    fn verify_digest_contract_fails_closed_without_pin_and_requires_sha256_prefix() {
-        let tofu_attempt = verify_digest_contract("foo.zip", "aaa", Some("sha256:aaa"), None);
+    fn verify_digest_contract_fails_closed_without_pin() {
+        let tofu_attempt = verify_digest_contract("foo.zip", "aaa", None);
         assert!(
             matches!(tofu_attempt, Err(DownloaderError::Integrity { .. })),
             "must fail closed when pinned_hex is None, got {tofu_attempt:?}"
-        );
-
-        let bad_prefix = verify_digest_contract("foo.zip", "aaa", Some("md5:aaa"), Some("aaa"));
-        assert!(
-            matches!(bad_prefix, Err(DownloaderError::Integrity { .. })),
-            "must reject API digest without sha256: prefix, got {bad_prefix:?}"
         );
     }
 
@@ -2193,7 +2322,6 @@ mod tests {
             "mismatch.bin",
             20,
             Some("0000000000000000000000000000000000000000000000000000000000000000"),
-            None,
             Duration::from_secs(2),
             &cancel,
             |_, _, _| {},
@@ -2218,15 +2346,18 @@ mod tests {
         });
         let dest2 = dir.path().join("early.bin");
         let part2 = dir.path().join("early.bin.part");
-        let err2 = download_file_resumable_with_stall_timeout(
+        let err2 = download_file_resumable_with_options(
             &client,
             &format!("http://{addr2}/early.bin"),
             &dest2,
             "early.bin",
             20,
             Some("0000000000000000000000000000000000000000000000000000000000000000"),
-            None,
-            Duration::from_secs(2),
+            DownloadRetryOptions {
+                stall_timeout: Duration::from_secs(2),
+                base_backoff: Duration::from_millis(5),
+                ..DownloadRetryOptions::default()
+            },
             &cancel,
             |_, _, _| {},
         )
@@ -2257,7 +2388,6 @@ mod tests {
             "oversize.bin",
             10,
             Some("0000000000000000000000000000000000000000000000000000000000000000"),
-            None,
             Duration::from_secs(2),
             &cancel,
             |_, _, _| {},
@@ -2319,7 +2449,6 @@ mod tests {
             "r416.bin",
             payload.len() as u64,
             Some(&expected_sha),
-            None,
             &cancel,
             |_, _, _| {},
         )
@@ -2368,42 +2497,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let llama_zip_srv = llama_zip.clone();
         let cudart_zip_srv = cudart_zip.clone();
-        let llama_name_srv = llama_name.clone();
-        let cudart_name_srv = cudart_name.clone();
-        let llama_sha_srv = llama_sha.clone();
-        let cudart_sha_srv = cudart_sha.clone();
+        let llama_len = llama_zip.len() as u64;
+        let cudart_len = cudart_zip.len() as u64;
 
         let srv = tokio::spawn(async move {
-            for _ in 0..3 {
+            for _ in 0..2 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = [0u8; 2048];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("GET /release") {
-                    let body = serde_json::json!({
-                        "assets": [
-                            {
-                                "name": llama_name_srv,
-                                "browser_download_url": format!("http://{addr}/llama.zip"),
-                                "size": llama_zip_srv.len(),
-                                "digest": format!("sha256:{llama_sha_srv}"),
-                            },
-                            {
-                                "name": cudart_name_srv,
-                                "browser_download_url": format!("http://{addr}/cudart.zip"),
-                                "size": cudart_zip_srv.len(),
-                                "digest": format!("sha256:{cudart_sha_srv}"),
-                            }
-                        ]
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    sock.write_all(resp.as_bytes()).await.unwrap();
-                } else if req.starts_with("GET /llama.zip") {
+                if req.starts_with("GET /llama.zip") {
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         llama_zip_srv.len()
@@ -2423,7 +2526,25 @@ mod tests {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let cancel = CancellationToken::new();
-        let api_url = format!("http://{addr}/release");
+        let llama_name_url = llama_name.clone();
+        let llama_name_sz = llama_name.clone();
+        let cudart_name_sz = cudart_name.clone();
+        let url_lookup = move |name: &str| {
+            if name == llama_name_url {
+                format!("http://{addr}/llama.zip")
+            } else {
+                format!("http://{addr}/cudart.zip")
+            }
+        };
+        let size_lookup = move |name: &str| {
+            if name == llama_name_sz {
+                Some(llama_len)
+            } else if name == cudart_name_sz {
+                Some(cudart_len)
+            } else {
+                None
+            }
+        };
         let pin_lookup = move |name: &str| {
             if name == llama_name {
                 Some(llama_sha.clone())
@@ -2439,7 +2560,8 @@ mod tests {
             BackendKind::Cuda,
             true,
             base_dir,
-            Some(&api_url),
+            url_lookup,
+            size_lookup,
             pin_lookup,
             |_| Ok(true),
             &cancel,
@@ -2552,55 +2674,34 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let asset_name_srv = asset_name.clone();
         let tiny_zip_srv = tiny_zip.clone();
-        let tiny_sha_srv = tiny_sha.clone();
 
         let srv = tokio::spawn(async move {
-            for _ in 0..2 {
-                let (mut sock, _) = listener.accept().await.unwrap();
-                let mut buf = [0u8; 2048];
-                let n = sock.read(&mut buf).await.unwrap();
-                let req = String::from_utf8_lossy(&buf[..n]);
-                if req.starts_with("GET /release") {
-                    let body = serde_json::json!({
-                        "assets": [
-                            {
-                                "name": asset_name_srv,
-                                "browser_download_url": format!("http://{addr}/cpu.zip"),
-                                "size": 0,
-                                "digest": format!("sha256:{tiny_sha_srv}"),
-                            }
-                        ]
-                    })
-                    .to_string();
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    sock.write_all(resp.as_bytes()).await.unwrap();
-                } else if req.starts_with("GET /cpu.zip") {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        tiny_zip_srv.len()
-                    );
-                    sock.write_all(hdr.as_bytes()).await.unwrap();
-                    sock.write_all(&tiny_zip_srv).await.unwrap();
-                }
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if req.starts_with("GET /cpu.zip") {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    tiny_zip_srv.len()
+                );
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(&tiny_zip_srv).await.unwrap();
             }
         });
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let cancel = CancellationToken::new();
-        let api_url = format!("http://{addr}/release");
+        let dl_url = format!("http://{addr}/cpu.zip");
         let mut observed_totals = Vec::new();
         let err = ensure_runtime_in_dir(
             &client,
             BackendKind::Cpu,
             true,
             base_dir,
-            Some(&api_url),
+            move |_| dl_url.clone(),
+            pinned_runtime_size,
             |name| (name == asset_name).then(|| tiny_sha.clone()),
             |_| Ok(true),
             &cancel,
@@ -2611,8 +2712,8 @@ mod tests {
 
         srv.await.unwrap();
         assert!(
-            matches!(err, DownloaderError::Network(ref msg) if msg.contains("Download ended early")),
-            "expected early-EOF error enforcing pinned fallback size, got {err:?}"
+            matches!(err, DownloaderError::Network(_)),
+            "expected Network error enforcing pinned size, got {err:?}"
         );
         assert!(observed_totals.contains(&pinned_size));
     }
@@ -2694,5 +2795,385 @@ mod tests {
         assert_eq!(fs::read(&placed).unwrap(), payload);
         assert!(!legacy_v3.exists());
         assert!(!legacy_v3_bak.exists());
+    }
+
+    #[test]
+    fn parse_retry_after_and_ietf_ratelimit_headers_handles_delta_httpdate_and_multi_policy() {
+        use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+        use std::time::UNIX_EPOCH;
+
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000); // Tue, 14 Nov 2023 22:13:20 GMT
+
+        // Delta-seconds
+        assert_eq!(
+            parse_retry_after_header("12", now),
+            Some(Duration::from_secs(12))
+        );
+        assert_eq!(
+            parse_retry_after_header(" 0 ", now),
+            Some(Duration::from_secs(0))
+        );
+        assert_eq!(parse_retry_after_header("not-a-date", now), None);
+        assert_eq!(parse_retry_after_header("", now), None);
+
+        // RFC 9110 IMF-fixdate: future, past, invalid calendar date
+        assert_eq!(
+            parse_retry_after_header("Tue, 14 Nov 2023 22:13:45 GMT", now),
+            Some(Duration::from_secs(25))
+        );
+        assert_eq!(
+            parse_retry_after_header("Tue, 14 Nov 2023 22:13:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after_header("Tue, 31 Feb 2023 22:13:00 GMT", now),
+            None
+        );
+
+        // IETF RateLimit multi-policy: prefer max t among exhausted (r=0) entries
+        let mut headers = HeaderMap::new();
+        headers.append(
+            "ratelimit",
+            HeaderValue::from_static("\"burst\";r=0;t=15, \"daily\";r=50;t=90"),
+        );
+        headers.append("ratelimit", HeaderValue::from_static("\"ip\";r=0;t=22"));
+        assert_eq!(
+            parse_ietf_ratelimit_reset(&headers),
+            Some(Duration::from_secs(22))
+        );
+
+        // Fallback to max t across all entries when none have r=0
+        let mut non_exhausted = HeaderMap::new();
+        non_exhausted.append(
+            "ratelimit",
+            HeaderValue::from_static("\"a\";r=4;t=7, \"b\";r=2;t=19"),
+        );
+        assert_eq!(
+            parse_ietf_ratelimit_reset(&non_exhausted),
+            Some(Duration::from_secs(19))
+        );
+
+        // Retry-After takes precedence over RateLimit
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("5"));
+        assert_eq!(
+            extract_server_retry_delay(&headers, now),
+            Some(Duration::from_secs(5))
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_download_retries_429_and_503_and_fails_fast_above_60s_cap() {
+        let payload = b"recovered-after-429-and-503";
+        let expected_sha: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // 1. 429 with Retry-After: 0
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await.unwrap();
+            s1.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+
+            // 2. 503 with short backoff
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await.unwrap();
+            s2.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+
+            // 3. 200 OK
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = s3.read(&mut buf).await.unwrap();
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            s3.write_all(hdr.as_bytes()).await.unwrap();
+            s3.write_all(payload).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("retry_ok.bin");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let opts = DownloadRetryOptions {
+            stall_timeout: Duration::from_secs(2),
+            base_backoff: Duration::from_millis(5),
+            ..DownloadRetryOptions::default()
+        };
+
+        let placed = download_file_resumable_with_options(
+            &client,
+            &format!("http://{addr}/retry_ok.bin"),
+            &dest,
+            "retry_ok.bin",
+            payload.len() as u64,
+            Some(&expected_sha),
+            opts,
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .expect("should recover from 429 and 503");
+
+        srv.await.unwrap();
+        assert_eq!(fs::read(placed).unwrap(), payload);
+
+        // Retry-After > 60s fails fast immediately without sleeping
+        let listener_cap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_cap = listener_cap.local_addr().unwrap();
+        let srv_cap = tokio::spawn(async move {
+            let (mut s, _) = listener_cap.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await.unwrap();
+            s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let start = std::time::Instant::now();
+        let err = download_file_resumable_with_options(
+            &client,
+            &format!("http://{addr_cap}/cap.bin"),
+            &dir.path().join("cap.bin"),
+            "cap.bin",
+            10,
+            Some(&expected_sha),
+            opts,
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        srv_cap.await.unwrap();
+        assert!(
+            matches!(err, DownloaderError::Network(ref msg) if msg.contains("Rate limited; retry in 120s")),
+            "expected fast-fail rate limit error, got {err:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn resumable_download_resumes_midstream_disconnect_and_early_eof_via_canonical_url() {
+        let payload = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let expected_sha: String = Sha256::digest(payload)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_srv = std::sync::Arc::clone(&seen_paths);
+
+        let srv = tokio::spawn(async move {
+            // Attempt 1: 302 redirect to signed CDN URL -> sends 10 bytes then drops (early EOF)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s1.read(&mut buf).await.unwrap();
+            let req1 = String::from_utf8_lossy(&buf[..n]).to_string();
+            seen_srv
+                .lock()
+                .unwrap()
+                .push(req1.lines().next().unwrap_or("").to_string());
+            let redir = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{addr}/signed-cdn-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            s1.write_all(redir.as_bytes()).await.unwrap();
+
+            let (mut s1_cdn, _) = listener.accept().await.unwrap();
+            let n = s1_cdn.read(&mut buf).await.unwrap();
+            let req1_cdn = String::from_utf8_lossy(&buf[..n]).to_string();
+            seen_srv
+                .lock()
+                .unwrap()
+                .push(req1_cdn.lines().next().unwrap_or("").to_string());
+            let p1 = &payload[..10];
+            let r1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            s1_cdn.write_all(r1.as_bytes()).await.unwrap();
+            s1_cdn.write_all(p1).await.unwrap();
+            drop(s1_cdn);
+
+            // Attempt 2: MUST hit canonical URL (NOT /signed-cdn-1) with Range: bytes=10-
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let n = s2.read(&mut buf).await.unwrap();
+            let req2 = String::from_utf8_lossy(&buf[..n]).to_string();
+            seen_srv
+                .lock()
+                .unwrap()
+                .push(req2.lines().next().unwrap_or("").to_string());
+            assert!(
+                req2.to_ascii_lowercase().contains("range: bytes=10-"),
+                "expected Range: bytes=10-, got {req2}"
+            );
+            let p2 = &payload[10..20];
+            let r2 = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len(),
+                p2.len()
+            );
+            s2.write_all(r2.as_bytes()).await.unwrap();
+            s2.write_all(p2).await.unwrap();
+            drop(s2);
+
+            // Attempt 3: MUST hit canonical URL with Range: bytes=20- and complete
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let n = s3.read(&mut buf).await.unwrap();
+            let req3 = String::from_utf8_lossy(&buf[..n]).to_string();
+            seen_srv
+                .lock()
+                .unwrap()
+                .push(req3.lines().next().unwrap_or("").to_string());
+            assert!(
+                req3.to_ascii_lowercase().contains("range: bytes=20-"),
+                "expected Range: bytes=20-, got {req3}"
+            );
+            let p3 = &payload[20..];
+            let r3 = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 20-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len() - 1,
+                payload.len(),
+                p3.len()
+            );
+            s3.write_all(r3.as_bytes()).await.unwrap();
+            s3.write_all(p3).await.unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("canonical.bin");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let opts = DownloadRetryOptions {
+            stall_timeout: Duration::from_secs(2),
+            base_backoff: Duration::from_millis(5),
+            ..DownloadRetryOptions::default()
+        };
+
+        let placed = download_file_resumable_with_options(
+            &client,
+            &format!("http://{addr}/canonical.bin"),
+            &dest,
+            "canonical.bin",
+            payload.len() as u64,
+            Some(&expected_sha),
+            opts,
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .expect("resumable download should complete across midstream disconnect and early EOF");
+
+        srv.await.unwrap();
+        assert_eq!(fs::read(placed).unwrap(), payload);
+        let paths = seen_paths.lock().unwrap().clone();
+        assert_eq!(paths[0], "GET /canonical.bin HTTP/1.1");
+        assert_eq!(paths[1], "GET /signed-cdn-1 HTTP/1.1");
+        assert_eq!(paths[2], "GET /canonical.bin HTTP/1.1");
+        assert_eq!(paths[3], "GET /canonical.bin HTTP/1.1");
+    }
+
+    #[tokio::test]
+    async fn resumable_download_bounds_zero_progress_early_eof_loop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let opts = DownloadRetryOptions {
+            stall_timeout: Duration::from_secs(2),
+            base_backoff: Duration::from_millis(5),
+            ..DownloadRetryOptions::default()
+        };
+
+        let err = download_file_resumable_with_options(
+            &client,
+            &format!("http://{addr}/empty.bin"),
+            &dir.path().join("empty.bin"),
+            "empty.bin",
+            50,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            opts,
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+
+        srv.abort();
+        assert!(matches!(err, DownloaderError::Network(_)));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            MAX_DOWNLOAD_CONSECUTIVE_RETRIES + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn resumable_download_aborts_retry_sleep_immediately_on_cancel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            s.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let dir = tempdir().unwrap();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.cancel();
+        });
+
+        let start = std::time::Instant::now();
+        let err = download_file_resumable_with_options(
+            &client,
+            &format!("http://{addr}/sleep.bin"),
+            &dir.path().join("sleep.bin"),
+            "sleep.bin",
+            10,
+            Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            DownloadRetryOptions::default(),
+            &cancel,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        srv.await.unwrap();
+        assert!(matches!(err, DownloaderError::Cancelled));
+        assert!(elapsed < Duration::from_secs(2));
     }
 }

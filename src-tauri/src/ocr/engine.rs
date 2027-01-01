@@ -130,6 +130,16 @@ impl JobConfig {
     }
 }
 
+const MIN_RETRY_HEADROOM_SECS: f64 = 10.0;
+const TRUNCATION_BANNER: &str = "\n\n[...output truncated at token limit...]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PostprocessedText {
+    text: String,
+    truncated: bool,
+    loop_trimmed: bool,
+}
+
 fn sampling_for_prompt(prompt: &str) -> SamplingOptions {
     if prompt == "Formula Recognition:" {
         SamplingOptions {
@@ -152,15 +162,156 @@ fn sampling_for_prompt(prompt: &str) -> SamplingOptions {
     }
 }
 
-fn postprocess_text(raw: &str, raw_truncated: bool, is_table: bool) -> (String, bool) {
+fn retry_sampling_for_prompt(prompt: &str) -> SamplingOptions {
+    if prompt == "Formula Recognition:" {
+        SamplingOptions {
+            temperature: Some(0.2),
+            repeat_penalty: Some(1.15),
+            dry_multiplier: Some(0.3),
+            dry_base: Some(1.75),
+            dry_allowed_length: Some(4),
+            dry_penalty_last_n: Some(256),
+        }
+    } else if matches!(
+        prompt,
+        "OCR:" | "Table Recognition:" | "Chart Recognition:" | "Seal Recognition:"
+    ) {
+        SamplingOptions {
+            temperature: Some(0.2),
+            repeat_penalty: Some(1.05),
+            dry_multiplier: Some(0.8),
+            dry_base: Some(1.75),
+            dry_allowed_length: Some(2),
+            dry_penalty_last_n: Some(512),
+        }
+    } else {
+        SamplingOptions {
+            temperature: Some(0.2),
+            ..Default::default()
+        }
+    }
+}
+
+fn content_char_len(text: &str) -> usize {
+    text.strip_suffix(TRUNCATION_BANNER)
+        .unwrap_or(text)
+        .trim()
+        .chars()
+        .count()
+}
+
+fn should_prefer_retry(pp1: &PostprocessedText, pp2: &PostprocessedText) -> bool {
+    let len1 = content_char_len(&pp1.text);
+    let len2 = content_char_len(&pp2.text);
+    if len2 == 0 {
+        return false;
+    }
+    if !pp2.loop_trimmed {
+        len1 == 0 || len2 * 2 >= len1
+    } else {
+        len2 > len1
+    }
+}
+
+fn postprocess_text(raw: &str, raw_truncated: bool, is_table: bool) -> PostprocessedText {
     let (trimmed, loop_trimmed) = trim_repetition_loop(raw, raw_truncated);
     let truncated = raw_truncated || loop_trimmed;
-    let final_text = if is_table || has_otsl_tags(&trimmed) {
+    let text = if is_table || has_otsl_tags(&trimmed) {
         convert_otsl_to_html(&trimmed)
     } else {
         trimmed
     };
-    (final_text, truncated)
+    PostprocessedText {
+        text,
+        truncated,
+        loop_trimmed,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_with_loop_retry(
+    vlm: &VlmClient,
+    endpoint: &str,
+    image_data_url: &str,
+    prompt: &str,
+    is_table: bool,
+    max_tokens: u32,
+    timeout_secs: f64,
+    max_retries: u32,
+    page_deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<(PostprocessedText, f64, Option<u64>), VlmError> {
+    let sampling = sampling_for_prompt(prompt);
+    let rem1 = page_deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64();
+    let attempt1_timeout = timeout_secs.min(rem1.max(1.0));
+    let t1 = Instant::now();
+    let comp1 = vlm
+        .complete(
+            endpoint,
+            image_data_url,
+            prompt,
+            max_tokens,
+            attempt1_timeout,
+            max_retries,
+            &sampling,
+            cancel,
+        )
+        .await?;
+    let attempt1_elapsed = t1.elapsed().as_secs_f64();
+    let pp1 = postprocess_text(&comp1.text, comp1.truncated, is_table);
+    let mut total_latency = comp1.latency_secs;
+    let mut total_tokens = comp1.completion_tokens;
+
+    let remaining = page_deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64();
+    if pp1.loop_trimmed
+        && !cancel.is_cancelled()
+        && remaining >= MIN_RETRY_HEADROOM_SECS
+        && remaining >= attempt1_elapsed
+    {
+        let retry_sampling = retry_sampling_for_prompt(prompt);
+        let retry_timeout = timeout_secs.min(remaining);
+        match vlm
+            .complete(
+                endpoint,
+                image_data_url,
+                prompt,
+                max_tokens,
+                retry_timeout,
+                max_retries,
+                &retry_sampling,
+                cancel,
+            )
+            .await
+        {
+            Ok(comp2) => {
+                total_latency += comp2.latency_secs;
+                total_tokens = match (total_tokens, comp2.completion_tokens) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let pp2 = postprocess_text(&comp2.text, comp2.truncated, is_table);
+                if should_prefer_retry(&pp1, &pp2) {
+                    return Ok((pp2, total_latency, total_tokens));
+                }
+            }
+            Err(err @ (VlmError::Cancelled | VlmError::ServerOffline(_))) => {
+                return Err(err);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Repetition-loop auto-retry failed; keeping attempt 1 output: {err}"
+                );
+            }
+        }
+    }
+
+    Ok((pp1, total_latency, total_tokens))
 }
 
 #[derive(Clone)]
@@ -638,39 +789,33 @@ impl OcrEngine {
                                             };
 
                                         let prompt = prompt_for_label(&rbox.label);
-                                        let sampling = sampling_for_prompt(prompt);
-                                        match self
-                                            .vlm
-                                            .complete(
-                                                &endpoint,
-                                                &reg_b64,
-                                                prompt,
-                                                max_tokens,
-                                                reg_timeout,
-                                                max_retries,
-                                                &sampling,
-                                                cancel,
-                                            )
-                                            .await
+                                        let is_tbl = rbox.label == "table";
+                                        match complete_with_loop_retry(
+                                            &self.vlm,
+                                            &endpoint,
+                                            &reg_b64,
+                                            prompt,
+                                            is_tbl,
+                                            max_tokens,
+                                            reg_timeout,
+                                            max_retries,
+                                            page_deadline,
+                                            cancel,
+                                        )
+                                        .await
                                         {
-                                            Ok(comp) => {
-                                                total_tokens += comp.completion_tokens.unwrap_or(0);
-                                                let is_tbl = rbox.label == "table";
-                                                let (clean_md, trunc) = postprocess_text(
-                                                    &comp.text,
-                                                    comp.truncated,
-                                                    is_tbl,
-                                                );
+                                            Ok((pp, latency, tokens)) => {
+                                                total_tokens += tokens.unwrap_or(0);
                                                 region_results.push(RegionResult {
                                                     box_info: rbox.clone(),
-                                                    markdown: clean_md,
-                                                    latency: comp.latency_secs,
-                                                    status: if trunc {
+                                                    markdown: pp.text,
+                                                    latency,
+                                                    status: if pp.truncated {
                                                         RegionStatus::Partial
                                                     } else {
                                                         RegionStatus::Success
                                                     },
-                                                    truncated: trunc,
+                                                    truncated: pp.truncated,
                                                     error: None,
                                                 });
                                             }
@@ -853,39 +998,36 @@ impl OcrEngine {
 
                     if let Some(ref b64) = encoded_b64 {
                         let prompt = config.prompt_mode.preset_prompt();
-                        let sampling = sampling_for_prompt(prompt);
-                        match self
-                            .vlm
-                            .complete(
-                                &endpoint,
-                                b64,
-                                prompt,
-                                max_tokens,
-                                timeout_secs,
-                                max_retries,
-                                &sampling,
-                                cancel,
-                            )
-                            .await
+                        let page_budget_secs = (timeout_secs * 2.0).min(600.0);
+                        let page_deadline =
+                            Instant::now() + Duration::from_secs_f64(page_budget_secs);
+                        match complete_with_loop_retry(
+                            &self.vlm,
+                            &endpoint,
+                            b64,
+                            prompt,
+                            config.prompt_mode == PromptMode::Table,
+                            max_tokens,
+                            timeout_secs,
+                            max_retries,
+                            page_deadline,
+                            cancel,
+                        )
+                        .await
                         {
-                            Ok(comp) => {
-                                let (clean_md, trunc) = postprocess_text(
-                                    &comp.text,
-                                    comp.truncated,
-                                    config.prompt_mode == PromptMode::Table,
-                                );
+                            Ok((pp, latency, tokens)) => {
                                 page_res = Some(PageResult {
                                     page_num: page.page_num,
-                                    markdown: clean_md,
-                                    latency: comp.latency_secs,
-                                    status: if trunc {
+                                    markdown: pp.text,
+                                    latency,
+                                    status: if pp.truncated {
                                         JobStatus::Partial
                                     } else {
                                         JobStatus::Success
                                     },
                                     error: None,
-                                    truncated: trunc,
-                                    tokens: comp.completion_tokens,
+                                    truncated: pp.truncated,
+                                    tokens,
                                 });
                             }
                             Err(VlmError::Cancelled) => {
@@ -1708,5 +1850,275 @@ mod tests {
             2,
             "LayoutError::CorruptModel during detect must invalidate layout cache"
         );
+    }
+
+    #[test]
+    fn retry_sampling_and_selection_rules_enforce_non_regression() {
+        let formula = retry_sampling_for_prompt("Formula Recognition:");
+        assert_eq!(formula.temperature, Some(0.2));
+        assert_eq!(formula.repeat_penalty, Some(1.15));
+        assert_eq!(formula.dry_multiplier, Some(0.3));
+        assert_eq!(formula.dry_base, Some(1.75));
+        assert_eq!(formula.dry_allowed_length, Some(4));
+        assert_eq!(formula.dry_penalty_last_n, Some(256));
+
+        for prompt in [
+            "OCR:",
+            "Table Recognition:",
+            "Chart Recognition:",
+            "Seal Recognition:",
+        ] {
+            let s = retry_sampling_for_prompt(prompt);
+            assert_eq!(s.temperature, Some(0.2));
+            assert_eq!(s.repeat_penalty, Some(1.05));
+            assert_eq!(s.dry_multiplier, Some(0.8));
+            assert_eq!(s.dry_base, Some(1.75));
+            assert_eq!(s.dry_allowed_length, Some(2));
+            assert_eq!(s.dry_penalty_last_n, Some(512));
+        }
+
+        let pp1 = PostprocessedText {
+            text: "abcdefghij".to_string(),
+            truncated: true,
+            loop_trimmed: true,
+        };
+        let empty = PostprocessedText {
+            text: "   ".to_string(),
+            truncated: false,
+            loop_trimmed: false,
+        };
+        assert!(!should_prefer_retry(&pp1, &empty));
+
+        let collapsed = PostprocessedText {
+            text: "abcd".to_string(),
+            truncated: false,
+            loop_trimmed: false,
+        };
+        assert!(!should_prefer_retry(&pp1, &collapsed));
+
+        let clean_half = PostprocessedText {
+            text: "abcde".to_string(),
+            truncated: false,
+            loop_trimmed: false,
+        };
+        assert!(should_prefer_retry(&pp1, &clean_half));
+
+        let looped_shorter = PostprocessedText {
+            text: "abcdefghij".to_string(),
+            truncated: true,
+            loop_trimmed: true,
+        };
+        assert!(!should_prefer_retry(&pp1, &looped_shorter));
+
+        let looped_longer = PostprocessedText {
+            text: "abcdefghijk".to_string(),
+            truncated: true,
+            loop_trimmed: true,
+        };
+        assert!(should_prefer_retry(&pp1, &looped_longer));
+
+        let pp1_empty = PostprocessedText {
+            text: String::new(),
+            truncated: true,
+            loop_trimmed: true,
+        };
+        let clean_short = PostprocessedText {
+            text: "a".to_string(),
+            truncated: false,
+            loop_trimmed: false,
+        };
+        assert!(should_prefer_retry(&pp1_empty, &clean_short));
+    }
+
+    async fn spawn_mock_vlm_capture(
+        responses: Vec<(u16, String)>,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            let mut reqs = Vec::new();
+            for (code, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap();
+                reqs.push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+            reqs
+        });
+        (port, h)
+    }
+
+    #[tokio::test]
+    async fn loop_trimmed_triggers_single_retry_with_temperature_in_both_single_and_two_stage() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("page.png");
+        RgbImage::from_pixel(100, 100, Rgb([200, 200, 200]))
+            .save(&img_path)
+            .unwrap();
+
+        let looped_content = format!("Intro text. {}", "loop unit line. ".repeat(12));
+        let clean_content = "Intro text. Clean recovered content.";
+        let looped_body = serde_json::json!({
+            "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": looped_content}}],
+            "usage": {"completion_tokens": 50}
+        })
+        .to_string();
+        let clean_body = serde_json::json!({
+            "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": clean_content}}],
+            "usage": {"completion_tokens": 12}
+        })
+        .to_string();
+
+        // Single-stage
+        let (port1, srv1) =
+            spawn_mock_vlm_capture(vec![(200, looped_body.clone()), (200, clean_body.clone())])
+                .await;
+        let settings1 = AppSettings {
+            port: port1,
+            two_stage_layout: false,
+            timeout_secs: 30.0,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cfg1 = JobConfig::from_settings(&settings1);
+        let cancel = CancellationToken::new();
+        let engine1 = OcrEngine::with_overrides(VlmClient::new(0.01), None, None, None);
+        let res1 = engine1
+            .process_document(&img_path, &settings1, &cfg1, &cancel, |_, _, _| {})
+            .await;
+        let reqs1 = srv1.await.unwrap();
+        assert_eq!(reqs1.len(), 2);
+        assert!(reqs1[0].contains("\"temperature\":0.0"));
+        assert!(reqs1[1].contains("\"temperature\":0.2"));
+        assert_eq!(res1.status, JobStatus::Success);
+        assert_eq!(res1.markdown(), clean_content);
+        assert_eq!(res1.pages[0].tokens, Some(62));
+
+        // Two-stage
+        let (port2, srv2) =
+            spawn_mock_vlm_capture(vec![(200, looped_body), (200, clean_body)]).await;
+        let settings2 = AppSettings {
+            port: port2,
+            two_stage_layout: true,
+            timeout_secs: 30.0,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cfg2 = JobConfig::from_settings(&settings2);
+        let engine2 = OcrEngine::with_overrides(
+            VlmClient::new(0.01),
+            Some(Arc::new(MockLayout(vec![mock_text_box(
+                [10, 10, 80, 80],
+                0,
+            )]))),
+            None,
+            None,
+        );
+        let res2 = engine2
+            .process_document(&img_path, &settings2, &cfg2, &cancel, |_, _, _| {})
+            .await;
+        let reqs2 = srv2.await.unwrap();
+        assert_eq!(reqs2.len(), 2);
+        assert!(reqs2[0].contains("\"temperature\":0.0"));
+        assert!(reqs2[1].contains("\"temperature\":0.2"));
+        assert_eq!(res2.status, JobStatus::Success);
+        assert_eq!(res2.markdown(), clean_content);
+        assert_eq!(res2.pages[0].tokens, Some(62));
+    }
+
+    #[tokio::test]
+    async fn finish_reason_length_without_repetition_loop_does_not_retry() {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("page.png");
+        RgbImage::from_pixel(100, 100, Rgb([200, 200, 200]))
+            .save(&img_path)
+            .unwrap();
+
+        let body = serde_json::json!({
+            "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "Non-repeating long document cut cleanly at token limit."}}],
+            "usage": {"completion_tokens": 4096}
+        })
+        .to_string();
+        let (port, srv) = spawn_mock_vlm_capture(vec![(200, body)]).await;
+        let settings = AppSettings {
+            port,
+            two_stage_layout: false,
+            timeout_secs: 30.0,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cfg = JobConfig::from_settings(&settings);
+        let cancel = CancellationToken::new();
+        let engine = OcrEngine::with_overrides(VlmClient::new(0.01), None, None, None);
+        let res = engine
+            .process_document(&img_path, &settings, &cfg, &cancel, |_, _, _| {})
+            .await;
+        let reqs = srv.await.unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(res.status, JobStatus::Partial);
+        assert!(res.pages[0].truncated);
+    }
+
+    #[tokio::test]
+    async fn loop_retry_skipped_when_deadline_headroom_insufficient_and_keeps_attempt1_on_retry_error()
+     {
+        let dir = tempdir().unwrap();
+        let img_path = dir.path().join("page.png");
+        RgbImage::from_pixel(100, 100, Rgb([200, 200, 200]))
+            .save(&img_path)
+            .unwrap();
+
+        let looped_content = format!("Keep me. {}", "dup chunk. ".repeat(14));
+        let looped_body = serde_json::json!({
+            "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": looped_content}}],
+            "usage": {"completion_tokens": 30}
+        })
+        .to_string();
+
+        // 1. Insufficient deadline headroom: single-stage timeout=3.0 -> budget=6.0 < 10.0
+        let (port1, srv1) = spawn_mock_vlm_capture(vec![(200, looped_body.clone())]).await;
+        let settings1 = AppSettings {
+            port: port1,
+            two_stage_layout: false,
+            timeout_secs: 3.0,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cfg1 = JobConfig::from_settings(&settings1);
+        let cancel = CancellationToken::new();
+        let engine1 = OcrEngine::with_overrides(VlmClient::new(0.01), None, None, None);
+        let res1 = engine1
+            .process_document(&img_path, &settings1, &cfg1, &cancel, |_, _, _| {})
+            .await;
+        let reqs1 = srv1.await.unwrap();
+        assert_eq!(reqs1.len(), 1);
+        assert_eq!(res1.status, JobStatus::Partial);
+        assert!(res1.markdown().starts_with("Keep me."));
+
+        // 2. Attempt 2 HTTP 500 error keeps Attempt 1 Partial instead of downgrading to Failed
+        let (port2, srv2) =
+            spawn_mock_vlm_capture(vec![(200, looped_body), (500, "internal error".into())]).await;
+        let settings2 = AppSettings {
+            port: port2,
+            two_stage_layout: false,
+            timeout_secs: 30.0,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let cfg2 = JobConfig::from_settings(&settings2);
+        let engine2 = OcrEngine::with_overrides(VlmClient::new(0.01), None, None, None);
+        let res2 = engine2
+            .process_document(&img_path, &settings2, &cfg2, &cancel, |_, _, _| {})
+            .await;
+        let reqs2 = srv2.await.unwrap();
+        assert_eq!(reqs2.len(), 2);
+        assert_eq!(res2.status, JobStatus::Partial);
+        assert!(res2.markdown().starts_with("Keep me."));
     }
 }

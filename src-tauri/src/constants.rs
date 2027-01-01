@@ -22,8 +22,8 @@ pub const DEFAULT_PORT: u16 = 8080;
 pub const PINNED_LLAMA_BUILD: &str = "b13368";
 pub const LLAMA_GITHUB_REPO: &str = "ggml-org/llama.cpp";
 
-pub fn llama_github_api_tag_url() -> String {
-    format!("https://api.github.com/repos/{LLAMA_GITHUB_REPO}/releases/tags/{PINNED_LLAMA_BUILD}")
+pub fn llama_github_release_download_url(tag: &str, asset_name: &str) -> String {
+    format!("https://github.com/{LLAMA_GITHUB_REPO}/releases/download/{tag}/{asset_name}")
 }
 
 pub const PINNED_RUNTIME_HASHES: &[(&str, &str)] = &[
@@ -179,11 +179,14 @@ mod tests {
         use crate::settings::BackendKind;
 
         assert_eq!(PINNED_LLAMA_BUILD, "b13368");
-        let api_url = llama_github_api_tag_url();
+        let download_url = llama_github_release_download_url(
+            PINNED_LLAMA_BUILD,
+            "llama-b13368-bin-win-cpu-x64.zip",
+        );
         assert_eq!(
-            api_url,
+            download_url,
             format!(
-                "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{PINNED_LLAMA_BUILD}"
+                "https://github.com/ggml-org/llama.cpp/releases/download/{PINNED_LLAMA_BUILD}/llama-b13368-bin-win-cpu-x64.zip"
             )
         );
 

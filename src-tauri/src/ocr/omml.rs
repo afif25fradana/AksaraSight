@@ -127,6 +127,7 @@ enum StopAt {
     CloseBrace,
     RightDelim,
     EndEnv,
+    SubstackRow,
 }
 
 struct Parser<'a> {
@@ -213,11 +214,13 @@ impl<'a> Parser<'a> {
 
             match c {
                 '}' => {
-                    return if stop == StopAt::CloseBrace {
-                        self.bump();
-                        Ok(nodes)
-                    } else {
-                        Err(())
+                    return match stop {
+                        StopAt::CloseBrace => {
+                            self.bump();
+                            Ok(nodes)
+                        }
+                        StopAt::SubstackRow => Ok(nodes),
+                        _ => Err(()),
                     };
                 }
                 '&' if stop == StopAt::EndEnv => return Ok(nodes),
@@ -225,8 +228,9 @@ impl<'a> Parser<'a> {
                     if stop == StopAt::RightDelim && self.starts_with_cmd("right") {
                         return Ok(nodes);
                     }
-                    if stop == StopAt::EndEnv
-                        && (self.starts_with_cmd("end") || self.rest().starts_with(r"\\"))
+                    if (stop == StopAt::EndEnv && self.starts_with_cmd("end"))
+                        || (matches!(stop, StopAt::EndEnv | StopAt::SubstackRow)
+                            && self.rest().starts_with(r"\\"))
                     {
                         return Ok(nodes);
                     }
@@ -464,6 +468,7 @@ impl<'a> Parser<'a> {
             "right" => Err(()),
             "begin" => self.parse_environment(),
             "end" => Err(()),
+            "substack" => self.parse_substack(),
             "text" => {
                 let raw = self.parse_raw_text_group()?;
                 Ok(vec![Node::Run(raw, RunStyle::Normal)])
@@ -773,6 +778,39 @@ impl<'a> Parser<'a> {
             }],
             None => vec![matrix],
         })
+    }
+
+    fn parse_substack(&mut self) -> Result<Vec<Node>, ()> {
+        self.skip_ws();
+        if self.bump() != Some('{') {
+            return Err(());
+        }
+
+        let mut rows: Vec<Vec<Vec<Node>>> = Vec::new();
+        loop {
+            let cell = self.parse_seq(StopAt::SubstackRow)?;
+            self.skip_ws();
+
+            if self.rest().starts_with(r"\\") {
+                self.pos += 2;
+                rows.push(vec![cell]);
+                continue;
+            }
+            if self.peek() == Some('}') {
+                self.bump();
+                if !cell.is_empty() {
+                    rows.push(vec![cell]);
+                }
+                break;
+            }
+            return Err(());
+        }
+
+        if rows.len() > 1 {
+            Ok(vec![Node::Matrix { rows }])
+        } else {
+            Ok(rows.into_iter().flatten().flatten().collect())
+        }
     }
 }
 
@@ -1508,5 +1546,98 @@ mod tests {
         let empty_sub = render_omml(r"{}_{2}x", false).expect("empty-group sub should convert");
         assert!(empty_sub.contains("<m:sSub>"), "got: {empty_sub}");
         assert!(empty_sub.contains("\u{200B}"), "got: {empty_sub}");
+    }
+
+    #[test]
+    fn substack_single_row_unwraps_and_multi_row_uses_undelimited_matrix() {
+        let attention = render_omml(
+            r"W_i^K \in \mathbb{R}^{d_{\substack{\text{model}}} \times d_k}",
+            false,
+        )
+        .expect("PaddleOCR-VL-1.8 attention expression should convert");
+        assert!(attention.contains("<m:sSubSup>"), "got: {attention}");
+        assert!(attention.contains("<m:sSub>"), "got: {attention}");
+        assert!(attention.contains("∈"), "got: {attention}");
+        assert!(attention.contains("×"), "got: {attention}");
+        assert!(
+            attention.contains("<m:rPr><m:nor/></m:rPr>"),
+            "got: {attention}"
+        );
+        assert!(attention.contains("model"), "got: {attention}");
+        assert!(
+            !attention.contains("<m:m>"),
+            "single-row substack should unwrap without <m:m>: {attention}"
+        );
+        assert!(
+            !attention.contains("<m:d>"),
+            "substack must not emit delimiters: {attention}"
+        );
+
+        let multi = render_omml(r"\sum_{\substack{i=1 \\ i \neq j}}^n x_i", true)
+            .expect("multi-row substack under sum should convert");
+        assert!(multi.contains("<m:nary>"), "got: {multi}");
+        assert!(multi.contains("<m:m>"), "got: {multi}");
+        assert_eq!(multi.matches("<m:mr>").count(), 2, "got: {multi}");
+        assert!(
+            !multi.contains("<m:d>"),
+            "substack must not emit delimiters: {multi}"
+        );
+        assert!(multi.contains("≠"), "got: {multi}");
+
+        let trailing_single =
+            render_omml(r"d_{\substack{\text{model} \\}}", false).expect("trailing \\\\ single");
+        assert!(!trailing_single.contains("<m:m>"), "got: {trailing_single}");
+        assert!(trailing_single.contains("model"), "got: {trailing_single}");
+
+        let trailing_multi =
+            render_omml(r"\sum_{\substack{a \\ b \\}} x", false).expect("trailing \\\\ multi");
+        assert_eq!(
+            trailing_multi.matches("<m:mr>").count(),
+            2,
+            "got: {trailing_multi}"
+        );
+
+        let nested = render_omml(
+            r"\substack{\frac{a}{b} \\ \{c\} \\ \begin{pmatrix} p \\ q \end{pmatrix}}",
+            false,
+        )
+        .expect("nested braces and matrix inside substack should convert");
+        // Outer substack has 3 rows; inner pmatrix adds 2 rows.
+        assert_eq!(nested.matches("<m:m>").count(), 2, "got: {nested}");
+        assert_eq!(nested.matches("<m:mr>").count(), 5, "got: {nested}");
+        assert!(nested.contains("<m:f>"), "got: {nested}");
+        assert!(
+            nested.contains("<m:t xml:space=\"preserve\">{</m:t>"),
+            "got: {nested}"
+        );
+        assert!(
+            nested.contains("<m:t xml:space=\"preserve\">c</m:t>"),
+            "got: {nested}"
+        );
+        assert!(
+            nested.contains("<m:t xml:space=\"preserve\">}</m:t>"),
+            "got: {nested}"
+        );
+
+        let empty_substack =
+            render_omml(r"d_{\substack{}}", false).expect("empty substack should convert");
+        assert!(empty_substack.contains("<m:sSub>"), "got: {empty_substack}");
+
+        for bad in [r"\substack x", r"\substack{a", r"\substack{\unknowncmd}"] {
+            assert!(
+                matches!(render_omml(bad, false), Err(OmmlWriteError::Fallback)),
+                "expected Fallback for malformed input: {bad}"
+            );
+        }
+
+        let deep_substack = format!(
+            "{}x{}",
+            r"\substack{".repeat(MAX_OMML_DEPTH + 1),
+            "}".repeat(MAX_OMML_DEPTH + 1)
+        );
+        assert!(matches!(
+            render_omml(&deep_substack, false),
+            Err(OmmlWriteError::Fallback)
+        ));
     }
 }
